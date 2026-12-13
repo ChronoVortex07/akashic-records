@@ -156,6 +156,69 @@ describe('placement index', () => {
 });
 
 describe('placed root adapter', () => {
+  it('a placed delete cannot cross its mount or placement', async () => {
+    const parent = root(FIRST, 'A');
+    const mount = root(SECOND, 'A/Mount', { mount: { parentRootId: FIRST, mountNodeId: FILE } });
+    const nested = root(FILE, 'A/Other/Placed');
+    const index = new PlacementIndex([parent, mount, nested], new Map([[FIRST, ['Private']]]), '.obsidian');
+    const vault = new MemoryVault({
+      'A/Own.md': 'remove', 'AB/Own.md': 'keep', 'A/Mount/x': 'keep', 'A/Private/x': 'keep',
+    }, '.obsidian', { 'A/Folder/.hidden': 'hidden' });
+    const adapter = new PlacedRootAdapter(vault, parent, index);
+    await vault.createFolder('A/Other');
+    for (const path of ['', 'Mount', 'Mount/x', 'Other/Placed', 'Other', 'Private/x', '../AB/Own.md', '/Own.md']) {
+      await expect(adapter.removePermanent(path, path.includes('/') ? 'file' : 'folder')).rejects.toThrow();
+    }
+    expect(vault.calls.filter(({ method }) => method === 'removePermanent')).toEqual([]);
+    await expect(adapter.removePermanent('Folder', 'folder')).rejects.toThrow();
+    await adapter.removePermanent('Folder/.hidden', 'file');
+    await adapter.removePermanent('Folder', 'folder');
+    await adapter.removePermanent('Own.md', 'file');
+    expect(vault.calls).toContainEqual({ method: 'removePermanent', path: 'A/Own.md', kind: 'file' });
+    expect(await vault.pathExists('A/Own.md')).toBe(false);
+    expect(await vault.readText('AB/Own.md')).toBe('keep');
+    expect(await vault.readText('A/Mount/x')).toBe('keep');
+    expect(await vault.readText('A/Private/x')).toBe('keep');
+    expect(vault.calls.some(({ method }) => method === 'trash' || method === 'deleteFile')).toBe(false);
+  });
+
+  it('a placed delete cannot follow a placement move during verification', async () => {
+    let record = root(FIRST, 'Before');
+    const vault = new MemoryVault({ 'Before/Note.md': 'old', 'After/Note.md': 'new' });
+    const adapter = new PlacedRootAdapter(vault, () => record,
+      () => new PlacementIndex([record], new Map(), '.obsidian'), undefined,
+      async () => { record = root(FIRST, 'After'); });
+    await expect(adapter.removePermanent('Note.md', 'file')).rejects.toThrow();
+    expect(await vault.readText('Before/Note.md')).toBe('old');
+    expect(await vault.readText('After/Note.md')).toBe('new');
+  });
+
+  it('keeps descendants protected when a file mount has become a directory on disk', async () => {
+    const parent = root(FIRST, 'A');
+    const mount = root(SECOND, 'A/File.md', { kind: 'file', mount: { parentRootId: FIRST, mountNodeId: FILE } });
+    const vault = new MemoryVault({ 'A/File.md/child': 'keep' });
+    const adapter = new PlacedRootAdapter(vault, parent, new PlacementIndex([parent, mount], new Map(), '.obsidian'));
+    await expect(adapter.removePermanent('File.md/child', 'file')).rejects.toThrow();
+    expect(await vault.readText('A/File.md/child')).toBe('keep');
+  });
+
+  it('checks both the recorded placement and live boundaries at the point of removal', async () => {
+    const record = root(FIRST, 'A');
+    const vault = new MemoryVault({ 'A/Note.md': 'keep', 'B/Note.md': 'keep' });
+    let index = new PlacementIndex([root(FIRST, 'B')], new Map(), '.obsidian');
+    const adapter = new PlacedRootAdapter(vault, record, () => index);
+    await expect(adapter.removePermanent('Note.md', 'file')).rejects.toThrow();
+    index = new PlacementIndex([record], new Map(), '.obsidian');
+    const remove = vault.removePermanent.bind(vault);
+    vi.spyOn(vault, 'removePermanent').mockImplementationOnce((...args) => {
+      index = new PlacementIndex([record, root(SECOND, 'A/Note.md', { kind: 'file' })], new Map(), '.obsidian');
+      return remove(...args);
+    });
+    await expect(adapter.removePermanent('Note.md', 'file')).rejects.toThrow();
+    expect(await vault.readText('A/Note.md')).toBe('keep');
+    expect(await vault.readText('B/Note.md')).toBe('keep');
+  });
+
   it('skips listing an absent placement but surfaces errors listing an existing one', async () => {
     const record = root(FIRST, 'Shared with me/Owner · templates');
     const vault = new MemoryVault();

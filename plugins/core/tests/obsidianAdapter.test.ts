@@ -13,6 +13,40 @@ const makeAdapter = (configDir = '.obsidian') => {
   return { adapter: new ObsidianVaultAdapter(app), fileManager, vault };
 };
 
+function deletionFixture() {
+  const { adapter, vault } = makeAdapter('_settings');
+  const hidden = new Map<string, 'file' | 'folder'>();
+  const entries = () => new Map([...hidden, ...vault.getAllLoadedFiles().map((file) =>
+    [file.path, file instanceof TFolder ? 'folder' : 'file'] as const)]);
+  const children = (parent: string) => [...entries()].filter(([path]) =>
+    path.slice(0, Math.max(0, path.lastIndexOf('/'))) === parent);
+  // Model the index update and event from the underlying adapter separately from calls to Vault.delete.
+  const unindex = vault.delete.bind(vault);
+  const raw = {
+    exists: vi.fn(async (path: string) => entries().has(path)),
+    stat: vi.fn(async (path: string) => entries().has(path) ? { type: entries().get(path) } : null),
+    list: vi.fn(async (parent: string) => {
+      const items = children(parent);
+      return {
+        files: items.filter(([, kind]) => kind === 'file').map(([path]) => path),
+        folders: items.filter(([, kind]) => kind === 'folder').map(([path]) => path),
+      };
+    }),
+    remove: vi.fn(async (path: string) => {
+      if (hidden.get(path) !== 'file') throw new Error('Not a file');
+      hidden.delete(path);
+    }),
+    rmdir: vi.fn(async (path: string, recursive: boolean) => {
+      if (recursive || entries().get(path) !== 'folder' || children(path).length) throw new Error('Unsafe rmdir');
+      if (!hidden.delete(path)) await unindex(vault.getAbstractFileByPath(path)!);
+    }),
+  };
+  Object.assign(vault.adapter, raw);
+  vi.spyOn(vault, 'trash');
+  vi.spyOn(vault, 'delete');
+  return { adapter, vault, hidden, raw };
+}
+
 describe('ObsidianVaultAdapter', () => {
   it('invalidates both paths of plugin writes even without a vault echo', async () => {
     const { adapter, vault } = makeAdapter();
@@ -201,6 +235,157 @@ describe('ObsidianVaultAdapter', () => {
     expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
   });
 
+  it('permanent deletion removes indexed and hidden files and only an empty exact directory', async () => {
+    const { adapter, vault, hidden, raw } = deletionFixture();
+    await vault.createFolder('Shared');
+    const note = await vault.create('Shared/Note.md', 'text');
+    hidden.set('Shared/.hidden', 'file');
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    const revision = adapter.fileRevision('Shared/.hidden');
+
+    await adapter.removePermanent(note.path, 'file');
+    expect(vault.delete).toHaveBeenCalledExactlyOnceWith(note);
+    expect(vault.getAbstractFileByPath(note.path)).toBeNull();
+    await expect(adapter.removePermanent('Shared', 'folder')).rejects.toThrow();
+    expect(raw.rmdir).not.toHaveBeenCalled();
+    await adapter.removePermanent('Shared/.hidden', 'file');
+    expect(raw.remove).toHaveBeenCalledWith('Shared/.hidden');
+    expect(adapter.fileRevision('Shared/.hidden')).not.toBe(revision);
+    await adapter.removePermanent('Shared/.hidden', 'file');
+    await adapter.removePermanent('Shared', 'folder');
+    await adapter.removePermanent('Shared', 'folder');
+    await adapter.removePermanent('Shared/Absent.md', 'file');
+    vault.trigger('delete', note); // delayed echo of the old object
+
+    expect(raw.remove).toHaveBeenCalledOnce();
+    expect(raw.rmdir).toHaveBeenCalledExactlyOnceWith('Shared', false);
+    expect(vault.delete).toHaveBeenCalledOnce();
+    expect(vault.trash).not.toHaveBeenCalled();
+    expect(await adapter.list()).toEqual([]);
+    expect(changes).toEqual([
+      { type: 'delete', path: note.path, kind: 'file' },
+      { type: 'delete', path: 'Shared', kind: 'folder' },
+    ]);
+  });
+
+  it('lists an exact unindexed directory and removes its non-syncable child and then the directory', async () => {
+    const { adapter, vault, raw, hidden } = deletionFixture();
+    await vault.createFolder('A');
+    hidden.set('A/.cache?', 'folder');
+    hidden.set('A/.cache?/.item*', 'file');
+    hidden.set('AB', 'folder');
+    hidden.set('AB/.item*', 'file');
+    expect(await adapter.listPath('A')).toEqual({ files: [], folders: ['A/.cache?'] });
+    expect(await adapter.listPath('A/.cache?')).toEqual({ files: ['A/.cache?/.item*'], folders: [] });
+    await expect(adapter.removePermanent('A', 'folder')).rejects.toThrow();
+    await expect(adapter.removePermanent('A/.cache?', 'folder')).rejects.toThrow();
+    expect(raw.rmdir).not.toHaveBeenCalled();
+    await adapter.removePermanent('A/.cache?/.item*', 'file');
+    expect(await adapter.pathExists('A/.cache?')).toBe(true);
+    await adapter.removePermanent('A/.cache?', 'folder');
+    expect(raw.rmdir).toHaveBeenCalledExactlyOnceWith('A/.cache?', false);
+    await adapter.removePermanent('A', 'folder');
+    expect([...hidden.keys()]).toEqual(['AB', 'AB/.item*']);
+    expect(vault.trash).not.toHaveBeenCalled();
+  });
+
+  it('rejects ambiguous, traversing and protected paths before accessing them', async () => {
+    const { adapter, vault, raw } = deletionFixture();
+    await expect(adapter.removePermanent('', 'folder')).rejects.toThrow();
+    await expect(adapter.removePermanent('../Other', 'file')).rejects.toThrow();
+    for (const path of ['/', '/A', 'A/', 'A//B', 'A/./B', 'A/../B', 'A\\B', 'C:/A', 'A/\0B',
+      '.trash', '.TRASH/.cache?/x', '_settings', '_SETTINGS/x']) {
+      await expect(adapter.removePermanent(path, 'file')).rejects.toThrow();
+    }
+    expect(raw.list).not.toHaveBeenCalled();
+    expect(raw.stat).not.toHaveBeenCalled();
+    expect(raw.exists).not.toHaveBeenCalled();
+    expect(raw.remove).not.toHaveBeenCalled();
+    expect(raw.rmdir).not.toHaveBeenCalled();
+    expect(vault.delete).not.toHaveBeenCalled();
+  });
+
+  it('refuses aliases and unverified raw paths, even under a hidden folder', async () => {
+    const { adapter, raw, hidden } = deletionFixture();
+    hidden.set('A', 'folder');
+    hidden.set('A/.raw?', 'folder');
+    hidden.set('A/.raw?/file', 'file');
+    raw.list.mockResolvedValueOnce({ folders: ['a'], files: [] });
+    await expect(adapter.removePermanent('A/.raw?/file', 'file')).rejects.toThrow();
+    const list = raw.list.getMockImplementation()!;
+    raw.list.mockImplementation(async (path) => path === 'A' ? { folders: ['AB/.raw?'], files: [] } : list(path));
+    await expect(adapter.listPath('A/.raw?')).rejects.toThrow();
+    await expect(adapter.removePermanent('A/.raw?/file', 'file')).rejects.toThrow();
+    expect(raw.list).not.toHaveBeenCalledWith('A/.raw?');
+    expect(raw.remove).not.toHaveBeenCalled();
+  });
+
+  it('a changed kind or new occupant prevents directory removal', async () => {
+    const { adapter, vault, raw, hidden } = deletionFixture();
+    await vault.createFolder('A');
+    await vault.create('Note.md', 'keep');
+    await expect(adapter.removePermanent('Note.md', 'folder')).rejects.toThrow();
+    await expect(adapter.removePermanent('A', 'file')).rejects.toThrow();
+    expect(raw.rmdir).not.toHaveBeenCalled();
+    expect(vault.delete).not.toHaveBeenCalled();
+    const list = raw.list.getMockImplementation()!;
+    raw.list.mockImplementation(async (path) => {
+      const result = await list(path);
+      if (path === 'A') hidden.set('A/.raced', 'file');
+      return result;
+    });
+    await expect(adapter.removePermanent('A', 'folder')).rejects.toThrow('Unsafe rmdir');
+    expect(raw.rmdir).toHaveBeenCalledExactlyOnceWith('A', false);
+    expect(hidden.has('A/.raced')).toBe(true);
+    expect(vault.getAbstractFileByPath('A')).toBeInstanceOf(TFolder);
+    expect(vault.delete).not.toHaveBeenCalled();
+    expect(vault.trash).not.toHaveBeenCalled();
+  });
+
+  it('does not delete through a stale index or report success while a removed folder is still indexed', async () => {
+    const { adapter, vault, raw } = deletionFixture();
+    const folder = await vault.createFolder('A');
+    await vault.create('Note.md', 'keep');
+    raw.stat.mockResolvedValueOnce({ type: 'folder' });
+    await expect(adapter.removePermanent('Note.md', 'file')).rejects.toThrow();
+    expect(vault.delete).not.toHaveBeenCalled();
+    raw.rmdir.mockResolvedValueOnce(undefined);
+    await expect(adapter.removePermanent('A', 'folder')).rejects.toThrow();
+    expect(raw.rmdir).toHaveBeenCalledExactlyOnceWith('A', false);
+    expect(vault.delete).not.toHaveBeenCalled();
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+    await vault.delete(folder);
+    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder' }]);
+  });
+
+  it('rejects an indexed file replaced during its physical check', async () => {
+    const { adapter, vault, raw } = deletionFixture();
+    const old = await vault.create('Note.md', 'old');
+    raw.stat.mockImplementationOnce(async () => {
+      await vault.rename(old, 'Moved.md');
+      await vault.create('Note.md', 'replacement');
+      return { type: 'file' };
+    });
+    await expect(adapter.removePermanent('Note.md', 'file')).rejects.toThrow();
+    expect(await adapter.readText('Note.md')).toBe('replacement');
+    expect(await adapter.readText('Moved.md')).toBe('old');
+    expect(vault.delete).not.toHaveBeenCalled();
+  });
+
+  it('propagates storage failures and leaves the original unindexed file in place', async () => {
+    const { adapter, raw, hidden } = deletionFixture();
+    hidden.set('.hidden', 'file');
+    const failure = new Error('Storage unavailable');
+    raw.list.mockRejectedValueOnce(failure);
+    await expect(adapter.removePermanent('.hidden', 'file')).rejects.toBe(failure);
+    expect(raw.remove).not.toHaveBeenCalled();
+    raw.remove.mockRejectedValueOnce(failure);
+    await expect(adapter.removePermanent('.hidden', 'file')).rejects.toBe(failure);
+    expect(hidden.has('.hidden')).toBe(true);
+  });
+
   it('reads binary files and replaces an existing file through modifyBinary', async () => {
     const { adapter, vault } = makeAdapter();
     const existing = await vault.createBinary('photo.png', Uint8Array.from([1, 2]).buffer);
@@ -302,6 +487,33 @@ describe('ObsidianVaultAdapter', () => {
 });
 
 describe('MemoryVault binary access', () => {
+  it('refuses a directory reoccupied by a hidden child after an empty listing', async () => {
+    const vault = new MemoryVault();
+    await vault.createFolder('A');
+    expect(await vault.listPath('A')).toEqual({ files: [], folders: [] });
+    vault.addHiddenFile('A/.new', 'raced');
+    await expect(vault.removePermanent('A', 'folder')).rejects.toThrow();
+    expect(await vault.listPath('A')).toEqual({ files: ['A/.new'], folders: [] });
+    expect(await vault.stat('A')).not.toBeNull();
+  });
+
+  it('keeps an unindexed directory and hidden child until each is explicitly removed', async () => {
+    const vault = new MemoryVault({}, '.obsidian', { 'A/.raw/.hidden': 'keep' });
+    await vault.createFolder('A');
+    const changes: unknown[] = [];
+    vault.onChange((change) => changes.push(change));
+    expect((await vault.list()).map(({ path }) => path)).toEqual(['A']);
+    await expect(vault.removePermanent('A/.raw', 'folder')).rejects.toThrow();
+    expect(await vault.listPath('A/.raw')).toEqual({ files: ['A/.raw/.hidden'], folders: [] });
+    await vault.removePermanent('A/.raw/.hidden', 'file');
+    expect(await vault.listPath('A')).toEqual({ files: [], folders: ['A/.raw'] });
+    await expect(vault.removePermanent('A', 'folder')).rejects.toThrow();
+    await vault.removePermanent('A/.raw', 'folder');
+    expect(changes).toEqual([]);
+    await vault.removePermanent('A', 'folder');
+    expect(changes).toEqual([{ type: 'delete', path: 'A', kind: 'folder' }]);
+  });
+
   it('creates and replaces binary files while firing Obsidian-shaped events', async () => {
     const vault = new MemoryVault();
     const changes: unknown[] = [];

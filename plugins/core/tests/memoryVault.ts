@@ -1,8 +1,9 @@
-import type {
-  LocalChange,
-  LocalDirectoryListing,
-  LocalEntry,
-  VaultAdapter,
+import {
+  type LocalChange,
+  type LocalDirectoryListing,
+  type LocalEntry,
+  type RawVaultAdapter,
+  removalSegments,
 } from '../src/sync/adapter';
 
 export type MemoryVaultCall =
@@ -16,6 +17,7 @@ export type MemoryVaultCall =
   | { method: 'createEmptyFile'; path: string }
   | { method: 'createTextFile'; path: string; text: string }
   | { method: 'deleteFile'; path: string }
+  | { method: 'removePermanent'; path: string; kind: LocalEntry['kind'] }
   | { method: 'processText'; path: string }
   | { method: 'createFolder'; path: string }
   | { method: 'rename'; from: string; to: string }
@@ -27,7 +29,7 @@ type StoredEntry = LocalEntry & { text?: string; binary?: Uint8Array };
 
 const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 
-export class MemoryVault implements VaultAdapter {
+export class MemoryVault implements RawVaultAdapter {
   readonly calls: MemoryVaultCall[] = [];
   private readonly entries = new Map<string, StoredEntry>();
   private readonly hiddenEntries = new Map<string, StoredEntry>();
@@ -57,14 +59,13 @@ export class MemoryVault implements VaultAdapter {
       });
     }
     for (const [path, text] of Object.entries(hiddenFiles).sort(([left], [right]) => left.localeCompare(right))) {
-      this.hiddenEntries.set(path, {
-        path,
-        kind: 'file',
-        mtime: this.nextMtime++,
-        size: byteLength(text),
-        text,
-      });
+      this.addHiddenFile(path, text);
     }
+  }
+
+  addHiddenFile(path: string, text: string): void {
+    this.addParents(path, true);
+    this.hiddenEntries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
   }
 
   async list(): Promise<LocalEntry[]> {
@@ -76,7 +77,7 @@ export class MemoryVault implements VaultAdapter {
 
   async pathExists(path: string): Promise<boolean> {
     this.calls.push({ method: 'pathExists', path });
-    return this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path);
+    return this.entries.has(path) || this.hiddenEntries.has(path);
   }
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
@@ -151,7 +152,7 @@ export class MemoryVault implements VaultAdapter {
 
   async createEmptyFile(path: string): Promise<boolean> {
     this.calls.push({ method: 'createEmptyFile', path });
-    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) {
+    if (this.entries.has(path) || this.hiddenEntries.has(path)) {
       return false;
     }
     this.addParents(path);
@@ -168,7 +169,7 @@ export class MemoryVault implements VaultAdapter {
 
   async createTextFile(path: string, text: string): Promise<boolean> {
     this.calls.push({ method: 'createTextFile', path, text });
-    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) return false;
+    if (this.entries.has(path) || this.hiddenEntries.has(path)) return false;
     this.addParents(path);
     this.entries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
     this.emit({ type: 'create', path, kind: 'file' });
@@ -181,6 +182,22 @@ export class MemoryVault implements VaultAdapter {
     if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
     this.entries.delete(path);
     this.emit({ type: 'delete', path, kind: 'file' });
+  }
+
+  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void> {
+    this.calls.push({ method: 'removePermanent', path, kind });
+    removalSegments(path, this.configDir);
+    const entry = this.entries.get(path) ?? this.hiddenEntries.get(path);
+    if (!entry) return;
+    if (entry.kind !== kind) throw new Error(`Expected a ${kind} at vault path: ${path}`);
+    verifyPlacement?.();
+    if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
+      .some((child) => child.startsWith(`${path}/`))) throw new Error(`Folder is not empty: ${path}`);
+    if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind });
+    else {
+      this.hiddenEntries.delete(path);
+      this.changed(path);
+    }
   }
 
   binary(path: string): Uint8Array | null {
@@ -212,7 +229,7 @@ export class MemoryVault implements VaultAdapter {
 
   async createFolderExclusive(path: string): Promise<boolean> {
     this.calls.push({ method: 'createFolder', path });
-    if (this.entries.has(path) || this.hiddenEntries.has(path) || this.impliedHiddenFolders().has(path)) return false;
+    if (this.entries.has(path) || this.hiddenEntries.has(path)) return false;
     this.addParents(`${path}/child`);
     this.entries.set(path, { path, kind: 'folder', mtime: 0, size: 0 });
     this.emit({ type: 'create', path, kind: 'folder' });
@@ -284,31 +301,20 @@ export class MemoryVault implements VaultAdapter {
     for (const listener of [...this.listeners]) listener(change);
   }
 
-  private addParents(path: string): void {
+  private addParents(path: string, hidden = false): void {
     const parts = path.split('/');
     parts.pop();
     let parent = '';
     for (const part of parts) {
       parent = parent === '' ? part : `${parent}/${part}`;
       const existing = this.entries.get(parent);
-      if (existing?.kind === 'file') throw new Error(`Expected a folder at vault path: ${parent}`);
+      if (existing?.kind === 'file' || this.hiddenEntries.get(parent)?.kind === 'file') {
+        throw new Error(`Expected a folder at vault path: ${parent}`);
+      }
       if (existing === undefined) {
-        this.entries.set(parent, { path: parent, kind: 'folder', mtime: 0, size: 0 });
+        if (!hidden) this.hiddenEntries.delete(parent);
+        (hidden ? this.hiddenEntries : this.entries).set(parent, { path: parent, kind: 'folder', mtime: 0, size: 0 });
       }
     }
-  }
-
-  private impliedHiddenFolders(): Set<string> {
-    const folders = new Set<string>();
-    for (const path of this.hiddenEntries.keys()) {
-      const parts = path.split('/');
-      parts.pop();
-      let parent = '';
-      for (const part of parts) {
-        parent = parent === '' ? part : `${parent}/${part}`;
-        folders.add(parent);
-      }
-    }
-    return folders;
   }
 }

@@ -1,7 +1,7 @@
-import { validateName } from '@akashic-records/sync-shared';
+import { nameKey, validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import type { LocalChange, LocalDirectoryListing, LocalEntry, VaultAdapter } from './adapter';
+import { removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry, type RawVaultAdapter } from './adapter';
 
 function checkedSegments(path: string): string[] {
   if (path === '' || path.startsWith('/') || path.endsWith('/')) {
@@ -12,9 +12,10 @@ function checkedSegments(path: string): string[] {
   return parts;
 }
 
-export class ObsidianVaultAdapter implements VaultAdapter {
+export class ObsidianVaultAdapter implements RawVaultAdapter {
   private readonly revisions = new Map<string, number>();
   private readonly writing = new Map<string, number>();
+  private readonly removed = new WeakSet<TAbstractFile>();
 
   constructor(private readonly app: App) {}
 
@@ -60,12 +61,17 @@ export class ObsidianVaultAdapter implements VaultAdapter {
   }
 
   async pathExists(path: string): Promise<boolean> {
-    if (path !== '') checkedSegments(path);
+    if (path && path.split('/').some((part) => validateName(part) !== null)) {
+      return await this.physicalKind(path) !== null;
+    }
     return this.app.vault.adapter.exists(path);
   }
 
   async listPath(path: string): Promise<LocalDirectoryListing> {
-    if (path !== '') checkedSegments(path);
+    const parts = path ? removalSegments(path, this.configDir) : [];
+    if (parts.some((part) => validateName(part) !== null) && await this.physicalKind(path, parts) !== 'folder') {
+      throw new Error(`Expected a folder at vault path: ${path}`);
+    }
     const listed = await this.app.vault.adapter.list(path);
     return {
       files: [...listed.files].sort((left, right) => left.localeCompare(right)),
@@ -144,6 +150,60 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     await this.write([path], () => deletePermanently(this.requireFile(path)));
   }
 
+  /** Prove every component against its physical parent, including names outside the sync grammar. */
+  private async physicalKind(path: string, parts = removalSegments(path, this.configDir)): Promise<LocalEntry['kind'] | null> {
+    const raw = this.app.vault.adapter;
+    let parent = '';
+    for (const part of parts) {
+      const child = parent ? `${parent}/${part}` : part;
+      const { files, folders } = await raw.list(parent);
+      const key = nameKey(child);
+      const matches = [...files, ...folders].filter((entry) => nameKey(entry) === key);
+      if (!matches.length && !await raw.exists(path)) return null;
+      if (matches.length !== 1 || matches[0] !== child || (child !== path && !folders.includes(child))) {
+        throw new Error(`Unverified vault path: ${child}`);
+      }
+      if (child === path) return folders.includes(child) ? 'folder' : 'file';
+      parent = child;
+    }
+    return null;
+  }
+
+  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void> {
+    const vault = this.app.vault;
+    const raw = vault.adapter;
+    const parts = removalSegments(path, this.configDir);
+    const loaded = vault.getAbstractFileByPath(path);
+    const physical = await this.physicalKind(path, parts);
+    if (physical === null && loaded === null && vault.getAbstractFileByPath(path) === null) {
+      verifyPlacement?.();
+      return;
+    }
+    if (physical !== kind || (await raw.stat(path))?.type !== kind) {
+      throw new Error(`Expected a ${kind} at vault path: ${path}`);
+    }
+    if (kind === 'folder') {
+      const children = await raw.list(path);
+      if (children.files.length || children.folders.length) throw new Error(`Folder is not empty: ${path}`);
+    }
+    verifyPlacement?.();
+    const expected = kind === 'file' ? TFile : TFolder;
+    if (loaded !== vault.getAbstractFileByPath(path) || (loaded && (loaded.path !== path || !(loaded instanceof expected)))) {
+      throw new Error(`Vault index disagrees at: ${path}`);
+    }
+    // Vault.delete has no non-recursive option. A new child can arrive after the listing.
+    if (loaded instanceof TFile) {
+      const deletePermanently = vault.delete.bind(vault);
+      await this.write([path], () => deletePermanently(loaded));
+    } else {
+      await this.write([path], () => kind === 'folder' ? raw.rmdir(path, false) : raw.remove(path));
+    }
+    // A delayed echo belongs only to the removed object, never a new occupant of its path.
+    const indexed = vault.getAbstractFileByPath(path);
+    if (loaded !== null && (indexed !== loaded || !await raw.exists(path))) this.removed.add(loaded);
+    if (indexed !== null) throw new Error(`Vault path still indexed: ${path}`);
+  }
+
   async processText(path: string, fn: (current: string) => string): Promise<void> {
     await this.write([path], () => this.app.vault.process(this.requireFile(path), fn));
   }
@@ -206,7 +266,9 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     const refs: EventRef[] = [
       vault.on('create', (file) => cb({ type: 'create', path: file.path, kind: kind(file) })),
       vault.on('modify', (file) => cb({ type: 'modify', path: file.path, kind: kind(file) })),
-      vault.on('delete', (file) => cb({ type: 'delete', path: file.path, kind: kind(file) })),
+      vault.on('delete', (file) => {
+        if (!this.removed.has(file)) cb({ type: 'delete', path: file.path, kind: kind(file) });
+      }),
       vault.on('rename', (file, oldPath) => cb({ type: 'rename', path: file.path, oldPath, kind: kind(file) })),
     ];
     let active = true;

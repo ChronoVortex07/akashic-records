@@ -145,6 +145,12 @@ export class RoleGate {
       rename: (from, to) => this.record({ path: to, oldPath: from, type: 'rename' }, () => raw.rename(from, to)),
       trash: (path) => this.record({ path, type: 'delete' }, () => raw.trash(path)),
       deleteFile: (path) => this.record({ path, type: 'delete' }, () => raw.deleteFile(path)),
+      removePermanent: async (path, kind) => {
+        const receipt: Receipt = { path, type: 'delete' };
+        this.remember(receipt);
+        try { await raw.removePermanent(path, kind); }
+        finally { this.forget(receipt); }
+      },
       onChange: (listener) => {
         this.vaultListeners.add(listener);
         return () => this.vaultListeners.delete(listener);

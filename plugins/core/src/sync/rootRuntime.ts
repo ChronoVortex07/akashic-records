@@ -2101,6 +2101,9 @@ class RoutedRootAdapter implements VaultAdapter {
   createEmptyFile(path: string): Promise<boolean> { return this.delegate.createEmptyFile(path); }
   createTextFile(path: string, text: string): Promise<boolean> { return this.delegate.createTextFile(path, text); }
   deleteFile(path: string): Promise<void> { return this.delegate.deleteFile(path); }
+  removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
+    return this.delegate.removePermanent(path, kind);
+  }
   processText(path: string, fn: (current: string) => string): Promise<void> {
     return this.delegate.processText(path, fn);
   }

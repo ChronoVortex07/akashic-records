@@ -1,3 +1,5 @@
+import { nameKey } from '@akashic-records/sync-shared';
+
 export interface LocalEntry {
   path: string;
   kind: 'folder' | 'file';
@@ -34,6 +36,8 @@ export interface VaultAdapter {
   createEmptyFile(path: string): Promise<boolean>;
   /** Permanently deletes a file. Reserved for plugin-created empty placeholders. */
   deleteFile(path: string): Promise<void>;
+  /** Removes one verified file or physically empty folder, never its descendants. */
+  removePermanent(path: string, kind: 'file' | 'folder'): Promise<void>;
   /** Atomically replaces an existing file from its current text. */
   processText(path: string, fn: (current: string) => string): Promise<void>;
   createFolder(path: string): Promise<void>;
@@ -44,4 +48,22 @@ export interface VaultAdapter {
   stat(path: string): Promise<{ mtime: number; size: number } | null>;
   /** Registers directly with the vault; the returned function offrefs every registration. */
   onChange(cb: (change: LocalChange) => void): () => void;
+}
+
+/** The physical adapter can recheck placement ownership after its asynchronous disk checks. */
+export interface RawVaultAdapter extends VaultAdapter {
+  removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void>;
+}
+
+/** Raw entries can have non-syncable names. Never rewrite them or enter vault-private directories. */
+export function removalSegments(path: string, configDir: string): string[] {
+  const parts = path.split('/');
+  const key = nameKey(path);
+  const config = nameKey(configDir);
+  if (parts.some((part) => !part || /^[. ]+$/.test(part) || part.includes('\\') || part.includes('\0') ||
+    /^[a-z]:/i.test(part)) || nameKey(parts[0]!) === '.trash' ||
+    (config && (key === config || key.startsWith(`${config}/`)))) {
+    throw new Error(`Invalid vault path: ${path}`);
+  }
+  return parts;
 }

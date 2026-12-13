@@ -4,6 +4,7 @@ import type {
   LocalChange,
   LocalDirectoryListing,
   LocalEntry,
+  RawVaultAdapter,
   VaultAdapter,
 } from './adapter';
 import type { PlacementIndex } from './placements';
@@ -14,7 +15,7 @@ import type { RootRecord } from './registry';
 /** A root-relative view over the one raw Obsidian vault adapter. */
 export class PlacedRootAdapter implements VaultAdapter {
   constructor(
-    private readonly adapter: VaultAdapter,
+    private readonly adapter: RawVaultAdapter,
     private readonly rootSource: RootRecord | (() => RootRecord),
     private readonly placementsSource: PlacementIndex | (() => PlacementIndex),
     private readonly deleteReceipts?: PluginDeleteReceipts,
@@ -104,6 +105,28 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.pluginDelete(vaultPath, () => this.adapter.deleteFile(vaultPath));
   }
 
+  async removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
+    if (!path) throw new Error('Cannot remove the placement folder');
+    const version = this.placementVersion();
+    const vaultPath = this.requiredVaultPath(path);
+    const verify = () => {
+      const root = this.root(), placements = this.placements();
+      const indexed = placements.root(root.rootId);
+      if (indexed?.path !== root.path || indexed.kind !== root.kind || version !== this.placementVersion() ||
+        this.requiredVaultPath(path) !== vaultPath || (root.kind === 'file' ? kind !== 'file'
+          : placements.hasBoundariesWithin(vaultPath))) {
+        throw new Error('Unverified root placement');
+      }
+      // A file placement only resolves its exact top, even if it has become a directory on disk.
+      for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
+        this.requiredVaultPath(path.slice(0, slash));
+      }
+    };
+    await this.placementSettled?.();
+    verify();
+    await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, verify), false);
+  }
+
   processText(path: string, fn: (current: string) => string): Promise<void> {
     return this.adapter.processText(this.requiredVaultPath(path), fn);
   }
@@ -145,8 +168,8 @@ export class PlacedRootAdapter implements VaultAdapter {
     return children.files.length === 0 && children.folders.length === 0;
   }
 
-  private pluginDelete(path: string, action: () => Promise<void>): Promise<void> {
-    return this.deleteReceipts === undefined ? action() : this.deleteReceipts.perform(path, action);
+  private pluginDelete(path: string, action: () => Promise<void>, delayed = true): Promise<void> {
+    return this.deleteReceipts === undefined ? action() : this.deleteReceipts.perform(path, action, delayed);
   }
 
   async stat(path: string): Promise<{ mtime: number; size: number } | null> {

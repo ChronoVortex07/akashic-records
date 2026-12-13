@@ -1,13 +1,18 @@
+import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 
 import {
   MoveBackReceipts,
+  PluginDeleteReceipts,
   routeChange,
   type Routed,
 } from '../src/sync/changeRouter';
 import type { LocalChange } from '../src/sync/adapter';
+import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
 import type { RootRecord } from '../src/sync/registry';
+import { RoleGate } from '../src/sync/roleGate';
+import { openLocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
 
 const FIRST = '11111111111111111111111111111111';
@@ -48,6 +53,62 @@ function captureRoutes(
 }
 
 describe('change router', () => {
+  it('a permanent plugin delete is consumed before top-deletion routing', async () => {
+    const record = { ...root(FIRST, 'Inbox/Placed.md'), kind: 'file' as const };
+    const index = placementIndex([record]);
+    const vault = new MemoryVault({ [record.path]: 'shared' });
+    const deletes = new PluginDeleteReceipts();
+    const placed = new PlacedRootAdapter(vault, record, index, deletes);
+    const routes: Routed[] = [];
+    const moves = new MoveBackReceipts();
+    vault.onChange((change) => {
+      if (!deletes.consume(change)) routes.push(...routeChange(change, index, moves));
+    });
+    await placed.removePermanent('Placed.md', 'file');
+    expect(routes).toEqual([]);
+    expect(await vault.pathExists(record.path)).toBe(false);
+    await vault.writeText(record.path, 'user');
+    await vault.deleteFile(record.path);
+    expect(routes).toEqual([{ type: 'topDeleted', rootId: FIRST, mounted: false }]);
+  });
+
+  it('retires the vault receipt on a silent, absent or failed permanent delete', async () => {
+    const vault = new MemoryVault({ 'A/keep.md': 'keep' }, '.obsidian', { 'A/.hidden': 'silent' });
+    const deletes = new PluginDeleteReceipts();
+    const remove = (path: string) => deletes.perform(path, () => vault.removePermanent(path, 'file'));
+    await remove('A/.hidden');
+    await remove('A/missing');
+    await expect(remove('A')).rejects.toThrow();
+    for (const path of ['A/.hidden', 'A/missing', 'A']) {
+      expect(deletes.consume({ type: 'delete', path, kind: 'file' })).toBe(false);
+    }
+  });
+
+  it('RoleGate handles a permanent echo once and retires silent and failed deletes', async () => {
+    const vault = new MemoryVault({ 'Note.md': 'shared', 'A/keep.md': 'keep' }, '.obsidian', { '.hidden': 'silent' });
+    const store = await openLocalStore('delete', new IDBFactory());
+    const gate = new RoleGate({ adapter: vault, store, tree: { trackedNodes: () => new Map(), restore: async () => {} },
+      notice: () => {}, clock: { now: () => 0 } });
+    try {
+      await gate.initialize({ serviceUrl: 'https://example.test', vaultId: FIRST, userId: SECOND,
+        vaultName: 'Shared', boundAt: 0, role: 'editor' }, false);
+      const echoes: LocalChange[] = [];
+      gate.adapter.onChange((change) => echoes.push(change));
+      await gate.adapter.removePermanent('Note.md', 'file');
+      expect(await gate.admit(echoes[0]!)).toBe('handled');
+      await gate.adapter.removePermanent('.hidden', 'file');
+      await gate.adapter.removePermanent('missing', 'file');
+      await expect(gate.adapter.removePermanent('A', 'file')).rejects.toThrow();
+      expect(echoes).toHaveLength(1);
+      for (const path of ['Note.md', '.hidden', 'missing', 'A']) {
+        expect(await gate.admit({ type: 'delete', path, kind: 'file' })).toBe('pass');
+      }
+    } finally {
+      gate.dispose();
+      store.close();
+    }
+  });
+
   it('local rename of a mounted top is a tree rename in the parent', () => {
     const index = placementIndex([root(FIRST, 'A'), { ...root(SECOND, 'A/Shared'),
       mount: { parentRootId: FIRST, mountNodeId: '3'.repeat(32) } }]);
