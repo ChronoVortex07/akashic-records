@@ -30,7 +30,7 @@ import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
 import { RoleGate, type RescueNamespace } from './roleGate';
 import { TreeSync, ownedTreeNodes, trashSyncedEntries, type TreeApi, type TreeRefusal, type TreeSyncHost } from './tree';
-import { collectUploads, uploadRows, type ObservedPaths, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
+import { collectUploads, discardSuffix, uploadRows, type ObservedPaths, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
 const DEFAULT_MAX_FILE_BYTES = 268_435_456;
 const DEFAULT_PIECE_BYTES = 4_194_304;
@@ -155,11 +155,9 @@ export class RootRuntime {
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onAccessLost: (rescueFolder?: string) => void;
   private readonly onRescueFolderReady: (path: string, nonce: string) => void;
-  private restoreAfterAccessChange = false;
   private accessLossInProgress = false;
   private readonly pendingAccessSnapshots = new Map<string, string>();
-  /** Rescues counted during the access change being settled; null outside one. */
-  private accessRescued: number | null = null;
+  private readonly thumbnailWrites = new Set<Promise<void>>();
   readonly deviceName: string;
   readonly deviceSessionId: string;
   private readonly api: RootRuntimeApi;
@@ -810,13 +808,13 @@ export class RootRuntime {
       if (this.accessLossInProgress) return;
       this.accessLossInProgress = true;
     }
+    gate.freeze();
     if (message !== undefined) gate.setRole('viewer');
-    // Cover admissions already in flight before any producer is quiesced.
-    gate.beginBatch();
     this.binding = { ...binding };
     const monitor = this.accessMonitor;
-    for (const [id, text] of this.docs?.accessSnapshots() ?? []) this.pendingAccessSnapshots.set(id, text);
-    const snapshots = new Map(this.pendingAccessSnapshots);
+    if (message !== undefined) {
+      for (const [id, text] of this.docs?.accessSnapshots() ?? []) this.pendingAccessSnapshots.set(id, text);
+    }
     const live = new Set([...this.workspaceLive, ...this.explicitLive.keys()]);
     const generation = ++this.generation;
     this.acceptingWork = false;
@@ -824,28 +822,16 @@ export class RootRuntime {
     this.quiesceComponents();
     this.setState('starting');
     this.accessSettled = this.enqueueLifecycle(async () => {
-      this.accessRescued = 0;
       try {
-        let announce = false;
-        try {
-          announce = await this.settleAccess(binding, gate, message, snapshots, live, generation, monitor);
-        } finally {
-          // The matching end is lifecycle-wide: drain and rescue failures cannot leak batching.
-          this.accessRescued = (this.accessRescued ?? 0) + gate.endBatch();
-        }
-        if (announce && generation === this.generation) {
-          await this.announceAccessChange(gate, binding);
-          await this.completeAccessReset(binding);
-        }
+        await this.settleAccess(binding, gate, message, live, generation, monitor);
       } finally {
-        this.accessRescued = null;
         if (message !== undefined) this.accessLossInProgress = false;
       }
     });
     void this.accessSettled.catch((error: unknown) => {
       if (generation === this.generation) {
         this.setState('error');
-        void this.refreshStatus('error', error instanceof Error ? error.message : 'Could not preserve shared vault changes');
+        void this.refreshStatus('error', error instanceof Error ? error.message : 'Could not restore shared vault changes');
       }
     });
   }
@@ -854,11 +840,10 @@ export class RootRuntime {
     binding: Binding,
     gate: RoleGate,
     message: string | undefined,
-    snapshots: Map<string, string>,
     live: Set<string>,
     generation: number,
     monitor: AccessMonitor | null,
-  ): Promise<boolean> {
+  ): Promise<void> {
     let failure: { error: unknown } | null = null;
     try {
       if (message === undefined) await monitor?.check('feed');
@@ -877,26 +862,24 @@ export class RootRuntime {
       }
     }
     if (failure !== null) throw failure.error;
-    if (generation !== this.generation) return false;
+    if (generation !== this.generation) return;
     const announceLoss = message === undefined ? true : await this.beforeAccessLoss?.() ?? true;
     if (message !== undefined && !binding.accessLossNotified) {
       // Claim the notice before displaying it, independently of retryable rescue/trash.
       // A failed write leaves it unclaimed so recovery can still notify once.
       await this.store.setBinding({ ...binding, accessLossNotified: true });
       binding.accessLossNotified = true;
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) return;
       this.binding = { ...binding };
       if (announceLoss) new Notice(message);
     }
-    if (message !== undefined || gate.role() === 'viewer') {
-      this.accessRescued = (this.accessRescued ?? 0) + await this.rescueAccessEdits(gate, snapshots);
-    }
-    if (generation !== this.generation) return false;
     if (message !== undefined) {
+      await this.rescueAccessEdits(gate, this.pendingAccessSnapshots);
+      if (generation !== this.generation) return;
       // The same trash routine as remote deletion; no permanent deletion or session change.
       await trashSyncedEntries(gate.adapter, (await this.store.nodes())
         .filter((node) => !gate.isRescuePath(node.path)));
-      if (generation !== this.generation) return false;
+      if (generation !== this.generation) return;
       await this.store.clear();
       const rescueFolder = gate.rescueFolder();
       this.binding = null;
@@ -904,64 +887,59 @@ export class RootRuntime {
       this.pendingDownloads.clear();
       await this.refreshStatus('off');
       this.onAccessLost(rescueFolder);
-      return false;
+      return;
     }
     this.binding = { ...binding };
-    this.restoreAfterAccessChange = gate.role() === 'viewer';
     await this.startNow(binding, generation);
-    if (generation !== this.generation || this.docs === null) return false;
+    if (generation !== this.generation || this.docs === null) return;
     await Promise.all([...live].map(async (id) => {
       if ((await this.store.nodes()).some((node) => node.id === id && node.kind === 'note')) {
         await this.docs?.attach(id, 'live');
       }
     }));
-    return generation === this.generation;
   }
 
-  /** The single notice for a role change; removal and leave announce only through the access-lost notice. */
-  private async announceAccessChange(gate: RoleGate, binding: Binding): Promise<void> {
-    const count = this.accessRescued ?? 0;
-    const kept = count === 0 ? ''
-      : ` ${count} unsynced ${count === 1 ? 'change was' : 'changes were'} kept in ${gate.rescueFolder()}.`;
-    let message: string | null = null;
-    if (gate.role() === 'viewer') {
-      message = `${binding.vaultName} is now view-only for you.${kept}`;
-    } else if (count > 0) {
-      message = `${binding.vaultName}: changes made while it was view-only were kept in ${gate.rescueFolder()}.`;
-    }
-    if (message !== null && binding.accessNoticeClaimed !== true) {
-      // This claim is independent of the retryable accessReset recovery flag.
-      await this.store.setBinding({ ...binding, accessNoticeClaimed: true });
-      binding.accessNoticeClaimed = true;
-      this.binding = { ...binding };
-      new Notice(message);
-    }
-    this.accessRescued = 0;
+  private async saveAccess(binding: Binding): Promise<void> {
+    if (await this.store.getBinding()) await this.store.setBinding(binding);
+    else await this.store.setPendingBinding(binding);
   }
 
-  private async completeAccessReset(binding: Binding): Promise<void> {
-    delete binding.accessReset;
-    delete binding.upgradeReset;
-    delete binding.accessNoticeClaimed;
-    await this.store.setBinding(binding);
-    this.binding = { ...binding };
+  private async announceAccessChange(binding: Binding): Promise<void> {
+    if (binding.role !== 'viewer' || !binding.accessReset || binding.accessNoticeClaimed) return;
+    await this.saveAccess({ ...binding, accessNoticeClaimed: true });
+    binding.accessNoticeClaimed = true;
+    new Notice(`${binding.vaultName} is now view-only for you${discardSuffix(binding.accessDiscardCount ?? 0)}`);
   }
 
-  /** everyCache: false after a viewer era, whose caches hold no refused local edits (R10). */
-  private async rescueAccessEdits(
-    gate: RoleGate,
-    snapshots = this.pendingAccessSnapshots,
-    everyCache = true,
-  ): Promise<number> {
-    // Rescues made here are counted by the gate, never announced one by one.
-    gate.beginBatch();
-    let count = 0;
-    try {
-      await this.rescueAccessEditsInner(gate, snapshots, everyCache);
-    } finally {
-      count = gate.endBatch();
+  /** Startup and role changes share the same read-only pass. Never feed rejected bytes to Yjs or the transfer queue. */
+  private async restoreSharedState(binding: Binding, generation: number): Promise<void> {
+    const tree = this.tree!;
+    const gate = this.roleGate!;
+    const reset = binding.accessReset || binding.upgradeReset;
+    await this.startupStep(tree.relist());
+    if (generation !== this.generation) return;
+    for (const node of tree.trackedNodes().values()) {
+      if (generation !== this.generation) return;
+      if (node.kind === 'note' && (reset || !await this.adapter.pathExists(node.path)
+        || !await this.noteFileUnchanged(node.path, node))) {
+        await this.startupStep(this.docs!.restoreSynced(node.id));
+      }
     }
-    return count;
+    if (generation !== this.generation) return;
+    if (reset) await this.startupStep(this.files!.restoreSharedFiles());
+    await this.startupStep(gate.discardUntracked());
+    await this.treeHost?.discardLocalChanges?.();
+    await this.store.setRelistRequired(false);
+    await this.store.setFilesReconciledAt(this.now());
+    await gate.finishRestore();
+    if (reset && generation === this.generation) {
+      await this.announceAccessChange(binding);
+      const complete = { ...binding };
+      const fields = ['accessReset', 'upgradeReset', 'accessNoticeClaimed', 'accessDiscardCount'] as const;
+      for (const field of fields) delete complete[field];
+      await this.saveAccess(complete);
+      for (const field of fields) delete binding[field];
+    }
   }
 
   /** A note file matching its last synced text, or a text the plugin knows the file is behind on, holds no own edit. */
@@ -970,10 +948,9 @@ export class RootRuntime {
     return hash === node.syncedSha256 || node.fileBehind?.includes(hash) === true;
   }
 
-  private async rescueAccessEditsInner(
+  private async rescueAccessEdits(
     gate: RoleGate,
     snapshots: Map<string, string>,
-    everyCache: boolean,
   ): Promise<void> {
     const nodes = await this.store.nodes();
     const queued = await this.store.queued();
@@ -990,9 +967,6 @@ export class RootRuntime {
       // Legacy caches do not record server acknowledgements. Preserve their text
       // conservatively before discarding CRDT edits that a later upgrade could replay.
       if (!snapshots.has(node.id) && updates.length === 0) continue;
-      // A viewer's cache is server state; only text unlike sync's last disk write is unique.
-      if (!everyCache && node.syncedSha256 !== null
-        && await sha256Bytes(new TextEncoder().encode(text)) === node.syncedSha256) continue;
       await gate.rescue(node.path, text);
     }
     for (const entry of await this.adapter.list()) {
@@ -1060,8 +1034,6 @@ export class RootRuntime {
     this.storageError = null;
     this.filesStartState = null;
     this.filesPreparationError = null;
-    this.stoppedPendingNotes = new Set();
-    this.stoppedRefusals = [];
     this.stateBeforeInventoryError = undefined;
     this.hashes.clear();
     this.setStatus({
@@ -1100,6 +1072,7 @@ export class RootRuntime {
         ...(this.rescue === undefined ? {} : { rescue: this.rescue }),
         notice: (message) => { new Notice(message); },
         onRescueFolderReady: this.onRescueFolderReady,
+        owns: this.owns,
         tree: { trackedNodes: nodes, restore: async (node) => {
           if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
           else await files.download(node.id);
@@ -1118,7 +1091,7 @@ export class RootRuntime {
         roleChangeActive: () => roleChangeGeneration === this.generation && this.binding !== null
           && this.binding.serviceUrl === binding.serviceUrl && this.binding.userId === binding.userId
           && this.binding.vaultId === binding.vaultId,
-        persist: async () => { if (initial === undefined) await this.store.setBinding(binding); },
+        persist: () => initial === undefined ? this.store.setBinding(binding) : this.store.setPendingBinding(binding),
         changed: () => {
           if (!accessReady) return;
           this.changeAccess(binding, roleGate);
@@ -1130,27 +1103,34 @@ export class RootRuntime {
       const checkAccess = monitor === null ? {} : { checkAccess: (reason: Parameters<AccessMonitor['check']>[0]) => monitor.check(reason) };
       await this.startupStep<unknown>(monitor?.check('feed') ?? Promise.resolve());
       if (generation !== this.generation) return { committed, connected: false };
-      // An initial bind has no viewer era to preserve: its plan runs under the current role.
-      if (initial !== undefined) delete binding.upgradeReset;
-      if (binding.accessReset === true || binding.upgradeReset === true) {
-        const rescued = await this.startupStep(this.rescueAccessEdits(roleGate, this.pendingAccessSnapshots, binding.accessReset === true));
-        if (this.accessRescued !== null) this.accessRescued += rescued;
-        // Started after an access change settled elsewhere (e.g. a restart): announce it here, once.
-        else if (roleGate.role() === 'viewer' || rescued > 0) {
-          this.accessRescued = rescued;
-          try {
-            await this.startupStep(this.announceAccessChange(roleGate, binding));
-          } finally {
-            this.accessRescued = null;
-          }
+      roleGate.restoring = roleGate.role() === 'viewer';
+      if (roleGate.restoring) {
+        if (initial !== undefined) await initial.beforeApply?.();
+        if (binding.accessReset && binding.accessDiscardCount === undefined) {
+          const count = (await this.startupStep(this.uploadSnapshot())).discardCount;
+          await this.saveAccess({ ...binding, accessDiscardCount: count });
+          binding.accessDiscardCount = count;
         }
-        this.restoreAfterAccessChange = true;
-        cachedNodes.clear();
-        for (const node of await this.startupStep(this.store.nodes())) cachedNodes.set(node.id, node);
+        if (binding.accessReset || binding.upgradeReset || (await this.store.queued()).length ||
+          (await this.store.noteUploads()).length || (await this.store.transfers()).length ||
+          (await this.store.pendingHooks()).some((hook) => hook.kind === 'upload' || hook.kind.endsWith('Locally')) ||
+          (await this.store.bindingJournal()).some(({ action }) => action !== 'server' && action !== 'folder')) {
+          await this.startupStep(this.store.resetRefusedWork(binding));
+          this.observedPaths.clear();
+          this.pendingAccessSnapshots.clear();
+        }
       }
+      this.stoppedPendingNotes = new Set();
+      this.stoppedRefusals = [];
       accessReady = true;
       const adapter = isSharedBinding(binding) ? roleGate.adapter : this.adapter;
       const byteBudget = this.byteBudget;
+      const postThumbnail = async (post: () => Promise<void>) => {
+        if (generation !== this.generation || roleGate.role() === 'viewer') return;
+        const write = post();
+        this.thumbnailWrites.add(write);
+        try { await write; } finally { this.thumbnailWrites.delete(write); }
+      };
       const thumbnails = new ThumbnailService({
         byteBudget,
         transferLane: this.transferLane,
@@ -1158,12 +1138,8 @@ export class RootRuntime {
         api: {
           getContentThumbnail: (...args) => this.api.getContentThumbnail(...args),
           getVersionThumbnail: (...args) => this.api.getVersionThumbnail(...args),
-          putContentThumbnail: async (...args) => {
-            if (roleGate.role() !== 'viewer') await this.api.putContentThumbnail(...args);
-          },
-          putVersionThumbnail: async (...args) => {
-            if (roleGate.role() !== 'viewer') await this.api.putVersionThumbnail(...args);
-          },
+          putContentThumbnail: (...args) => postThumbnail(() => this.api.putContentThumbnail(...args)),
+          putVersionThumbnail: (...args) => postThumbnail(() => this.api.putVersionThumbnail(...args)),
         },
         store: this.store,
         renderer: this.createThumbnailRenderer(),
@@ -1451,7 +1427,7 @@ export class RootRuntime {
       this.files = files;
       await this.startupStep(refreshStorage());
       if (generation !== this.generation) return { committed, connected: false };
-      if (restorePending) {
+      if (restorePending && !roleGate.restoring) {
         // Restore the durable copy before a relist can create empty notes and consume hand-over baselines.
         for (const node of cachedNodes.values()) {
           if (node.parentId !== null && cachedNodes.has(node.parentId)) continue;
@@ -1461,33 +1437,25 @@ export class RootRuntime {
       await this.startupStep(tree.start());
       if (generation !== this.generation) return { committed, connected: false };
       treeReady = true;
-      if (await this.store.relistRequired()) {
+      const restoring = roleGate.restoring;
+      if (!restoring && await this.store.relistRequired()) {
         await this.startupStep(tree.relist());
         await this.store.setRelistRequired(false);
-      }
-      if (this.restoreAfterAccessChange) {
-        await this.startupStep(tree.relist());
-        for (const node of tree.trackedNodes().values()) {
-          if (node.kind === 'note') await this.startupStep(docs.restoreSynced(node.id));
-          else if (node.kind === 'file' && !await this.startupStep(adapter.pathExists(node.path))) await this.startupStep(files.download(node.id));
-        }
-        this.restoreAfterAccessChange = false;
-        // A live transition announces first, then clears the reset and its notice claim.
-        // Restart recovery has no outer batch and can finish the reset here.
-        if (initial === undefined && this.accessRescued === null) await this.startupStep(this.completeAccessReset(binding));
       }
       await this.startupStep(files.recoverPlaceholderRenames(async (change) => {
         if (await roleGate.admit(change) === 'pass') await tree.onLocalChange(change);
       }));
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined) {
-        for await (const progress of applyBinding(initial.plan, {
+        // Keep the placement journal for interrupted setup. Only server entries may run in a read-first pass.
+        const plan = restoring ? { ...initial.plan, localOnly: [], differ: [] } : initial.plan;
+        for await (const progress of applyBinding(plan, {
           tree,
           docs,
           adapter,
           store: this.store,
           deviceName: this.deviceName,
-          ...(initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
+          ...(restoring || initial.beforeApply === undefined ? {} : { beforeApply: initial.beforeApply }),
         })) {
           this.lifecycleSignal?.throwIfAborted();
           if (generation !== this.generation) return { committed, connected: false };
@@ -1495,6 +1463,10 @@ export class RootRuntime {
         }
       }
 
+      if (restoring) {
+        await this.restoreSharedState(binding, generation);
+        if (generation !== this.generation) return { committed, connected: false };
+      }
       this.routedChange = (change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return Promise.resolve();
         const creating = change.type === 'create';
@@ -1506,7 +1478,7 @@ export class RootRuntime {
           const activeDocs = this.docs;
           const activeFiles = this.files;
           if (activeTree === null || activeDocs === null || activeFiles === null || generation !== this.generation) return;
-          if (await roleGate.admit(change) === 'handled') return;
+          if (await roleGate.admit(change) === 'handled' || generation !== this.generation) return;
           const trackedFile = [...activeTree.trackedNodes().values()]
             .find((node) => node.kind === 'file' && node.path === change.path);
           let treeChanged = false;
@@ -1578,14 +1550,6 @@ export class RootRuntime {
               await tree.relist();
               if (!filesStartActive()) return;
               this.notifyNodes();
-            }
-            if (roleGate.role() === 'viewer') {
-              const tracked = new Set([...tree.trackedNodes().values()].map((node) => node.path));
-              for (const entry of await adapter.list()) {
-                if (entry.kind === 'file' && !tracked.has(entry.path)) {
-                  await roleGate.admit({ type: 'create', path: entry.path, kind: 'file' });
-                }
-              }
             }
             const adopted = await tree.adoptUntrackedFiles();
             if (!filesStartActive()) return;
@@ -1726,6 +1690,7 @@ export class RootRuntime {
     await this.changeTail;
     this.docs = null;
     await disposing;
+    await Promise.allSettled(this.thumbnailWrites);
     // Cancelled handlers never reached admission; preservation still runs. Provenance
     // is durable, so a failed move is retried when the next gate initializes.
     await this.roleGate?.drain().catch(() => undefined);
@@ -1756,12 +1721,17 @@ export class RootRuntime {
         this.retiredFiles.add(this.files);
         this.files.dispose();
       }
+      if (this.thumbnails && this.tree) {
+        const drain = this.thumbnails.handOver([...this.tree.trackedNodes().keys()]);
+        this.thumbnailWrites.add(drain);
+        void drain.then(() => this.thumbnailWrites.delete(drain), () => this.thumbnailWrites.delete(drain));
+      }
       this.thumbnails?.dispose();
       this.thumbnails = null;
       this.localFilesStatus = null;
     }
     // dispose() marks the manager first and synchronously rejects network waits.
-    if (this.docs) this.stoppedPendingNotes = this.docs.pendingNoteIds();
+    if (this.docs) this.stoppedPendingNotes = new Set([...this.stoppedPendingNotes, ...this.docs.pendingNoteIds()]);
     void this.docs?.dispose();
   }
 

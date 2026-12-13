@@ -10,6 +10,10 @@ import { classify, pathKey } from './paths';
 import type { FileState, LocalNode, LocalStore, QueuedOp, Transfer } from './store';
 import { belowMount, type TreeRefusal } from './tree';
 
+export function discardSuffix(count: number): string {
+  return count > 0 ? ` · ${count} unsent changes discarded` : '';
+}
+
 export interface UploadEntry {
   key: string;
   nodeId: string | null;

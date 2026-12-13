@@ -1383,9 +1383,17 @@ describe('SyncEngine multi-root core', () => {
     api.acceptInvitation.mockResolvedValue({ vault: { id: ROOT_B, name: 'Shared', role: 'editor', ownerName: 'Owner' } });
     f.vault.calls.length = 0;
 
+    // This placement fixture has no document server. Keep the mount read-only until its fresh restore completes.
+    const release = deferred<void>();
+    const restore = vi.spyOn(DocManager.prototype, 'restoreSynced').mockImplementationOnce(() => release.promise);
     const accepted = await actions.acceptInvitation(OP_A);
+    const readOnly = f.engine.isReadOnly('A/Shared/Note.md');
+    release.resolve();
+    await f.engine.runtime(ROOT_B)!.accessSettled;
 
     expect(accepted).toMatchObject({ rootId: ROOT_B, path: 'A/Shared' });
+    expect(readOnly).toBe(true);
+    expect(restore).toHaveBeenCalledWith(NOTE_B);
     expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'A/Shared', role: 'editor',
       mount: { parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER } });
     expect(f.engine.runtime(ROOT_B)!.roleGate!.role()).toBe('editor');
@@ -2813,7 +2821,7 @@ describe('SyncEngine multi-root core', () => {
     expect(await second.vault.readText('Fresh.md')).toBe('second device edit');
   });
 
-  it.each(['note', 'file', 'viewer'] as const)('P2b F17 file-root %s rescue is vault-local and survives removal and restart', async (kind) => {
+  it.each(['note', 'file', 'viewer'] as const)('P2b F17 file-root %s handles access refusals within its placement', async (kind) => {
     const fixture = await fileRootFixture(kind === 'viewer' ? 'viewer' : 'owner');
     if (kind === 'file') {
       fixture.nodes.set(ROOT_A, [nodeView(NOTE_A, 'Note.md', 'file')]);
@@ -2821,6 +2829,11 @@ describe('SyncEngine multi-root core', () => {
       await store.mutate({ putNodes: [localNode(NOTE_A, 'Note.md', 'file', null, 5)] });
       store.close();
       fixture.engine.pauseTransfers();
+    }
+    if (kind === 'viewer') {
+      const store = await openLocalStore('store-a', fixture.idb);
+      await seedSyncedNote(store, NOTE_A, 'alpha');
+      store.close();
     }
     await fixture.engine.startAll();
     const rename = fixture.vault.rename.bind(fixture.vault);
@@ -2831,22 +2844,24 @@ describe('SyncEngine multi-root core', () => {
     await fixture.vault.writeText('Note.md', 'private unsynced bytes');
     if (kind === 'viewer') {
       fixture.vault.emit({ type: 'modify', path: 'Note.md', kind: 'file' });
-      await vi.waitFor(async () => expect((await fixture.vault.list()).some(({ path }) =>
-        path.includes('Unsynced changes/') && path.endsWith('.md'))).toBe(true));
-    } else await fixture.engine.stopRoot(ROOT_A, 'removed');
+      await vi.waitFor(async () => expect(await fixture.vault.readText('Note.md')).toBe('alpha'));
+      expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
+      expect(await fixture.vault.pathExists('Unsynced changes')).toBe(false);
+      expect(await fixture.vault.readText('B/Note.md')).toBe('bravo');
+      await fixture.engine.stop();
+      return;
+    }
+    await fixture.engine.stopRoot(ROOT_A, 'removed');
     const rescues = (await fixture.vault.list()).filter(({ path }) => path.includes('Unsynced changes/') && path.endsWith('.md'));
     expect(rescues.length).toBeGreaterThan(0);
     expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
     expect(await fixture.registry.localPaths()).toContain(rescues[0]!.path.split('/')[0]);
-    if (kind === 'viewer') expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
-    else {
-      const restored = fixture.engine.createRootRecord({ id: ROOT_A, name: 'Note.md', kind: 'file',
-        role: 'owner', ownerName: '', parent: null, leadRootId: null }, 'Note.md');
-      await fixture.engine.startRoot(restored);
-      expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
-      expect(await fixture.engine.nodeIdForPath('Note.md')).toBe(NOTE_A);
-      expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
-    }
+    const restored = fixture.engine.createRootRecord({ id: ROOT_A, name: 'Note.md', kind: 'file',
+      role: 'owner', ownerName: '', parent: null, leadRootId: null }, 'Note.md');
+    await fixture.engine.startRoot(restored);
+    expect(fixture.engine.rootRecord(ROOT_A)?.path).toBe('Note.md');
+    expect(await fixture.engine.nodeIdForPath('Note.md')).toBe(NOTE_A);
+    expect(await fixture.vault.readText(rescues[0]!.path)).toBe('private unsynced bytes');
     await fixture.engine.stop();
     // A vault-top containing root must never adopt the external rescue namespace.
     const remaining = (await fixture.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;

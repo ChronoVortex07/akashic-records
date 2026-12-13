@@ -678,7 +678,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (!await this.deleteEmptyPlaceholder(node) &&
         (this.uploads.has(nodeId) || !await this.localBytesCommitted(node))) {
       if (await this.deps.adapter.stat(node.path) !== null) {
-        if (this.deps.preserveRemoved !== undefined) await this.deps.preserveRemoved(node);
+        if (this.deps.roleGate?.role() !== 'viewer' && this.deps.preserveRemoved) await this.deps.preserveRemoved(node);
         else await this.split(node, true);
       }
     }
@@ -1056,18 +1056,27 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     await this.saveState({ ...state, pinned: true });
   }
 
+  /** Use normal download policy without pinning every attachment. Propagate failures to the reset journal. */
+  async restoreSharedFiles(): Promise<void> {
+    await this.run(async () => {
+      for (const node of this.deps.nodes().values()) if (node.kind === 'file') await this.reconcile(node.id, true);
+      await this.drain();
+    });
+    await this.waitForLaneJobs();
+  }
+
   private async reconcile(nodeId: string, remote: boolean): Promise<void> {
     await this.flushOwnership();
     const node = this.node(nodeId);
     if (!node || this.disposed) return;
-    const pending = await this.deps.pendingLocalChanges?.() ?? [];
+    const pending = this.deps.roleGate?.restoring ? [] : await this.deps.pendingLocalChanges?.() ?? [];
     if (pending.some((change) => {
       if (change.type !== 'rename' && change.type !== 'delete') return false;
       const path = change.type === 'rename' ? change.oldPath : change.path;
       return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
     })) return;
     if (this.deps.roleGate?.role() === 'viewer' && this.uploads.has(nodeId)) {
-      if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.preserve(node.path);
+      if (await this.deps.adapter.pathExists(node.path)) await this.deps.roleGate.discard(node.path, 'file');
       await this.deleteUpload(nodeId);
       await this.queueDownloadInternal(node, true);
       return;
@@ -1123,7 +1132,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
     if (stat.size > this.maxBytes()) {
       if (this.deps.roleGate?.role() === 'viewer') {
-        await this.deps.roleGate.preserve(node.path);
+        await this.deps.roleGate.discard(node.path, 'file');
         await this.queueDownloadInternal(node, true);
         return;
       }
@@ -1240,7 +1249,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
 
   private async split(node: LocalNode, localOnly?: boolean): Promise<void> {
     if (this.deps.roleGate?.role() === 'viewer') {
-      await this.deps.roleGate.preserve(node.path);
+      await this.deps.roleGate.discard(node.path, 'file');
       return;
     }
     // Pending creation proves intent, not ownership. An empty occupant may be our
@@ -1267,7 +1276,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (this.deps.roleGate?.role() === 'viewer') {
       const node = this.node(nodeId);
       if (node) {
-        await this.deps.roleGate.preserve(node.path);
+        await this.deps.roleGate.discard(node.path, 'file');
         await this.deleteUpload(nodeId);
         await this.queueDownloadInternal(node, true);
       }

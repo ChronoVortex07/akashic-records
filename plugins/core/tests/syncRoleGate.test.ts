@@ -28,14 +28,13 @@ async function fixture(role: Binding['role'] = 'viewer') {
 }
 
 describe('RoleGate', () => {
-  it('viewer edit is rescued and the shared note restored', async () => {
+  it('viewer edit is discarded and the shared note restored', async () => {
     const f = await fixture();
     await f.vault.writeText('Note.md', 'private');
     expect(await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' })).toBe('handled');
-    expect(await f.vault.readBinary('Unsynced changes/Note (2026-12-06 14-05).md'))
-      .toEqual(new TextEncoder().encode('private'));
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
     expect(await f.vault.readText('Note.md')).toBe('shared');
-    expect(f.notice).toHaveBeenCalledWith("Note.md can't be synced (view only). Your version is in Unsynced changes.");
+    expect(f.notice).toHaveBeenCalledWith("Note.md can't be synced (view only).");
   });
 
   it('repeated viewer edits show one notice within the throttle window, then again later', async () => {
@@ -49,18 +48,21 @@ describe('RoleGate', () => {
       await gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
     }
     expect(f.notice).toHaveBeenCalledTimes(1);
-    now += 60_000;
+    now += 9_999;
+    await f.vault.writeText('Note.md', 'still throttled');
+    await gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
+    expect(f.notice).toHaveBeenCalledTimes(1);
+    now++;
     await f.vault.writeText('Note.md', 'later');
     await gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
     expect(f.notice).toHaveBeenCalledTimes(2);
   });
 
-  it('rescues inside a batch raise no notice and are counted', async () => {
+  it('suppresses viewer attempt notices while a role change drains', async () => {
     const f = await fixture();
-    f.gate.beginBatch();
-    await f.gate.rescue('a.md', 'a');
-    await f.gate.rescue('b.md', 'b');
-    expect(f.gate.endBatch()).toBe(2);
+    f.gate.freeze();
+    f.gate.refusedWrite('a.md');
+    f.gate.refusedWrite('b.md');
     expect(f.notice).not.toHaveBeenCalled();
   });
 
@@ -102,12 +104,45 @@ describe('RoleGate', () => {
     expect((await f.store.getBinding())?.rescueFolderNonce).toBeUndefined();
   });
 
-  it('viewer-created file moves to the rescue folder', async () => {
+  it('deletes new viewer folders bottom-up and consumes its own events', async () => {
     const f = await fixture();
-    await f.vault.writeText('new.bin', 'private');
-    await f.gate.admit({ type: 'create', path: 'new.bin', kind: 'file' });
-    expect(await f.vault.stat('new.bin')).toBeNull();
-    expect(await f.vault.readText('Unsynced changes/new (2026-12-06 14-05).bin')).toBe('private');
+    const echoes: LocalChange[] = [];
+    f.gate.adapter.onChange((change) => echoes.push(change));
+    await f.vault.writeText('New folder/sub/new.bin', 'private');
+    await f.gate.admit({ type: 'create', path: 'New folder', kind: 'folder' });
+    expect(await f.vault.pathExists('New folder')).toBe(false);
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent').map(({ path }) => path))
+      .toEqual(['New folder/sub/new.bin', 'New folder/sub', 'New folder']);
+    for (const event of echoes) expect(await f.gate.admit(event)).toBe('handled');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
+    expect(f.notice).toHaveBeenCalledOnce();
+  });
+
+  it('keeps mount descendants and local exclusions when a parent has new viewer files', async () => {
+    const f = await fixture();
+    const folder = { ...[...f.nodes.values()][0]!, id: '4'.repeat(32), kind: 'folder' as const,
+      name: 'Mount', path: 'New/Mount', mount: { rootId: '5'.repeat(32), kind: 'folder' as const } };
+    await f.store.mutate({ putNodes: [folder], putUnsyncable: [
+      { path: 'New/Local', kind: 'folder', nodeId: '6'.repeat(32), reason: 'preserved-local' },
+    ] });
+    await f.vault.writeText('New/Mount/keep.md', 'mounted');
+    await f.vault.writeText('New/Local/keep.md', 'local');
+    await f.vault.writeText('New/refused.md', 'refused');
+    await f.gate.admit({ type: 'create', path: 'New', kind: 'folder' });
+    expect(await f.vault.pathExists('New/refused.md')).toBe(false);
+    expect(await f.vault.readText('New/Mount/keep.md')).toBe('mounted');
+    expect(await f.vault.readText('New/Local/keep.md')).toBe('local');
+  });
+
+  it('restores an occupied source without keeping either viewer version', async () => {
+    const f = await fixture();
+    await f.vault.rename('Note.md', 'Moved.md');
+    await f.vault.writeText('Note.md', 'replacement');
+    await f.vault.writeText('Moved.md', 'edited');
+    await f.gate.admit({ type: 'rename', oldPath: 'Note.md', path: 'Moved.md', kind: 'file' });
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    expect(await f.vault.pathExists('Moved.md')).toBe(false);
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
 
   it.each(['rename', 'move', 'delete', 'config move', 'rescue move'] as const)('viewer %s of a shared file is undone locally', async (type) => {
@@ -179,7 +214,7 @@ describe('RoleGate', () => {
     next.dispose();
   });
 
-  it('consumes plugin writes but rescues an external edit racing their delayed event', async () => {
+  it('consumes plugin writes but reverts an external edit racing their delayed event', async () => {
     const f = await fixture();
     await f.gate.adapter.writeText('Note.md', 'remote');
     await f.gate.admit({ type: 'modify', path: 'Note.md', kind: 'file' });
@@ -300,9 +335,6 @@ describe('RoleGate', () => {
     for (const change of queued) expect(await f.gate.admit(change)).toBe('handled');
     expect(await f.vault.readText('Note.md')).toBe('shared');
     const files = (await f.vault.list()).filter((entry) => entry.kind === 'file');
-    expect(files.filter((entry) => !f.gate.isRescuePath(entry.path)).map((entry) => entry.path)).toEqual(['Note.md']);
-    const rescued = await Promise.all(files.filter((entry) => f.gate.isRescuePath(entry.path))
-      .map((entry) => f.vault.readText(entry.path)));
-    expect(rescued).toContain('viewer edit');
+    expect(files.map(({ path }) => path)).toEqual(['Note.md']);
   });
 });

@@ -83,7 +83,7 @@ describe('syncEditorExtension', () => {
     view.dispatch({ changes: { from: 0, insert: 'private' } });
     expect(view.state.doc.toString()).toBe('shared');
     pending.resolve(f.document);
-    await waitFor(() => f.engine.ingestDisk.mock.calls.length > 0, 'viewer did not bind');
+    await waitFor(() => f.engine.awareness.mock.calls.length > 0, 'viewer did not bind');
     view.dispatch({ changes: { from: 0, insert: 'private' } });
     expect(f.document.getText('content').toString()).toBe('shared');
     view.destroy();
@@ -290,6 +290,45 @@ describe('syncEditorExtension', () => {
     await waitFor(() => view.state.doc.toString() === 'server', 'replacement did not bind');
     expect(fixture.engine.detach).toHaveBeenCalledWith(NOTE_ID);
     view.destroy();
+  });
+
+  it('a viewer-era difference never publishes after an upgrade, including through undo', async () => {
+    const server = await makeServer('hello');
+    const store = await makeStore();
+    const vault = new MemoryVault({ 'Note.md': 'hello' });
+    await putNote(store, vault);
+    const shared: Binding = { ...binding(server), role: 'viewer', ownerName: 'Alex' };
+    await store.setBinding(shared);
+    const engine = await makeEngine(server, store, vault);
+    runningEngines.push(engine);
+    await engine.start(shared);
+    const view = editorView('hello', engine, history(), keymap.of(historyKeymap));
+    try {
+      await waitFor(() => userOf(engine.awareness(NOTE_ID))?.uid === USER_ID, 'viewer did not bind');
+      const before = engine.awareness(NOTE_ID);
+      const attach = engine.attach.bind(engine);
+      const release = deferred<void>();
+      vi.spyOn(engine, 'attach').mockImplementation(async (...args) => {
+        await release.promise;
+        return attach(...args);
+      });
+      await store.setBinding({ ...shared, role: 'editor' });
+      await engine.accessMonitor!.check('kick');
+      // Obsidian can supply a stale snapshot while the old collaboration binding is retired.
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: 'private' }, filter: false });
+      release.resolve();
+      await engine.accessSettled;
+      await waitFor(() => engine.awareness(NOTE_ID) !== before && userOf(engine.awareness(NOTE_ID))?.uid === USER_ID,
+        'upgraded editor did not rebind');
+      expect(view.state.doc.toString()).toBe('hello');
+      view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+      expect(view.state.doc.toString()).toBe('hello');
+      expect(await vault.readText('Note.md')).toBe('hello');
+      expect(server.liveText(NOTE_ID)).toBe('hello');
+      expect(await store.noteUploads()).toEqual([]);
+    } finally { view.destroy(); }
   });
 
   it('local undo does not undo a remote edit', async () => {

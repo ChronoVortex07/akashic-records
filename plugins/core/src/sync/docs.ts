@@ -318,7 +318,7 @@ export class DocManager implements DocHooks {
       if (node === null) return;
       const state = await this.state(nodeId);
       await this.enqueueLifecycle(state, async () => {
-        if (await this.preserveViewerText(state, node, text)) return;
+        if (this.roleGate?.role() === 'viewer') return this.restoreState(state);
         // Startup may have ingested a save while this editor was detached.
         const ingested = state.work.ingestedHandover;
         if (ingested !== undefined) {
@@ -352,16 +352,33 @@ export class DocManager implements DocHooks {
   /** Viewer restores can use the last durable server state while the transport is offline. */
   async restoreSynced(nodeId: string): Promise<void> {
     this.ensureActive();
-    await this.ready(nodeId);
+    await this.startup;
     const state = await this.state(nodeId);
-    await this.enqueueLifecycle(state, async () => {
-      if (state.needsServerDiskBaseline) {
+    await this.enqueueLifecycle(state, () => this.restoreState(state));
+  }
+
+  private async restoreState(state: ManagedDoc): Promise<void> {
+    if (state.needsServerDiskBaseline) {
+      try {
         await this.connect(state);
+        if (this.isRevoked(state.nodeId)) throw new Error('Document access was revoked during restoration');
         await this.awaitDurable(state);
         await this.alignDiskBaseline(state);
+      } catch (error) {
+        if (!this.disposed && this.roleGate?.role() === 'viewer') {
+          state.work.reconcileDisk = true;
+          this.replay.schedule(state.work);
+          const node = await this.note(state.nodeId);
+          if (node && await this.adapter.stat(node.path) &&
+            await sha256(await this.adapter.readText(node.path)) !== node.syncedSha256) {
+            await this.roleGate.discard(node.path, 'file');
+          }
+        }
+        throw error;
       }
-      await this.performWriteBack(state, undefined, true);
-    });
+    }
+    await this.performWriteBack(state, true);
+    state.work.reconcileDisk = false;
   }
 
   async noteCreatedLocally(nodeId: string): Promise<void> {
@@ -378,7 +395,7 @@ export class DocManager implements DocHooks {
       if (current === null || await this.adapter.stat(current.path) === null) return;
       const text = await this.adapter.readText(current.path);
       if (this.isStaleFile(state, text) || current.fileBehind?.includes(await sha256(text))) return;
-      if (await this.preserveViewerText(state, current, text)) return;
+      if (this.roleGate?.role() === 'viewer') return this.restoreState(state);
       this.applyDiskText(state, text);
       await this.awaitDurable(state);
       await this.compactStable(state);
@@ -592,6 +609,7 @@ export class DocManager implements DocHooks {
   }
 
   private async reconcileStartup(): Promise<void> {
+    if (this.roleGate?.restoring) return;
     const nodes = ownedTreeNodes(await this.store.nodes()).filter((node) => node.kind === 'note');
     const uploads = new Map((await this.store.noteUploads()).map(({ nodeId, uploadId }) => [nodeId, uploadId]));
     const incoming = new Set((await this.store.pendingHooks())
@@ -704,6 +722,10 @@ export class DocManager implements DocHooks {
     const missing = await this.adapter.stat(node.path) === null;
     if (!this.canRetry(work)) return;
     try {
+      if (missing && work.reconcileDisk && this.roleGate?.role() === 'viewer') {
+        await this.restoreSynced(id);
+        return;
+      }
       if (work.disk?.snapshot || !missing && (work.disk || work.reconcileDisk)) {
         // Ingestion can hand off to a generation that settles before its
         // write-back. Keep the disk job until the whole operation succeeds.
@@ -806,7 +828,7 @@ export class DocManager implements DocHooks {
       }
       // An editor snapshot is not the file: record what the file actually holds alongside the baseline.
       const fileText = snapshot === undefined ? text : await this.readFileOrNull(currentNode.path);
-      if (await this.preserveViewerText(state, currentNode, text)) return;
+      if (this.roleGate?.role() === 'viewer') return this.restoreState(state);
       if (!state.needsServerDiskBaseline) {
         if (await this.acknowledgeMatchingDisk(state, currentNode, text, hash, fileText, previousBaseline)) return;
         // Ingestion persists the baseline before write-back can update the hash.
@@ -927,25 +949,7 @@ export class DocManager implements DocHooks {
     }
   }
 
-  /** All asynchronous disk ingestion, including durable creation-hook replay, uses this policy. */
-  private async preserveViewerText(state: ManagedDoc, node: LocalNode, text: string): Promise<boolean> {
-    if (this.roleGate?.role() !== 'viewer') return false;
-    let rescued: string | undefined;
-    if (state.needsServerDiskBaseline || text !== state.document.getText(TEXT_KEY).toJSON()
-      && text !== state.diskDocument.getText(TEXT_KEY).toJSON()) {
-      await this.roleGate.rescue(node.path, text);
-      rescued = text;
-    }
-    if (state.needsServerDiskBaseline) {
-      await this.connect(state);
-      await this.awaitDurable(state);
-      await this.alignDiskBaseline(state);
-    }
-    await this.performWriteBack(state, rescued);
-    return true;
-  }
-
-  private async performWriteBack(state: ManagedDoc, rescued?: string, restoring = false): Promise<void> {
+  private async performWriteBack(state: ManagedDoc, restoring = false): Promise<void> {
     const editorOwnsDisk = () => !restoring && this.roleGate?.role() !== 'viewer' && this.isOpenInEditor(state.nodeId);
     if (editorOwnsDisk()) return;
     await this.awaitDurable(state);
@@ -956,16 +960,13 @@ export class DocManager implements DocHooks {
       await this.rememberStaleFile(state, startedNode);
       const writes: Array<{ output: string; state: Uint8Array }> = [];
       let skipped = false;
-      let preserve: string | undefined;
       try {
         if (!restoring && this.roleGate?.role() !== 'viewer' && state.handoverBaseline !== undefined) {
           await this.ingestHandover(state, await this.adapter.readText(startedNode.path));
         }
         if ((restoring || this.roleGate?.role() === 'viewer') && !await this.adapter.pathExists(startedNode.path)) {
           // A crash before processText must leave durable text, never an empty restore residue.
-          // Exclusive creation leaves a racing file for the existing rescue/editor-safe write path.
-          const text = state.document.getText(TEXT_KEY).toJSON();
-          if (await this.adapter.createTextFile(startedNode.path, text)) rescued = text;
+          await this.adapter.createTextFile(startedNode.path, state.document.getText(TEXT_KEY).toJSON());
         }
         await this.adapter.processText(startedNode.path, (current) => {
           if (editorOwnsDisk()) {
@@ -973,14 +974,9 @@ export class DocManager implements DocHooks {
             return current;
           }
           if (restoring || this.roleGate?.role() === 'viewer') {
-            if (current !== rescued && current !== state.diskDocument.getText(TEXT_KEY).toJSON()
-              && current !== state.document.getText(TEXT_KEY).toJSON()
-              && !this.isStaleFile(state, current)
-              && !this.roleGate?.isOwnText(startedNode.path, current)) {
-              // processText is synchronous: keep the racing text on disk until its rescue is durable.
-              preserve = current;
-              return current;
-            }
+            if (current !== state.diskDocument.getText(TEXT_KEY).toJSON()
+              && current !== state.document.getText(TEXT_KEY).toJSON() && !this.isStaleFile(state, current)
+              && !this.roleGate?.isOwnText(startedNode.path, current)) this.roleGate?.refusedWrite(startedNode.path);
           } else if (!this.isStaleFile(state, current)) this.applyDiskText(state, current);
           const output = state.document.getText(TEXT_KEY).toJSON();
           writes.push({ output, state: Y.encodeStateAsUpdate(state.document) });
@@ -992,11 +988,6 @@ export class DocManager implements DocHooks {
         throw error;
       }
       if (skipped) return;
-      if (preserve !== undefined) {
-        await this.roleGate!.rescue(startedNode.path, preserve);
-        rescued = preserve;
-        continue;
-      }
       const written = writes[0];
       if (written === undefined) throw new Error('Atomic note write did not process the note text');
 
@@ -1045,6 +1036,7 @@ export class DocManager implements DocHooks {
   }
 
   private async loadAttachmentState(nodeId: string): Promise<ManagedDoc> {
+    if (this.roleGate?.role() === 'viewer') return this.state(nodeId);
     const node = await this.note(nodeId);
     let diskText: string | undefined;
     if (node !== null) {

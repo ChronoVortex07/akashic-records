@@ -62,6 +62,7 @@ export interface TreeApi {
 
 export interface TreeSyncHost {
   pendingLocalChanges?(): Promise<LocalChange[]>;
+  discardLocalChanges?(): Promise<void>;
   onMounted(mountNodeId: string, rootId: string, kind: RootKind): Promise<void>;
   mountPathChanged?(rootId: string): Promise<void>;
   prepareNestedDeleteUndo?(path: string): Promise<void>;
@@ -461,7 +462,7 @@ export class TreeSync {
     const entryPaths = new Set(entries.map((entry) => entry.path));
     const queued = await this.store.queued();
     const queuedIds = new Set(queued.map((operation) => operation.node_id));
-    const pendingChanges = await this.host?.pendingLocalChanges?.() ?? [];
+    const pendingChanges = this.roleGate?.restoring ? [] : await this.host?.pendingLocalChanges?.() ?? [];
     const pendingIds = new Set([...this.localNodes.values()].filter((node) => pendingChanges.some((change) => {
       const path = change.type === 'rename' ? change.oldPath : change.path;
       return nameKey(node.path) === nameKey(path) || nameKey(node.path).startsWith(`${nameKey(path)}/`);
@@ -503,6 +504,12 @@ export class TreeSync {
     const missingIds = new Set([...this.localNodes.values()]
       .filter((local) => !remoteIds.has(local.id) && !protectedIds.has(local.id) && !this.belowMount(local.path, local.id))
       .map((local) => local.id));
+    if (this.roleGate?.restoring) {
+      // The subsequent owned-path sweep handles rejected creates and old placements.
+      if (missingIds.size) await this.store.forgetNodes([...missingIds]);
+      for (const id of missingIds) this.deleteNode(id);
+      return;
+    }
     for (const local of [...this.localNodes.values()]) {
       if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
       const removalIds = await this.removeTrackedEntries(local.id);
@@ -766,8 +773,16 @@ export class TreeSync {
         response = await this.api.applyOps(this.vaultId, batch.map(wireOperation));
       } catch (error) {
         if (error instanceof SyncApiError && error.kind === 'not_found') {
-          await this.checkAccess?.('refusal');
+          const access = await this.checkAccess?.('refusal');
           if (this.disposed) return;
+          // applyOps rejects the whole batch. An authenticated editor can write but cannot restore trash.
+          if (access === 'unchanged' && this.roleGate?.role() === 'editor') {
+            const denied = batch.filter((op) => op.type === 'restore');
+            if (denied.length) {
+              await this.store.mutate({ dequeueOpIds: denied.map((op) => op.op_id) });
+              continue;
+            }
+          }
         }
         this.scheduleRetry();
         return;
@@ -1529,7 +1544,7 @@ export class TreeSync {
         }
         repathed = this.repathedNodes(existing.path, desiredPath)
           .filter((candidate) => candidate.id !== existing.id);
-      } else if (!sourceExists && targetExists) {
+      } else if (targetExists && (!sourceExists || this.roleGate?.restoring)) {
         repathed = this.repathedNodes(existing.path, desiredPath)
           .filter((candidate) => candidate.id !== existing.id);
       } else if (!sourceExists) {
@@ -1648,9 +1663,10 @@ export class TreeSync {
     reserveLocal = false,
   ): Promise<string> {
     if (this.roleGate?.role() === 'viewer') {
-      const rescued = await this.roleGate.preserve(path);
+      await this.roleGate.discard(path, 'file');
+      if (await this.adapter.pathExists(path)) throw new Error('Shared path is occupied');
       await this.applyUpsert(node, deferredKey, true);
-      return rescued;
+      return path;
     }
     const reservedPaths = [...this.localNodes.values()].map((local) => local.path);
     const reserved = new Set(reservedPaths.map(pathKey));
@@ -1960,7 +1976,7 @@ export class TreeSync {
   /**
    * Every remote note reaches disk through exclusive creation, so an entry that appeared after
    * the caller's inventory is never replaced; false reports it. A new node then takes the
-   * occupied-path policy; a tracked note's changed hook merges it, or rescues it for a viewer.
+   * occupied-path policy; a tracked note's changed hook merges it, or reverts it for a viewer.
    */
   private async createRemoteEntry(kind: NodeKind, path: string): Promise<boolean> {
     if (kind === 'folder') {

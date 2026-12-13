@@ -5,7 +5,7 @@ import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
 import { defaultClock, type Clock } from '../client/connection';
-import { removalSegments, type RawVaultAdapter } from './adapter';
+import { removalSegments, type LocalChange, type RawVaultAdapter } from './adapter';
 import {
   containedRoots, containsPath, exactKind, overlaps, prunePlacementParents, samePlacement, sweepPlacement,
 } from './accessCleanup';
@@ -1690,6 +1690,18 @@ export class SyncEngine {
         } catch { return false; }
       },
       treeHost: {
+        discardLocalChanges: async () => {
+          // A delayed vault event (including a delete in its quiet window) predates the restored tree.
+          const owned = (path: string) => this.index.resolve(path)?.rootId === record.rootId;
+          const refused = (change: LocalChange) => owned(change.path) && (change.type !== 'rename' || owned(change.oldPath));
+          for (const change of this.arrivals.keys()) if (refused(change)) this.arrivals.delete(change);
+          for (const { id, change } of await this.registry.deferredVaultChanges()) {
+            if (refused(change)) {
+              this.replayGeneration++;
+              await this.registry.completeVaultChange(id);
+            }
+          }
+        },
         pendingLocalChanges: async () => (await this.registry.deferredVaultChanges()).flatMap(({ change }) => {
           const source = this.index.resolve(change.type === 'rename' ? change.oldPath : change.path);
           if (source?.rootId !== record.rootId) return [];
@@ -1761,12 +1773,19 @@ export class SyncEngine {
       },
       onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(record.kind === 'file' ? path : this.toVault(record.rootId, path), nonce),
     });
+    let token = runtime.bindingToken;
     held = {
       record,
       runtime,
       store,
       ownedStore,
-      offStatus: runtime.subscribe(() => this.emitStatus()),
+      offStatus: runtime.subscribe(() => {
+        if (token !== runtime.bindingToken) {
+          token = runtime.bindingToken;
+          this.editorBindingToken = {};
+        }
+        this.emitStatus();
+      }),
       offNodes: runtime.subscribeNodes(() => {
         if (record.kind === 'file') {
           const node = runtime.singleFileNode();
@@ -1833,7 +1852,8 @@ export class SyncEngine {
       if (saved.vaultId !== record.rootId) throw new Error('Root registry and local store disagree');
       this.validateBinding(saved);
       return { ...saved, serviceUrl: this.serviceUrl ?? saved.serviceUrl,
-        vaultName: record.name, role: record.role, ownerName: record.ownerName };
+        vaultName: record.name, ownerName: record.ownerName,
+        role: saved.role && saved.role !== 'owner' ? saved.role : record.role };
     }
     if (this.serviceUrl === undefined || this.accountUserId === undefined) {
       throw new Error('Root local store has no binding');
@@ -1949,7 +1969,7 @@ export class SyncEngine {
           await this.deleteQuietPromise;
           continue;
         }
-        const batch = this.pendingChanges.splice(0);
+        const batch = this.pendingChanges.splice(0).filter((change) => this.arrivals.has(change));
         const routed = this.withoutCoveredDeletes(batch);
         const deletedRoots = await this.deletedRoots(batch);
         for (const change of routed) {
@@ -2087,6 +2107,7 @@ export class SyncEngine {
       if (routed.type === 'root' || routed.type === 'into') {
         const runtime = this.held.get(routed.rootId)?.runtime;
         if (runtime === undefined) continue;
+        if (this.routingArrivals.has(change) && !this.arrivals.has(change)) return true;
         const work = runtime.handleChange(routed.change);
         this.trackRoutedWork(work, change);
         if (waitForWork) await work;

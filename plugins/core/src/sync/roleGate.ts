@@ -17,6 +17,7 @@ interface RoleGateDeps {
   adapter: VaultAdapter;
   tree: { trackedNodes(): ReadonlyMap<string, LocalNode>; restore(node: LocalNode): Promise<void> };
   store: LocalStore;
+  owns?(path: string): boolean;
   notice(message: string): void;
   clock: { now(): number };
   onRescueFolderReady?(path: string, nonce: string): void;
@@ -70,9 +71,9 @@ export class RoleGate {
   private rescueTail: Promise<unknown> = Promise.resolve();
   private provenanceTail: Promise<void> = Promise.resolve();
   private disposed = false;
-  /** Rescues made while an access change settles are counted, never announced one by one. */
-  private batchDepth = 0;
-  private batched = 0;
+  private frozen = false;
+  restoring = false;
+  private readonly duringRestore: LocalChange[] = [];
   private lastNoticeAt: number | null = null;
 
   constructor(private readonly deps: RoleGateDeps) {
@@ -86,7 +87,10 @@ export class RoleGate {
       this.ownEvents.set(change, receipt ?? null);
       // Capture provenance synchronously, before the engine queues admission. Later
       // renames update these same entries even when the intermediate paths are gone.
-      if (receipt === undefined) this.captureRescueEvent(change);
+      if (receipt === undefined) {
+        this.captureRescueEvent(change);
+        if (this.restoring) this.duringRestore.push(change);
+      }
       for (const listener of this.vaultListeners) listener(change);
     });
     const overrides: Partial<VaultAdapter> = {
@@ -177,7 +181,15 @@ export class RoleGate {
     await this.drain();
   }
 
-  role(): VaultRole { return this.binding?.role ?? 'owner'; }
+  role(): VaultRole { return this.restoring || this.binding?.upgradeReset ? 'viewer' : this.binding?.role ?? 'owner'; }
+  freeze(): void { this.frozen = true; }
+
+  async finishRestore(): Promise<void> {
+    for (const change of this.duringRestore) await this.admit(change);
+    this.duringRestore.length = 0;
+    this.restoring = false;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.offVault(); this.receipts.length = 0; this.ownText.clear();
@@ -224,22 +236,23 @@ export class RoleGate {
   }
 
   async admit(change: LocalChange): Promise<'pass' | 'handled'> {
+    if (this.frozen) return 'handled';
     if (!this.shared) return 'pass';
     if (await this.consumeOwnChange(change)) return 'handled';
     const rescue = this.rescueEvents.get(change) ?? this.captureRescueEvent(change);
     for (const entry of rescue.moved) await this.restoreRescueEntry(entry);
     if (rescue.source) return 'handled';
     const source = this.at(change.type === 'rename' ? change.oldPath : change.path);
+    if (this.frozen) return 'handled';
     if (this.role() === 'viewer' && change.type === 'rename' && source !== undefined) {
-      // A viewer's move of a shared entry always ends with that entry at its own path.
+      this.refusedWrite(source.path);
       if (await this.adapter.pathExists(change.path)) {
-        if (await this.adapter.pathExists(change.oldPath)) await this.preserve(change.oldPath);
-        await this.adapter.rename(change.path, change.oldPath);
-      } else if (!await this.adapter.pathExists(change.oldPath)) {
-        // A later queued rename or delete already moved the destination on. Whatever is
-        // there now is admitted by its own event; the shared entry is restored here.
-        await this.restore(source);
+        if (!await this.adapter.pathExists(source.path)) await this.adapter.rename(change.path, source.path);
+        else if (nameKey(change.path) !== nameKey(source.path) && !this.at(change.path)) {
+          await this.discard(change.path, change.kind);
+        }
       }
+      await this.restore(source);
       return 'handled';
     }
     if (rescue.destination || this.isRescuePath(change.path)) {
@@ -254,15 +267,49 @@ export class RoleGate {
     // The entry now at the event's path: a chained rename can land on a shared entry's path.
     const node = change.type === 'rename' ? this.at(change.path) : source;
     if (change.type === 'delete') {
-      if (node !== undefined) await this.restore(node);
+      if (node !== undefined) {
+        this.refusedWrite(node.path);
+        await this.restore(node);
+      }
     } else if (await this.adapter.pathExists(change.path)) {
       if (node?.kind === 'note' && node.syncedSha256 != null
         && await sha256Bytes(await this.adapter.readBinary(change.path)) === node.syncedSha256) return 'handled';
-      // Preserve by rename, so a writer racing the read cannot be silently overwritten.
-      if (node?.kind !== 'folder') await this.preserve(change.path);
+      this.refusedWrite(change.path);
+      if (node === undefined || node.kind === 'file') await this.discard(change.path, change.kind);
       if (node !== undefined) await this.restore(node);
     }
     return 'handled';
+  }
+
+  /** Only remove visible, owned entries. The adapter rechecks placement and emptiness at deletion. */
+  async discard(path: string, kind: 'file' | 'folder'): Promise<void> {
+    if (this.frozen) return;
+    const entries = kind === 'file' ? [{ path, kind }] : (await this.adapter.list())
+      .filter((entry) => within(entry.path, path)).sort((a, b) => b.path.length - a.path.length);
+    await this.removeEntries(entries);
+  }
+
+  async discardUntracked(): Promise<void> {
+    const tracked = new Set([...this.deps.tree.trackedNodes().values()].map((node) => nameKey(node.path)));
+    const entries = (await this.adapter.list()).filter((entry) => !tracked.has(nameKey(entry.path)));
+    await this.removeEntries(entries.sort((a, b) => b.path.length - a.path.length));
+  }
+
+  private async removeEntries(entries: { path: string; kind: 'file' | 'folder' }[]): Promise<void> {
+    if (!entries.length) return;
+    const [local, nodes] = await Promise.all([this.deps.store.unsyncable(), this.deps.store.nodes()]);
+    const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local'), ...nodes.filter((node) => node.mount)];
+    for (const { path, kind } of entries) {
+      const type = classify(path, kind, this.adapter.configDir);
+      if (!path || this.frozen || type === 'excluded' || type === 'not-synced' || this.isRescuePath(path)
+        || this.deps.owns?.(path) === false || protectedPaths.some((row) => within(path, row.path))) continue;
+      if (kind === 'folder') {
+        const listing = await this.adapter.listPath(path);
+        if (listing.files.length || listing.folders.length) continue;
+      }
+      this.refusedWrite(path);
+      await this.adapter.removePermanent(path, kind);
+    }
   }
 
   /**
@@ -339,12 +386,10 @@ export class RoleGate {
     this.persistProvenance();
   }
 
-  rescue(path: string, bytes: Uint8Array | string): Promise<string> {
+  rescue(path: string, text: string): Promise<string> {
     return this.serializeRescue(async () => {
       const destination = await this.destination(path);
-      if (typeof bytes === 'string') await this.rescueAdapter.writeText(destination, bytes);
-      else await this.rescueAdapter.writeBinary(destination, bytes);
-      this.notify(path);
+      await this.rescueAdapter.writeText(destination, text);
       return destination;
     });
   }
@@ -355,7 +400,6 @@ export class RoleGate {
       const destination = await this.destination(path);
       if (this.deps.rescue !== undefined) await this.deps.rescue.preserve(path, destination);
       else await this.adapter.rename(path, destination);
-      this.notify(path);
       return destination;
     });
   }
@@ -473,24 +517,14 @@ export class RoleGate {
       return;
     }
   }
-  /** Rescues until `endBatch` raise no notice; the caller reports the returned count once. */
-  beginBatch(): void { this.batchDepth++; }
-  endBatch(): number {
-    this.batchDepth = Math.max(0, this.batchDepth - 1);
-    if (this.batchDepth > 0) return 0;
-    const count = this.batched;
-    this.batched = 0;
-    return count;
-  }
-
-  private notify(path: string): void {
-    if (this.batchDepth > 0) { this.batched++; return; }
+  refusedWrite(path: string): void {
+    if (this.frozen || this.binding?.accessReset || this.binding?.upgradeReset) return;
     // An edit attempt in a read-only vault would otherwise notify on every keystroke: at most
     // one notice per window (global, not per file); a later attempt shows it again.
     const now = this.deps.clock.now();
     if (this.lastNoticeAt !== null && now - this.lastNoticeAt >= 0 && now - this.lastNoticeAt < NOTICE_WINDOW_MS) return;
     this.lastNoticeAt = now;
-    this.deps.notice(`${path.split('/').at(-1)!} can't be synced (view only). Your version is in ${this.rescueFolder()}.`);
+    this.deps.notice(`${path.split('/').at(-1)!} can't be synced (view only).`);
   }
   private serializeRescue<T>(action: () => Promise<T>): Promise<T> {
     const next = this.rescueTail.then(action);

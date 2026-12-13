@@ -90,13 +90,17 @@ export class AccessMonitor {
     const root = roots.find((entry) => entry.id === binding.vaultId);
     if (root === undefined) return this.lose();
     if (root.role === binding.role) return 'unchanged';
-    // A notice claim belongs only to the transition that created it. Persisting a later
-    // transition must leave that transition free to announce after recovery or restart.
-    delete binding.accessNoticeClaimed;
-    if (root.role === 'viewer') binding.accessReset = true;
-    // Disk changes from the viewer era were never admitted (including events the role change
-    // interrupts): they are preserved before the writable role reconciles anything.
-    else if (binding.role === 'viewer') binding.upgradeReset = true;
+    if (root.role === 'viewer' || binding.role === 'viewer') {
+      delete binding.accessDiscardCount;
+      delete binding.accessNoticeClaimed;
+      if (root.role === 'viewer') {
+        binding.accessReset = true;
+        delete binding.upgradeReset;
+      } else {
+        binding.upgradeReset = true;
+        delete binding.accessReset;
+      }
+    }
     this.deps.roleGate.setRole(root.role);
     // Block old producers before persistence yields, including work on other nodes.
     this.deps.changed();

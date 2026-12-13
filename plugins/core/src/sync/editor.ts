@@ -62,6 +62,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     private handover: { nodeId: string; baseline: Y.Doc } | null = null;
     private awareness: Awareness | null = null;
     private offPresence: (() => void) | null = null;
+    private alignOnly = false;
     private binding = false;
     private bindPending = false;
     private bindRetryTimer: number | null = null;
@@ -73,7 +74,9 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
 
     constructor(private readonly view: EditorView) {
       this.path = editorPath(view.state);
+      this.alignOnly = readOnly(this.path);
       this.unsubscribe = engine.subscribe(() => {
+        this.alignOnly ||= readOnly(this.path);
         this.view.dispatch({ effects: permission.reconfigure(permissions()) });
         if (
           this.nodeId !== null
@@ -99,6 +102,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       // The transaction filter has already removed yCollab before this update can reach it.
       this.release(false);
       this.path = path;
+      this.alignOnly = readOnly(path);
       this.requestBind();
     }
 
@@ -157,8 +161,11 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
         while (this.isCurrent(path, generation, sessionId, bindingToken)) {
           // Ingest only a stable editor snapshot. If typing wins the await, repeat with the newer value.
           const snapshot = this.view.state.doc.toString();
-          if (this.handover?.nodeId === nodeId) await engine.ingestDisk(nodeId, snapshot, this.handover.baseline);
-          else await engine.ingestDisk(nodeId, snapshot);
+          // A retired viewer can still be displaying a refused save. Align from the fresh document first.
+          if (!this.alignOnly) {
+            if (this.handover?.nodeId === nodeId) await engine.ingestDisk(nodeId, snapshot, this.handover.baseline);
+            else await engine.ingestDisk(nodeId, snapshot);
+          }
           if (!this.isCurrent(path, generation, sessionId, bindingToken)) return false;
           if (this.view.state.doc.toString() !== snapshot) continue;
 
@@ -175,6 +182,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
             effects: collaboration.reconfigure(collaborationExtension(ytext, awareness, undoManager)),
             annotations: [Transaction.addToHistory.of(false), alignment.of(true)],
           });
+          this.alignOnly = readOnly(path);
           this.nodeId = nodeId;
           this.sessionId = engine.deviceSessionId;
           this.bindingToken = engine.bindingToken;
@@ -260,12 +268,12 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
     }
 
     private release(reconfigure = true): void {
-      if (reconfigure && this.nodeId !== null && this.ytext?.doc && this.sessionId === engine.deviceSessionId) {
+      if (!this.alignOnly && reconfigure && this.nodeId !== null && this.ytext?.doc && this.sessionId === engine.deviceSessionId) {
         this.handover?.baseline.destroy();
         const baseline = new Y.Doc();
         Y.applyUpdate(baseline, Y.encodeStateAsUpdate(this.ytext.doc));
         this.handover = { nodeId: this.nodeId, baseline };
-      } else if (!reconfigure) {
+      } else if (this.alignOnly || !reconfigure) {
         this.handover?.baseline.destroy();
         this.handover = null;
       }
@@ -275,6 +283,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       if (reconfigure && !this.destroyed) {
         this.view.dispatch({ effects: collaboration.reconfigure([]) });
       }
+      if (this.alignOnly) this.undoManager?.clear();
       this.undoManager?.destroy();
       this.undoManager = null;
       this.ytext = null;
@@ -293,11 +302,9 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
 function collaborationExtension(ytext: Y.Text, awareness: Awareness, undoManager: Y.UndoManager): Extension {
   return [
     yCollab(ytext, awareness, { undoManager }),
-    // y-codemirror marks remote editor transactions; keep them out of Obsidian's CM history.
+    // The binding owns undo. A second copy in native history would outlive an access reset.
     EditorState.transactionExtender.of((transaction) =>
-      transaction.annotation(ySyncAnnotation) === undefined
-        ? null
-        : { annotations: Transaction.addToHistory.of(false) }),
+      transaction.docChanged ? { annotations: Transaction.addToHistory.of(false) } : null),
     // This keymap consumes undo/redo before Obsidian's history keymap can see the event.
     Prec.highest(keymap.of(yUndoManagerKeymap)),
   ];

@@ -19,8 +19,9 @@ export interface Binding {
   boundAt: number;
   role?: VaultRole;
   ownerName?: string;
-  /** Resume preservation before admitting any work after an interrupted access transition. */
+  /** Resume server reconciliation before admitting any work after an interrupted access transition. */
   accessReset?: boolean;
+  accessDiscardCount?: number;
   /** Durably claimed before the one aggregate role-change notice is displayed. */
   accessNoticeClaimed?: boolean;
   accessLost?: 'removed' | 'left';
@@ -33,7 +34,7 @@ export interface Binding {
   rescueFolderMove?: { from: string; to: string };
   /** Rescued content renamed out of the rescue folder: local-only until it is moved back. */
   rescueRenames?: Array<{ path: string; original: string }>;
-  /** A viewer-era vault became writable: its disk changes are preserved before any work. */
+  /** A viewer-era vault became writable: reconcile before accepting edits. */
   upgradeReset?: boolean;
 }
 
@@ -285,6 +286,7 @@ export interface LocalStore {
   updates(nodeId: string): Promise<Uint8Array[]>;
   compact(nodeId: string, state: Uint8Array): Promise<void>;
   deleteDoc(nodeId: string): Promise<void>;
+  resetRefusedWork(binding: Binding): Promise<void>;
   clear(): Promise<void>;
 }
 
@@ -855,34 +857,38 @@ class IndexedDbLocalStore implements LocalStore {
     await transactionDone(transaction);
   }
 
+  /** Keep placement identities and mount fences until the server tree has been reconciled. */
+  async resetRefusedWork(binding: Binding): Promise<void> {
+    if (!binding.accessReset && !binding.upgradeReset && binding.role !== 'viewer') throw invalidStoredValue('access reset');
+    const [nodes, local, uploads] = await Promise.all([this.nodes(), this.unsyncable(), this.noteUploads()]);
+    const transaction = this.clearWork();
+    const meta = transaction.objectStore(META);
+    for (const { nodeId } of uploads) meta.delete(NOTE_UPLOAD_PREFIX + nodeId);
+    for (const node of nodes) {
+      delete node.diskBaseline;
+      delete node.handoverBaseline;
+      delete node.fileBehind;
+      delete node.noteUploadsTracked;
+      transaction.objectStore(NODES).put(node);
+    }
+    for (const row of local) if (row.reason === 'preserved-local') transaction.objectStore(UNSYNCABLE).put(row);
+    meta.put({ key: 'relistRequired', value: true });
+    await transactionDone(transaction);
+  }
+
+  private clearWork(): IDBTransaction {
+    const work = [QUEUE, DEFERRED, UNSYNCABLE, PENDING_HOOKS, BINDING_JOURNAL, UPDATES,
+      FILE_STATES, CONTENT_THUMBNAILS, TRANSFERS];
+    if (this.database.objectStoreNames.contains(THUMBNAILS)) work.push(THUMBNAILS);
+    const transaction = this.database.transaction([META, NODES, ...work], 'readwrite');
+    for (const name of work) transaction.objectStore(name).clear();
+    return transaction;
+  }
+
   async clear(): Promise<void> {
-    const stores = [
-      META,
-      NODES,
-      QUEUE,
-      DEFERRED,
-      UNSYNCABLE,
-      PENDING_HOOKS,
-      BINDING_JOURNAL,
-      UPDATES,
-      FILE_STATES,
-      CONTENT_THUMBNAILS,
-      TRANSFERS,
-    ];
-    if (this.database.objectStoreNames.contains(THUMBNAILS)) stores.push(THUMBNAILS);
-    const transaction = this.database.transaction(stores, 'readwrite');
+    const transaction = this.clearWork();
     transaction.objectStore(META).clear();
     transaction.objectStore(NODES).clear();
-    transaction.objectStore(QUEUE).clear();
-    transaction.objectStore(DEFERRED).clear();
-    transaction.objectStore(UNSYNCABLE).clear();
-    transaction.objectStore(PENDING_HOOKS).clear();
-    transaction.objectStore(BINDING_JOURNAL).clear();
-    transaction.objectStore(UPDATES).clear();
-    transaction.objectStore(FILE_STATES).clear();
-    transaction.objectStore(CONTENT_THUMBNAILS).clear();
-    transaction.objectStore(TRANSFERS).clear();
-    if (this.database.objectStoreNames.contains(THUMBNAILS)) transaction.objectStore(THUMBNAILS).clear();
     await transactionDone(transaction);
   }
 
@@ -1063,6 +1069,8 @@ function isBinding(value: unknown): value is Binding {
     (value.role === undefined || value.role === 'owner' || value.role === 'manager' ||
       value.role === 'editor' || value.role === 'viewer') &&
     (value.ownerName === undefined || typeof value.ownerName === 'string') &&
+    (value.accessDiscardCount === undefined || typeof value.accessDiscardCount === 'number'
+      && Number.isSafeInteger(value.accessDiscardCount) && value.accessDiscardCount >= 0) &&
     (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
     (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
     (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&

@@ -13,7 +13,7 @@ import type { DownloadMode } from '../src/sync/registry';
 import { openLocalStore, type FileState, type LocalNode, type LocalStore } from '../src/sync/store';
 import { TreeSync } from '../src/sync/tree';
 import { collectUploads } from '../src/sync/uploadStatus';
-import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
+import { RoleGate } from '../src/sync/roleGate';
 import { deferred, FakeClock } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -423,7 +423,7 @@ describe('FileManager', () => {
 
   it('viewer binding sends no thumbnails or announcements and restores changed files', async () => {
     const f = await fixture({ local: 'shared', remote: 'shared' });
-    const gate = await gateFor(f, 'viewer');
+    await gateFor(f, 'viewer');
     await f.baseline('shared');
     await f.vault.writeText('asset.bin', 'private');
     await changed(f.manager, FILE);
@@ -431,10 +431,7 @@ describe('FileManager', () => {
     expect(f.afterAnnounce).not.toHaveBeenCalled();
     expect(f.afterCommit).not.toHaveBeenCalled();
     expect(f.vault.binary('asset.bin')).toEqual(bytes('shared'));
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('private');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
   describe('preview-first announcements', () => {
     async function addLocal(f: Awaited<ReturnType<typeof fixture>>, id: string, path: string, text: string) {

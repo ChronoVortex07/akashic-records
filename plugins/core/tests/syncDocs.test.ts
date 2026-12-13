@@ -929,7 +929,7 @@ describe('DocManager', () => {
     expect(manager.getStatusSummary().failures).toEqual([]);
   });
 
-  it('viewer startup rescues changed disk text without applying it to Yjs', async () => {
+  it('viewer startup reverts changed disk text without applying it to Yjs', async () => {
     const f = await viewerFixture();
     await f.vault.writeText('Note.md', 'private startup');
     const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
@@ -937,10 +937,7 @@ describe('DocManager', () => {
     expect(document.getText('content').toString()).toBe('shared');
     expect(f.server.liveText(NOTE_ID)).toBe('shared');
     expect(await f.vault.readText('Note.md')).toBe('shared');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('private startup');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
 
   it('a handed-over editor baseline still obeys the viewer write gate', async () => {
@@ -951,14 +948,11 @@ describe('DocManager', () => {
     await manager.ingestDisk(NOTE_ID, 'private typing during handover', baseline);
     expect(document.getText('content').toString()).toBe('shared');
     expect(f.server.liveText(NOTE_ID)).toBe('shared');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file' &&
-      f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('private typing during handover');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
     baseline.destroy();
   });
 
-  it('viewer local creation replay with no stored updates preserves text and leaves Yjs unchanged', async () => {
+  it('viewer local creation replay with no stored updates discards text and leaves Yjs unchanged', async () => {
     const f = await viewerFixture();
     f.server.kapi.documents.set(NOTE_ID, encodedText(''));
     await f.vault.writeText('Note.md', 'private creation');
@@ -970,13 +964,10 @@ describe('DocManager', () => {
     expect(await f.store.updates(NOTE_ID)).toEqual([]);
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('');
     expect(await f.vault.readText('Note.md')).toBe('');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('private creation');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
 
-  it('viewer write-back rescues racing disk text before restoring synced Yjs text', async () => {
+  it('viewer write-back reverts racing disk text before restoring synced Yjs text', async () => {
     const f = await viewerFixture();
     const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
     const document = await manager.attach(NOTE_ID, 'live');
@@ -986,28 +977,26 @@ describe('DocManager', () => {
     vi.spyOn(f.vault, 'processText').mockImplementationOnce(async (path, fn) => {
       await f.vault.writeText(path, 'racing private text');
       await process(path, fn);
-      expect(await f.vault.readText(path)).toBe('racing private text');
+      expect(await f.vault.readText(path)).toBe('shared');
     });
     await manager.writeBack(NOTE_ID);
     expect(document.getText('content').toString()).toBe('shared');
     expect(updates).not.toHaveBeenCalled();
     expect(f.server.liveText(NOTE_ID)).toBe('shared');
     expect(await f.vault.readText('Note.md')).toBe('shared');
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('racing private text');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
 
-  it('viewer rescue failure leaves racing disk content intact', async () => {
+  it('removes an uncached replacement when offline and retries the shared restore', async () => {
     const f = await viewerFixture();
-    const { manager } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
-    const document = await manager.attach(NOTE_ID, 'live');
-    await f.vault.writeText('Note.md', 'must survive');
-    vi.spyOn(f.gate, 'rescue').mockRejectedValueOnce(new Error('disk full'));
-    await expect(manager.writeBack(NOTE_ID)).rejects.toThrow('disk full');
-    expect(await f.vault.readText('Note.md')).toBe('must survive');
-    expect(document.getText('content').toString()).toBe('shared');
+    await f.vault.writeText('Note.md', 'refused');
+    const { manager, api } = makeManager(f.server, f.store, f.vault, [NOTE_ID], 300, undefined, f.gate);
+    vi.mocked(api.issuePasses).mockRejectedValueOnce(new Error('offline'));
+    await expect(manager.restoreSynced(NOTE_ID)).rejects.toThrow();
+    expect(await f.vault.pathExists('Note.md')).toBe(false);
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
+    await manager.restoreSynced(NOTE_ID);
+    expect(await f.vault.readText('Note.md')).toBe('shared');
   });
 
   it('viewer startup and deletion restore durable synced text without a network connection', async () => {
@@ -1022,10 +1011,7 @@ describe('DocManager', () => {
     await manager.restoreSynced(NOTE_ID);
     expect(await f.vault.readText('Note.md')).toBe('shared');
     expect(api.issuePasses).not.toHaveBeenCalled();
-    const copies = (await f.vault.list()).filter((entry) => entry.kind === 'file'
-      && f.gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(1);
-    expect(await f.vault.readText(copies[0]!.path)).toBe('private offline');
+    expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
   it('adopting server state for an identical file leaves the text unchanged', async () => {
     const server = await serverWith([[NOTE_ID, 'hello']]);
@@ -2570,6 +2556,7 @@ function storeWithOverrides(
     updates: overrides.updates ?? ((nodeId) => store.updates(nodeId)),
     compact: overrides.compact ?? ((nodeId, state) => store.compact(nodeId, state)),
     deleteDoc: (nodeId) => store.deleteDoc(nodeId),
+    resetRefusedWork: (binding) => store.resetRefusedWork(binding),
     clear: () => store.clear(),
   };
 }
