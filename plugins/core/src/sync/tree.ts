@@ -96,7 +96,6 @@ interface TreeSyncDeps {
   files: FileHooks;
   maxFileBytes: () => number;
   runChange?: (task: () => Promise<void>) => Promise<void>;
-  reserveLocal?: (path: string) => Promise<void>;
 }
 
 interface LocalCreateOptions {
@@ -109,7 +108,6 @@ interface LocalCreateOptions {
 
 interface RemoteConflictOptions {
   localOnly?: boolean;
-  reserveLocal?: boolean;
   admission?: Admission;
   tracked?: LocalNode;
   snapshot?: TreeSnapshot;
@@ -135,7 +133,6 @@ export class TreeSync {
   private readonly files: FileHooks;
   private readonly maxFileBytes: () => number;
   private readonly runChange: (task: () => Promise<void>) => Promise<void>;
-  private readonly reserveLocal: ((path: string) => Promise<void>) | undefined;
   private readonly index = new PathIndex();
   private readonly localNodes = new Map<string, LocalNode>();
   private readonly mounts = new Map<string, LocalNode>();
@@ -170,7 +167,6 @@ export class TreeSync {
     this.files = deps.files;
     this.maxFileBytes = deps.maxFileBytes;
     this.runChange = deps.runChange ?? ((task) => task());
-    this.reserveLocal = deps.reserveLocal;
   }
 
   bindingVaultId(): string {
@@ -184,11 +180,11 @@ export class TreeSync {
 
   trackedPath(nodeId: string): string | null { return this.localNodes.get(nodeId)?.path ?? null; }
 
-  /** A placement alone says nothing about rescue files, untracked paths or retained mount rows. */
+  /** A placement alone says nothing about untracked paths or retained mount rows. */
   shareableNodeId(path: string, kind: NodeKind): string | null {
     const id = this.index.byPath(path);
     const node = id === null ? undefined : this.localNodes.get(id);
-    if (node?.kind !== kind || node.path !== path || node.mount != null || this.roleGate?.isRescuePath(path)
+    if (node?.kind !== kind || node.path !== path || node.mount != null
       || this.classifyLocal(path, kind === 'folder' ? 'folder' : 'file') !== kind || this.unsyncableByPath.has(path)) return null;
     return node.id;
   }
@@ -266,7 +262,7 @@ export class TreeSync {
   }
 
   /** Preserves disk bytes without changing the tracked server node's placement. */
-  async splitOccupiedFile(nodeId: string, localOnly = false, reserveLocal = false): Promise<string | null> {
+  async splitOccupiedFile(nodeId: string, localOnly = false): Promise<string | null> {
     await this.ensureReady();
     const local = this.localNodes.get(nodeId);
     if (local?.kind !== 'file' || await this.adapter.stat(local.path) === null) return null;
@@ -284,7 +280,7 @@ export class TreeSync {
         seq: local.contentSeq ?? 0,
       },
       mount: null,
-    }, local.path, undefined, { localOnly, reserveLocal });
+    }, local.path, undefined, { localOnly });
     // FileManager may call this from a removal inside runFlush; never await that flush recursively.
     if (!localOnly) this.scheduleRetry();
     return copyPath;
@@ -639,7 +635,6 @@ export class TreeSync {
     options?: LocalCreateOptions,
   ): Promise<string | null> {
     if (this.belowMount(path)) return null;
-    if (this.roleGate?.isRescuePath(path)) return null;
     // A conflict journal can be replaying an already admitted writable change
     // while the gate is still rejecting new viewer events.
     const admission = options?.admission;
@@ -1612,12 +1607,6 @@ export class TreeSync {
     if (desiredPath === null) return;
     if (this.belowMount(desiredPath, node.id)) return;
     const knownPaths = relist?.entryPaths;
-    if (await this.roleGate?.prepareRemotePath(desiredPath)) {
-      // The snapshot of occupied paths predates the local rescue-folder move.
-      for (const path of knownPaths?.keys() ?? []) {
-        if (nameKey(path.split('/')[0]!) === nameKey(desiredPath.split('/')[0]!)) knownPaths?.delete(path);
-      }
-    }
     let repathed: LocalNode[] = [];
     let movedFrom: string | undefined;
     let contentMissing = false;
@@ -1769,7 +1758,7 @@ export class TreeSync {
     node: NodeView,
     path: string,
     deferredKey?: string,
-    { localOnly, reserveLocal, admission, tracked, snapshot }: RemoteConflictOptions = {},
+    { localOnly, admission, tracked, snapshot }: RemoteConflictOptions = {},
   ): Promise<string> {
     if (this.roleGate?.role() === 'viewer' && !admission) {
       await this.roleGate.discard(path);
@@ -1804,7 +1793,6 @@ export class TreeSync {
       conflictNodeId: tracked?.id ?? newId(),
       ...(admission && { admission }),
       ...(localOnly ? { localOnly: true } : {}),
-      ...(reserveLocal ? { reserveLocal: true } : {}),
       deviceLabel: this.deviceName,
       reservedPaths,
       ordinal,
@@ -1881,8 +1869,6 @@ export class TreeSync {
       if (journal.localOnly && journal.node.kind === 'file' && await this.adapter.pathExists(journal.path)) {
         throw new Error(`Conflict source became occupied: ${journal.path}`);
       }
-      // Keep the existing copy journal until its vault-wide reservation is durable.
-      if (journal.reserveLocal) await this.reserveLocal?.(journal.conflictPath);
       await this.store.mutate({
         putTreeNodes: [local],
         deleteBindingJournalIds: [journal.id],
@@ -1927,12 +1913,6 @@ export class TreeSync {
   }
 
   private async removeTrackedEntries(nodeId: string): Promise<Set<string>> {
-    // A prior preservation may have moved the source before reservation failed.
-    // Finish that journal before FileManager can skip the now-empty source.
-    for (const journal of await this.store.bindingJournal()) {
-      if (journal.vaultId === this.vaultId && journal.action === 'remote' && journal.reserveLocal &&
-          journal.stage === 'conflict-linked') await this.resumeRemoteConflict(journal);
-    }
     const ids = this.subtreeIds(nodeId);
     // Unsent creates belong to local edits, not to the remotely removed tree.
     for (const operation of await this.store.queued()) {

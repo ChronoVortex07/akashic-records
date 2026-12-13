@@ -143,12 +143,15 @@ export class AccessMonitor {
     if (this.confirmed) this.invalidate();
     binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
     if (root.role === 'viewer') {
+      // This is a new downgrade, even if the preceding upgrade was interrupted.
+      delete binding.accessNoticeClaimed;
+      delete binding.accessDiscardCount;
       binding.accessReset = true;
-      delete binding.upgradeReset;
       delete binding.upgradeEpoch;
     } else if (binding.role === 'viewer') {
       // An unfinished downgrade still owns its discard count and notice claim.
-      binding.upgradeReset = true;
+      if (!binding.accessReset) binding.accessNoticeClaimed = true;
+      binding.accessReset = true;
       binding.upgradeEpoch = binding.roleEpoch;
     }
     this.deps.roleGate.setRole(root.role);

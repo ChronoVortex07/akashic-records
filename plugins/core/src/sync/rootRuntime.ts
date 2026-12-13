@@ -29,7 +29,7 @@ import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from '
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
-import { RoleGate, type RescueNamespace } from './roleGate';
+import { RoleGate } from './roleGate';
 import { TreeSync, ownedTreeNodes, type TreeApi, type TreeRefusal, type TreeSyncHost } from './tree';
 import { collectUploads, discardSuffix, uploadRows, type ObservedPaths, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
@@ -97,11 +97,7 @@ export interface RootRuntimeDeps {
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
-  rescue?: RescueNamespace;
-  reserveLocal: (path: string) => Promise<void>;
   onConfirmedLoss?: (reason: 'removed' | 'left') => void;
-  /** Called only after the engine created a rescue root and wrote its nonce marker. */
-  onRescueFolderReady?: (path: string, nonce: string) => void;
   api: RootRuntimeApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -161,7 +157,6 @@ export class RootRuntime {
   /** Completion of a role transition. Loss completion belongs to the host. */
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onConfirmedLoss: RootRuntimeDeps['onConfirmedLoss'];
-  private readonly onRescueFolderReady: (path: string, nonce: string) => void;
   private frozen = false;
   private frozenSnapshot?: UploadSnapshot;
   private frozenFiles?: FilesStatus;
@@ -246,8 +241,6 @@ export class RootRuntime {
   private stopFilesStart: (() => void) | null = null;
   private refreshCurrentStorage: ((force?: boolean) => Promise<void>) | null = null;
   private stopStorageRefresh: (() => void) | null = null;
-  private readonly rescue?: RescueNamespace;
-  private readonly reserveLocal: (path: string) => Promise<void>;
   private readonly isMobile: boolean;
   private readonly mobileDownloadMb: () => number | null;
 
@@ -261,11 +254,8 @@ export class RootRuntime {
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
     this.onConfirmedLoss = deps.onConfirmedLoss;
-    this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.api = deps.api;
     this.activateFeed = deps.activateFeed;
-    this.rescue = deps.rescue;
-    this.reserveLocal = deps.reserveLocal;
     this.store = deps.store;
     this.adapter = new RoutedRootAdapter(deps.adapter);
     this.feedHub = deps.feedHub;
@@ -287,9 +277,8 @@ export class RootRuntime {
     this.mobileDownloadMb = deps.mobileDownloadMb ?? (() => null);
   }
 
-  isReadOnly(path: string): boolean {
-    return this.frozen || !!this.leaveBarrier || this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer'
-      && !this.roleGate?.isRescuePath(path);
+  isReadOnly(): boolean {
+    return this.frozen || !!this.leaveBarrier || this.binding !== null && (this.roleGate?.role() ?? this.binding.role) === 'viewer';
   }
 
   get bindingToken(): object {
@@ -329,7 +318,6 @@ export class RootRuntime {
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
-    beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
     this.followLifecycle(signal);
     this.pendingDownloads.clear();
@@ -340,7 +328,7 @@ export class RootRuntime {
     this.acceptingWork = false;
     this.quiesceComponents();
     return this.enqueueLifecycle(() => this.startNow(binding, generation, {
-      plan, onProgress, beforeApply, beforeCommit,
+      plan, onProgress, beforeApply,
     }));
   }
 
@@ -666,7 +654,7 @@ export class RootRuntime {
       revokedNotes: new Set(this.docs?.getStatusSummary().failures.filter((failure) =>
         failure.kind === 'revoked').map((failure) => failure.nodeId)),
       adoptingMounts, isMount: this.isMount, observedPaths: this.observedPaths,
-      owns: (path) => this.owns(path) && !this.roleGate?.isRescuePath(path),
+      owns: this.owns,
       pendingNotes: this.docs?.pendingNoteIds() ?? this.stoppedPendingNotes,
       refusals: this.tree?.recentRefusals() ?? this.stoppedRefusals,
       byteBudget: this.byteBudget, maxFileBytes: this.maxFileBytes, hashes: this.hashes, verifyDisk,
@@ -1103,7 +1091,7 @@ export class RootRuntime {
   private async restoreSharedState(binding: Binding, generation: number): Promise<void> {
     const tree = this.tree!;
     const gate = this.roleGate!;
-    const reset = binding.accessReset || binding.upgradeReset;
+    const reset = binding.accessReset;
     await this.treeHost?.discardLocalChanges?.();
     await this.startupStep(tree.relist());
     if (generation !== this.generation) return;
@@ -1147,7 +1135,6 @@ export class RootRuntime {
       plan: BindingPlan;
       onProgress: (progress: BindingProgress) => void;
       beforeApply?: () => Promise<void>;
-      beforeCommit?: () => Promise<void>;
     },
     restorePending = false,
   ): Promise<InitialBindResult> {
@@ -1198,19 +1185,25 @@ export class RootRuntime {
       const nodes = () => treeReady ? tree.trackedNodes() : cachedNodes;
       const roleGate = new RoleGate({
         adapter: this.adapter, store: this.store, clock: this.clock,
-        ...(this.rescue === undefined ? {} : { rescue: this.rescue }),
         notice: (message) => { new Notice(message); },
-        onRescueFolderReady: this.onRescueFolderReady,
         owns: this.owns,
         tree: { trackedNodes: nodes, restore: async (node) => {
           if (node.kind === 'note') await this.docs!.restoreSynced(node.id);
           else await files.restoreDeletedFile(node);
         } },
       });
-      await this.startupStep(roleGate.initialize(binding, initial === undefined));
+      await this.startupStep(roleGate.initialize(binding));
       this.roleGate = roleGate;
       this.binding = binding;
       this.lifecycleSignal?.throwIfAborted();
+      // A newly held share needs a durable role before its first access check.
+      // The monitor only persists changes. A provisional setup retains its own commit boundary.
+      if (initial === undefined && isSharedBinding(binding) &&
+          !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding())) {
+        if (generation !== this.generation) return { committed, connected: false };
+        await this.startupStep(this.store.setBinding(binding));
+      }
+      if (generation !== this.generation) return { committed, connected: false };
       roleGate.subscribe(() => { for (const listener of this.listeners) listener(); });
       let accessReady = false;
       let retryPass = false;
@@ -1270,21 +1263,16 @@ export class RootRuntime {
       }
       if (generation !== this.generation) return { committed, connected: false };
       roleGate.restoring = roleGate.role() === 'viewer';
-      if (binding.upgradeReset && binding.upgradeEpoch === undefined) {
-        // A legacy reset has no stamped work. Reserve an epoch for its first hand-over.
-        binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
-        binding.upgradeEpoch = binding.roleEpoch;
-      }
       this.store.setAdmission({ role: roleGate.role(), epoch: binding.upgradeEpoch === undefined
         ? binding.roleEpoch ?? 0 : binding.upgradeEpoch - 1 });
       if (roleGate.restoring) {
         if (initial !== undefined) await initial.beforeApply?.();
-        if (binding.accessReset && binding.accessDiscardCount === undefined) {
+        if (binding.accessReset && !binding.accessNoticeClaimed && binding.accessDiscardCount === undefined) {
           const count = (await this.startupStep(this.uploadSnapshot())).discardCount;
           await this.saveAccess({ ...binding, accessDiscardCount: count });
           binding.accessDiscardCount = count;
         }
-        if (binding.accessReset || binding.upgradeReset || (await this.store.queued()).length ||
+        if (binding.accessReset || (await this.store.queued()).length ||
           (await this.store.noteUploads()).length || (await this.store.transfers()).length ||
           (await this.store.pendingHooks()).some((hook) => hook.kind === 'upload' || hook.kind.endsWith('Locally')) ||
           (await this.store.bindingJournal()).some(({ action }) => action !== 'server' && action !== 'folder')) {
@@ -1632,7 +1620,6 @@ export class RootRuntime {
         runChange: (task) => this.queueChange(async () => {
           if (generation === this.generation && this.tree === tree) await task();
         }),
-        reserveLocal: this.reserveLocal,
       });
       this.docs = docs;
       this.tree = tree;
@@ -1680,7 +1667,7 @@ export class RootRuntime {
         if (generation !== this.generation) return { committed, connected: false };
         // Checkpoint the restored binding with the retry obligation intact. Events
         // arriving during this write still belong to the viewer.
-        if (binding.upgradeReset) await this.saveAccess({ ...binding });
+        if (binding.upgradeEpoch !== undefined) await this.saveAccess({ ...binding });
         for (;;) {
           if (generation !== this.generation) return { committed, connected: false };
           for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
@@ -1730,16 +1717,15 @@ export class RootRuntime {
       };
       if (restoring) {
         roleGate.restoring = false;
-        if (binding.accessReset || binding.upgradeReset) {
-          const { accessReset, upgradeReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount } = binding;
+        if (binding.accessReset) {
+          const { accessReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount } = binding;
           delete binding.accessReset;
-          delete binding.upgradeReset;
           delete binding.upgradeEpoch;
           delete binding.accessNoticeClaimed;
           delete binding.accessDiscardCount;
           this.store.setAdmission({ role: roleGate.role(), epoch: binding.roleEpoch ?? 0 });
           // Only retire the durable reset after the writable handler has taken over.
-          retryReset = { accessReset, upgradeReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount };
+          retryReset = { accessReset, upgradeEpoch, accessNoticeClaimed, accessDiscardCount };
           await this.saveAccess(binding);
           retryReset = undefined;
           if (generation !== this.generation) return { committed, connected: false };
@@ -1880,16 +1866,13 @@ export class RootRuntime {
       });
       this.feed = feed;
       if (generation !== this.generation) return { committed, connected: false };
-      // Auto-added owners have no shared access monitor to persist their
-      // binding. Commit it only after successful initial reconciliation.
+      // Commit auto-added owners only after successful initial reconciliation.
       const newOwner = initial === undefined && binding.role === 'owner' &&
         !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding());
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined || newOwner) {
         // Persistence is the binding commit boundary. Everything that can still fail after
         // this point is owned by RootFeed, which keeps its catch-up backoff alive.
-        await this.startupStep(initial?.beforeCommit?.() ?? Promise.resolve());
-        if (generation !== this.generation) return { committed, connected: false };
         await this.startupStep(this.store.setBinding(binding));
         committed = true;
         if (generation !== this.generation) return { committed, connected: false };
@@ -1955,9 +1938,6 @@ export class RootRuntime {
     this.docs = null;
     await disposing;
     await Promise.allSettled(this.thumbnailWrites);
-    // Cancelled handlers never reached admission; preservation still runs. Provenance
-    // is durable, so a failed move is retried when the next gate initializes.
-    await this.roleGate?.drain().catch(() => undefined);
     this.roleGate?.dispose();
     this.workspaceLive.clear();
     this.explicitLive.clear();

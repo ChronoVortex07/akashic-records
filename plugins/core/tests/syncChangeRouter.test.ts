@@ -88,7 +88,7 @@ describe('change router', () => {
       notice: () => {}, clock: { now: () => 0 } });
     try {
       await gate.initialize({ serviceUrl: 'https://example.test', vaultId: FIRST, userId: SECOND,
-        vaultName: 'Shared', boundAt: 0, role: 'editor' }, false);
+        vaultName: 'Shared', boundAt: 0, role: 'editor' });
       const changes: LocalChange[] = [];
       gate.adapter.onChange((change) => changes.push(change));
       const removing = gate.adapter.removePermanent(record.path, 'file');
@@ -180,7 +180,7 @@ describe('change router', () => {
       notice: () => {}, clock: { now: () => 0 } });
     try {
       await gate.initialize({ serviceUrl: 'https://example.test', vaultId: FIRST, userId: SECOND,
-        vaultName: 'Shared', boundAt: 0, role: 'editor' }, false);
+        vaultName: 'Shared', boundAt: 0, role: 'editor' });
       const echoes: LocalChange[] = [];
       gate.adapter.onChange((change) => echoes.push(change));
       await gate.adapter.removePermanent('Note.md', 'file');

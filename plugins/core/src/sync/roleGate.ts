@@ -1,4 +1,4 @@
-import { nameKey, newId } from '@akashic-records/sync-shared';
+import { nameKey } from '@akashic-records/sync-shared';
 
 import { exactKind } from './accessCleanup';
 import type { LocalChange, VaultAdapter } from './adapter';
@@ -7,21 +7,13 @@ import { sha256Bytes } from './hash';
 import { classify } from './paths';
 import { isSharedBinding, type Admission, type Binding, type LocalNode, type LocalStore, type UnsyncableRecord } from './store';
 
-export interface RescueNamespace {
-  adapter: VaultAdapter;
-  reserve(path: string): Promise<void>;
-  preserve(from: string, to: string): Promise<void>;
-}
-
 interface RoleGateDeps {
-  rescue?: RescueNamespace;
   adapter: VaultAdapter;
   tree: { trackedNodes(): ReadonlyMap<string, LocalNode>; restore(node: LocalNode): Promise<void> };
   store: LocalStore;
   owns?(path: string): boolean;
   notice(message: string): void;
   clock: { now(): number };
-  onRescueFolderReady?(path: string, nonce: string): void;
 }
 
 interface Receipt {
@@ -33,28 +25,7 @@ interface Receipt {
   stat?: Promise<{ mtime: number; size: number } | null>;
 }
 
-interface RescueEntry {
-  path: string;
-  original: string;
-}
-
-interface RescueEvent {
-  source: boolean;
-  destination: boolean;
-  moved: RescueEntry[];
-}
-
 const NOTICE_WINDOW_MS = 10_000;
-export const RESCUE_MARKER = '.akashic-rescue';
-
-export function chooseRescueFolder(rootNames: string[]): string {
-  const occupied = new Set(rootNames.map(nameKey));
-  for (let ordinal = 0; ; ordinal++) {
-    const name = ordinal === 0 ? 'Unsynced changes'
-      : ordinal === 1 ? 'Unsynced changes (Akashic)' : `Unsynced changes (${ordinal})`;
-    if (!occupied.has(nameKey(name))) return name;
-  }
-}
 
 /** One binding's local-write policy, shared by events, startup and transfer admission. */
 export class RoleGate {
@@ -66,12 +37,7 @@ export class RoleGate {
   private readonly vaultListeners = new Set<(change: LocalChange) => void>();
   private readonly ownEvents = new WeakMap<LocalChange, Receipt | null>();
   private readonly ownText = new Map<string, string>();
-  private readonly rescueEntries = new Set<RescueEntry>();
-  private readonly rescueEvents = new WeakMap<LocalChange, RescueEvent>();
   private readonly offVault: () => void;
-  private rescueTail: Promise<unknown> = Promise.resolve();
-  private provenanceTail: Promise<void> = Promise.resolve();
-  private disposed = false;
   private frozen = false;
   restoring = false;
   /** Writable admissions held aside during the read-only retry of an interrupted upgrade. */
@@ -88,12 +54,7 @@ export class RoleGate {
       if (receipt !== undefined) this.forget(receipt);
       else this.ownText.delete(change.path);
       this.ownEvents.set(change, receipt ?? null);
-      // Capture provenance synchronously, before the engine queues admission. Later
-      // renames update these same entries even when the intermediate paths are gone.
-      if (receipt === undefined) {
-        this.captureRescueEvent(change);
-        if (this.restoring) this.duringRestore.push(change);
-      }
+      if (receipt === undefined && this.restoring) this.duringRestore.push(change);
       for (const listener of this.vaultListeners) listener(change);
     });
     const overrides: Partial<VaultAdapter> = {
@@ -169,23 +130,12 @@ export class RoleGate {
     }, set: (_target, key, value: unknown) => Reflect.set(overrides, key, value) });
   }
 
-  /** Initial binds persist the mutated binding at their existing commit boundary. */
-  async initialize(binding: Binding, persist = true): Promise<void> {
+  async initialize(binding: Binding): Promise<void> {
     this.binding = binding;
     this.shared = isSharedBinding(binding);
-    if (binding.rescueFolderMove !== undefined) await this.finishRescueMove(persist);
-    if (!isSharedBinding(binding)) return;
-    if (binding.rescueFolder === undefined) {
-      binding.rescueFolder = chooseRescueFolder(await this.rootNames());
-      if (persist) await this.deps.store.setBinding(binding);
-    }
-    // An earlier gate stopped or crashed before admitting these renames. Exclude the
-    // content at once, then move it back before startup adoption can list it.
-    for (const entry of binding.rescueRenames ?? []) this.rescueEntries.add({ ...entry });
-    await this.drain();
   }
 
-  role(): VaultRole { return this.restoring || this.binding?.upgradeReset ? 'viewer' : this.binding?.role ?? 'owner'; }
+  role(): VaultRole { return this.restoring || this.binding?.accessReset ? 'viewer' : this.binding?.role ?? 'owner'; }
   freeze(): void { this.frozen = true; }
 
   get pendingRestore(): boolean { return this.duringRestore.length > 0; }
@@ -196,23 +146,10 @@ export class RoleGate {
   }
 
   dispose(): void {
-    this.disposed = true;
     this.offVault(); this.receipts.length = 0; this.ownText.clear();
     this.vaultListeners.clear(); this.listeners.clear();
   }
 
-  /**
-   * Moves every rescued entry renamed out of the rescue folder back, independent of the
-   * engine's (possibly cancelled) admission queue, then waits until provenance is durable.
-   */
-  async drain(): Promise<void> {
-    try {
-      for (const entry of [...this.rescueEntries]) await this.restoreRescueEntry(entry);
-    } finally {
-      // Even after a failed move, no provenance write may land after the caller proceeds.
-      await this.provenanceTail;
-    }
-  }
   isOwnText(path: string, text: string): boolean {
     return this.ownText.get(path) === text;
   }
@@ -226,27 +163,10 @@ export class RoleGate {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  rescueFolder(): string { return this.binding?.rescueFolder ?? 'Unsynced changes'; }
-  isRescuePath(path: string): boolean {
-    if (this.deps.rescue !== undefined) return false;
-    return this.shared && (this.isRecordedRescuePath(path)
-      || [...this.rescueEntries].some((entry) => within(path, entry.path)));
-  }
-
-  private isRecordedRescuePath(path: string): boolean {
-    const root = nameKey(path.split('/')[0] ?? '');
-    const move = this.binding?.rescueFolderMove;
-    return this.shared && [this.rescueFolder(), ...(move === undefined ? [] : [move.from, move.to])]
-      .some((folder) => root === nameKey(folder));
-  }
-
   async admit(change: LocalChange): Promise<'pass' | 'handled'> {
     if (this.frozen) return 'handled';
     if (!this.shared) return 'pass';
     if (await this.consumeOwnChange(change)) return 'handled';
-    const rescue = this.rescueEvents.get(change) ?? this.captureRescueEvent(change);
-    for (const entry of rescue.moved) await this.restoreRescueEntry(entry);
-    if (rescue.source) return 'handled';
     const source = this.at(change.type === 'rename' ? change.oldPath : change.path);
     if (this.frozen) return 'handled';
     if (this.role() === 'viewer' && change.type === 'rename' && source !== undefined) {
@@ -258,12 +178,6 @@ export class RoleGate {
         }
       }
       await this.restore(source);
-      return 'handled';
-    }
-    if (rescue.destination || this.isRescuePath(change.path)) {
-      if (change.type === 'rename' && !this.isRescuePath(change.oldPath)) {
-        if (source !== undefined) await this.restore(source);
-      }
       return 'handled';
     }
     if (this.role() !== 'viewer') {
@@ -321,7 +235,7 @@ export class RoleGate {
 
   /** The reset retained only writable admissions from this upgrade. A later viewer edit invalidates the receipt. */
   retainedFileAdmission(row: LocalNode | UnsyncableRecord, stat?: { size: number; mtime: number } | null): Admission | undefined {
-    if (!this.binding?.upgradeReset || row.admission?.role === 'viewer'
+    if (this.binding?.upgradeEpoch === undefined || row.admission?.role === 'viewer'
       || this.duringRestore.some((change) => change.path === row.path)) return undefined;
     if ('id' in row) return this.retainedNodeIds.has(row.id) ? row.admission : undefined;
     return row.disk && stat && row.disk.size === stat.size && row.disk.mtime === stat.mtime ? row.admission : undefined;
@@ -329,7 +243,7 @@ export class RoleGate {
 
   async discardUntracked(): Promise<void> {
     const tracked = new Set([...this.deps.tree.trackedNodes().values()].map((node) => nameKey(node.path)));
-    const receipts = new Map(this.binding?.upgradeReset
+    const receipts = new Map(this.binding?.upgradeEpoch !== undefined
       ? (await this.deps.store.unsyncable()).map((row) => [row.path, row]) : []);
     const entries = (await this.adapter.list()).filter((entry) => {
       if (tracked.has(nameKey(entry.path))) return false;
@@ -345,7 +259,7 @@ export class RoleGate {
     const protectedPaths = [...local.filter((row) => row.reason === 'preserved-local'), ...nodes.filter((node) => node.mount)];
     for (const { path, kind } of entries) {
       const type = classify(path, kind, this.adapter.configDir);
-      if (!path || this.frozen || type === 'excluded' || type === 'not-synced' || this.isRescuePath(path)
+      if (!path || this.frozen || type === 'excluded' || type === 'not-synced'
         || this.deps.owns?.(path) === false || protectedPaths.some((row) => within(path, row.path))) continue;
       if (kind === 'folder') {
         const listing = await this.adapter.listPath(path);
@@ -367,124 +281,6 @@ export class RoleGate {
 
   refusedDelete(name: string): void {
     this.deps.notice(`‘${name}’ has its own sharing. Only its owner or a manager can delete it.`);
-  }
-
-  private captureRescueEvent(change: LocalChange): RescueEvent {
-    const event: RescueEvent = { source: false, destination: this.isRescuePath(change.path), moved: [] };
-    if (this.shared && change.type === 'rename') {
-      event.source = this.isRescuePath(change.oldPath);
-      const parent = [...this.rescueEntries].find((entry) => within(change.oldPath, entry.path));
-      const original = parent === undefined ? change.oldPath
-        : parent.original + change.oldPath.slice(parent.path.length);
-      const wholeEntry = [...this.rescueEntries].some((entry) => nameKey(entry.path) === nameKey(change.oldPath));
-      for (const entry of this.rescueEntries) {
-        if (!within(entry.path, change.oldPath)) continue;
-        entry.path = change.path + entry.path.slice(change.oldPath.length);
-        event.moved.push(entry);
-      }
-      if (event.source && !wholeEntry) {
-        const entry = { path: change.path, original };
-        this.rescueEntries.add(entry);
-        event.moved.push(entry);
-      }
-    }
-    this.rescueEvents.set(change, event);
-    if (event.moved.length > 0) this.persistProvenance();
-    return event;
-  }
-
-  /**
-   * Provenance must outlive this gate: a stop cancels queued admission and a crash loses
-   * memory. The committed binding records it; an uncommitted bind saves it at its commit.
-   */
-  private persistProvenance(): void {
-    const binding = this.binding;
-    if (binding === null || !this.shared) return;
-    const renames = [...this.rescueEntries].map(({ path, original }) => ({ path, original }));
-    if (renames.length > 0) binding.rescueRenames = renames;
-    else delete binding.rescueRenames;
-    this.provenanceTail = this.provenanceTail.then(async () => {
-      if (this.disposed) return;
-      const stored = await this.deps.store.getBinding();
-      if (stored === null || stored.vaultId !== binding.vaultId || stored.userId !== binding.userId
-        || stored.serviceUrl !== binding.serviceUrl) return;
-      await this.deps.store.setBinding(binding);
-    }).catch(() => undefined);
-  }
-
-  private async restoreRescueEntry(entry: RescueEntry): Promise<void> {
-    if (!this.rescueEntries.has(entry)) return;
-    if (!this.isRecordedRescuePath(entry.path) && await this.adapter.pathExists(entry.path)) {
-      const from = entry.path;
-      // A remote collision may have relocated the canonical rescue root meanwhile.
-      const originalRoot = entry.original.split('/')[0]!;
-      const to = this.rescueFolder() + entry.original.slice(originalRoot.length);
-      let destination = to;
-      if (await this.adapter.pathExists(to)) destination = await this.preserve(from);
-      else await this.adapter.rename(from, to);
-      for (const child of this.rescueEntries) {
-        if (within(child.path, from)) child.path = destination + child.path.slice(from.length);
-      }
-    }
-    this.rescueEntries.delete(entry);
-    this.persistProvenance();
-  }
-
-  rescue(path: string, text: string): Promise<string> {
-    return this.serializeRescue(async () => {
-      const destination = await this.destination(path);
-      await this.rescueAdapter.writeText(destination, text);
-      return destination;
-    });
-  }
-
-  /** Moves whole files/folders without imposing an attachment-size limit on preservation. */
-  preserve(path: string): Promise<string> {
-    return this.serializeRescue(async () => {
-      const destination = await this.destination(path);
-      if (this.deps.rescue !== undefined) await this.deps.rescue.preserve(path, destination);
-      else await this.adapter.rename(path, destination);
-      return destination;
-    });
-  }
-
-  async prepareRemotePath(path: string): Promise<boolean> {
-    if (!this.isRescuePath(path)) return false;
-    return this.serializeRescue(async () => {
-      const persist = await this.deps.store.getBinding() !== null;
-      if (this.binding?.rescueFolderMove !== undefined) {
-        await this.finishRescueMove(persist);
-        if (!this.isRescuePath(path)) return true;
-      }
-      const previous = this.rescueFolder();
-      const next = chooseRescueFolder([...await this.rootNames(), previous, path.split('/')[0]!]);
-      if (this.binding !== null) {
-        const pending = { ...this.binding, rescueFolderMove: { from: previous, to: next } };
-        // Persist exclusion of both roots before touching disk; a crash cannot expose rescued content.
-        if (persist) await this.deps.store.setBinding(pending);
-        this.binding.rescueFolderMove = pending.rescueFolderMove;
-        await this.finishRescueMove(persist);
-      }
-      return true;
-    });
-  }
-
-  private async finishRescueMove(persist: boolean): Promise<void> {
-    const binding = this.binding;
-    const move = binding?.rescueFolderMove;
-    if (binding === null || move === undefined) return;
-    if (await this.adapter.pathExists(move.from)) {
-      if (await this.adapter.pathExists(move.to)) throw new Error('Rescue relocation destination is occupied');
-      await this.adapter.rename(move.from, move.to);
-    }
-    const completed = { ...binding, rescueFolder: move.to };
-    delete completed.rescueFolderMove;
-    if (persist) await this.deps.store.setBinding(completed);
-    binding.rescueFolder = move.to;
-    delete binding.rescueFolderMove;
-    if (binding.rescueFolderNonce !== undefined) {
-      this.deps.onRescueFolderReady?.(binding.rescueFolder, binding.rescueFolderNonce);
-    }
   }
 
   private at(path: string): LocalNode | undefined {
@@ -509,71 +305,15 @@ export class RoleGate {
       }
     }
   }
-  private get rescueAdapter(): VaultAdapter { return this.deps.rescue?.adapter ?? this.adapter; }
 
-  private async rootNames(): Promise<string[]> {
-    const listing = await this.rescueAdapter.listPath('');
-    return [...listing.files, ...listing.folders,
-      ...[...this.deps.tree.trackedNodes().values()].map((node) => node.path.split('/')[0]!)];
-  }
-  private async destination(path: string): Promise<string> {
-    await this.ensureRescueFolder();
-    const folder = this.rescueFolder();
-    const name = path.split('/').at(-1)!;
-    const dot = name.lastIndexOf('.');
-    const base = dot > 0 ? name.slice(0, dot) : name;
-    const ext = dot > 0 ? name.slice(dot) : '';
-    const date = new Date(this.deps.clock.now());
-    const pad = (value: number) => String(value).padStart(2, '0');
-    const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}`;
-    const listing = await this.rescueAdapter.listPath(folder);
-    const occupied = new Set([...listing.files, ...listing.folders].map(nameKey));
-    for (let ordinal = 1; ; ordinal++) {
-      const candidate = `${folder}/${base} (${stamp})${ordinal === 1 ? '' : ` ${ordinal}`}${ext}`;
-      if (!occupied.has(nameKey(candidate)) && !await this.rescueAdapter.pathExists(candidate)) return candidate;
-    }
-  }
-
-  /** Creates and marks a new rescue root; an occupied chosen root stays local-only but unrecorded. */
-  private async ensureRescueFolder(): Promise<void> {
-    const binding = this.binding;
-    if (binding === null) return;
-    if (binding.rescueFolder === undefined) {
-      binding.rescueFolder = chooseRescueFolder(await this.rootNames());
-      if (await this.deps.store.getBinding() !== null) await this.deps.store.setBinding({ ...binding });
-    }
-    // LR precedes directory creation and is renewed even for an existing rescue root.
-    await this.deps.rescue?.reserve(this.rescueFolder());
-    if (binding.rescueFolderNonce !== undefined) return;
-    for (;;) {
-      const root = await this.rescueAdapter.listPath('');
-      const folder = this.rescueFolder();
-      const matches = [...root.files, ...root.folders].filter((entry) => nameKey(entry) === nameKey(folder));
-      // The binding already excludes this root, but its existence does not prove who created it.
-      // Never write a marker or durable adoption record into it retroactively.
-      if (matches.length > 0) return;
-      const nonce = newId();
-      if (!await this.rescueAdapter.createFolderExclusive(folder)) continue;
-      await this.rescueAdapter.writeText(`${folder}/${RESCUE_MARKER}`, nonce);
-      binding.rescueFolderNonce = nonce;
-      if (await this.deps.store.getBinding() !== null) await this.deps.store.setBinding({ ...binding });
-      this.deps.onRescueFolderReady?.(folder, nonce);
-      return;
-    }
-  }
   refusedWrite(path: string): void {
-    if (this.frozen || this.binding?.accessReset || this.binding?.upgradeReset) return;
+    if (this.frozen || this.binding?.accessReset) return;
     // An edit attempt in a read-only vault would otherwise notify on every keystroke: at most
     // one notice per window (global, not per file); a later attempt shows it again.
     const now = this.deps.clock.now();
     if (this.lastNoticeAt !== null && now - this.lastNoticeAt >= 0 && now - this.lastNoticeAt < NOTICE_WINDOW_MS) return;
     this.lastNoticeAt = now;
     this.deps.notice(`${path.split('/').at(-1)!} can't be synced (view only).`);
-  }
-  private serializeRescue<T>(action: () => Promise<T>): Promise<T> {
-    const next = this.rescueTail.then(action);
-    this.rescueTail = next.catch(() => undefined);
-    return next;
   }
   private remember(receipt: Receipt): void {
     if (receipt.text !== undefined) this.ownText.set(receipt.path, receipt.text);

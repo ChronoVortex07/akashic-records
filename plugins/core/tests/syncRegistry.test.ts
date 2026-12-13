@@ -160,6 +160,96 @@ describe('sync registry', () => {
     cleared: [], noticeClaimed: false,
   };
 
+  it('reserves old paths across unopened scopes and normalizes the stored root itself', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    const placed = { ...root, role: 'editor' as const, restorePending: true as const };
+    await registry.putRoot(placed);
+    registry.close();
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open(`akashic-records-vault:${INSTALL_ID}:${accountScopeKey(scope)}`);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = raw.transaction('roots', 'readwrite');
+    tx.objectStore('roots').put({ ...placed, rescueFolder: 'Former', rescueUnknown: 123 });
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    // A scope can move an imported root while its unscoped record still has the old path.
+    await putRawRoot(idb, { ...placed, path: 'Before' });
+    const store = await openLocalStore(root.storeName, idb);
+    const legacy = { ...binding, rescueFolder: 'Unsynced changes', rescueFolderNonce: 'a'.repeat(32),
+      rescueFolderMove: { from: 'Unsynced changes', to: 'Moved' },
+      rescueRenames: [{ path: 'Renamed/Private.md', original: 'Unsynced changes/Private.md' }] };
+    await store.setBinding(legacy);
+    const pending = { ...legacy, rescueFolder: 'Pending' };
+    await store.setPendingBinding(pending);
+    store.close();
+
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: '6'.repeat(32) });
+    expect(await other.localPaths()).toEqual(expect.arrayContaining(['Projects/Former', 'Projects/Unsynced changes',
+      'Projects/Moved', 'Projects/Renamed/Private.md', 'Projects/Pending']));
+    other.close();
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await reopened.roots()).toEqual([placed]);
+    const read = raw.transaction('roots');
+    const saved = read.objectStore('roots').get(ROOT_ID);
+    await new Promise<void>((resolve) => { read.oncomplete = () => resolve(); });
+    expect(saved.result).toEqual(placed);
+    expect(raw.version).toBe(1);
+    raw.close();
+    reopened.close();
+  });
+
+  it('retries an interrupted migration between local-only reservations without losing either path', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    const store = await seedLegacy(idb);
+    const old = { ...binding, rescueFolder: 'Unsynced changes', rescueFolderNonce: 'a'.repeat(32),
+      rescueRenames: [{ path: 'Private.md', original: 'Unsynced changes/Private.md' }] };
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open(`akashic-records-sync:${INSTALL_ID}`);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = raw.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: 'binding', value: old });
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    const reserve = registry.reserveLocalPath.bind(registry);
+    vi.spyOn(registry, 'reserveLocalPath').mockImplementationOnce(reserve)
+      .mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(migrateLegacyBinding(registry, store, INSTALL_ID, async () => undefined))
+      .rejects.toThrow('storage unavailable');
+    expect(await registry.localPaths()).toHaveLength(1);
+    const read = raw.transaction('meta');
+    const original = read.objectStore('meta').get('binding');
+    await new Promise<void>((resolve) => { read.oncomplete = () => resolve(); });
+    expect(original.result).toEqual({ key: 'binding', value: old });
+    raw.close();
+    store.close();
+    registry.close();
+
+    const again = await openRegistry(INSTALL_ID, idb);
+    const reopened = await openLocalStore(`akashic-records-sync:${INSTALL_ID}`, idb);
+    await migrateLegacyBinding(again, reopened, INSTALL_ID, async () => undefined);
+    expect((await again.localPaths()).sort()).toEqual(['Private.md', 'Unsynced changes']);
+    expect(await reopened.getBinding()).toEqual(binding);
+    reopened.close();
+    again.close();
+  });
+
+  it('file bindings reserve only occupied vault-top locations, leaving unused choices available', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    await registry.putRoot({ ...root, kind: 'file', path: 'Projects/Note.md' });
+    registry.close();
+    const store = await openLocalStore(root.storeName, idb);
+    const old = { ...binding, rescueFolder: 'Unsynced changes', rescueFolderMove: { from: 'Unsynced changes', to: 'Moved' } };
+    await store.setBinding(old);
+    store.close();
+    const vault = { pathExists: async (path: string) => path === 'Moved' };
+    const again = await openRegistry(INSTALL_ID, idb, undefined, vault);
+    expect(await again.localPaths()).toEqual(['Moved']);
+    again.close();
+  });
+
   it('cleanup survives root deletion, store deletion and registry reopen', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb, scope);

@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CheckAccess } from '../src/sync/access';
 import { DocManager, type DocManagerDeps } from '../src/sync/docs';
-import { RESCUE_MARKER, RoleGate } from '../src/sync/roleGate';
+import { RoleGate } from '../src/sync/roleGate';
 import { PassCache, type PassApi } from '../src/sync/passes';
 import { sha256Bytes } from '../src/sync/hash';
 import { openLocalStore, type LocalNode, type LocalStore } from '../src/sync/store';
@@ -2179,7 +2179,7 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
     expect(f.document.getText('content').toString()).toBe('base edited');
   });
 
-  it("a viewer's stale read makes no rescue copy", async () => {
+  it("a viewer's stale read makes no write or copy (Y3)", async () => {
     const server = await serverWith([[NOTE_ID, 'base']]);
     const store = await makeStore();
     const vault = new MemoryVault({ 'Note.md': 'base' });
@@ -2196,12 +2196,12 @@ describe('DocManager when the file is behind the editor (Y3)', () => {
     expect(await markerOf(store)).toEqual([await fileHash('base')]);
 
     gate.setRole('viewer');
+    vault.calls.length = 0;
     manager.isOpenInEditor = () => false;
     await manager.ingestDisk(NOTE_ID);
 
-    const copies = (await vault.list()).filter((entry) => entry.kind === 'file' &&
-      gate.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`));
-    expect(copies).toHaveLength(0);
+    expect(vault.calls.filter((c) => ['writeText', 'processText', 'createTextFile', 'rename'].includes(c.method))).toEqual([]);
+    expect((await vault.list()).map(({ path }) => path)).toEqual(['Note.md']);
     expect(document.getText('content').toString()).toBe('base typed');
   });
 
@@ -2605,6 +2605,7 @@ function storeWithOverrides(
     relistRequired: () => store.relistRequired(),
     setRelistRequired: (required) => store.setRelistRequired(required),
     close: () => store.close(),
+    migrateLocalPaths: (reserve) => store.migrateLocalPaths(reserve),
     getBinding: () => store.getBinding(),
     setBinding: (binding) => store.setBinding(binding),
     getPendingBinding: () => store.getPendingBinding(),

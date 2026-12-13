@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LocalChange } from '../src/sync/adapter';
 import { PlacedRootAdapter } from '../src/sync/placedAdapter';
 import { PlacementIndex } from '../src/sync/placements';
-import { RESCUE_MARKER, RoleGate, chooseRescueFolder } from '../src/sync/roleGate';
+import { RoleGate } from '../src/sync/roleGate';
 import { openLocalStore, type Binding, type LocalNode, type LocalStore } from '../src/sync/store';
 import { MemoryVault } from './memoryVault';
 
@@ -88,42 +88,11 @@ describe('RoleGate', () => {
     expect(f.notice).not.toHaveBeenCalled();
   });
 
-  it('keeps the matching marker nonce when later rescues use an adopted folder', async () => {
+  it('does not reserve a folder name or rewrite a shared binding on initialization', async () => {
     const f = await fixture('editor');
-    const binding = (await f.store.getBinding())!;
-    const nonce = 'a'.repeat(32);
-    await f.vault.createFolder('Unsynced changes');
-    await f.vault.writeText(`Unsynced changes/${RESCUE_MARKER}`, nonce);
-    binding.rescueFolder = 'Unsynced changes';
-    binding.rescueFolderNonce = nonce;
-    await f.store.setBinding(binding);
-    f.gate.dispose();
-    const adopted = new RoleGate({
-      adapter: f.vault,
-      store: f.store,
-      tree: { trackedNodes: () => f.nodes, restore: f.restore },
-      notice: f.notice,
-      clock: { now: () => new Date(2026, 11, 6, 14, 5).getTime() },
-    });
-    await adopted.initialize(binding);
-
-    await adopted.rescue('First.md', 'first');
-    await adopted.rescue('Second.md', 'second');
-
-    expect(await f.vault.readText(`Unsynced changes/${RESCUE_MARKER}`)).toBe(nonce);
-    expect((await f.store.getBinding())?.rescueFolderNonce).toBe(nonce);
-    adopted.dispose();
-  });
-
-  it('does not retrofit a marker into a chosen folder that appeared before the first rescue', async () => {
-    const f = await fixture('editor');
-    await f.vault.writeText('Unsynced changes/User.md', 'ordinary local note');
-
-    await f.gate.rescue('Late.md', 'late private edit');
-
-    expect(await f.vault.readText('Unsynced changes/User.md')).toBe('ordinary local note');
-    expect(await f.vault.pathExists(`Unsynced changes/${RESCUE_MARKER}`)).toBe(false);
-    expect((await f.store.getBinding())?.rescueFolderNonce).toBeUndefined();
+    expect(await f.store.getBinding()).not.toHaveProperty('rescueFolder');
+    expect(f.vault.calls.filter((c) => c.method === 'listPath')).toEqual([]);
+    expect(await f.gate.admit({ type: 'create', path: 'Unsynced changes', kind: 'folder' })).toBe('pass');
   });
 
   it('deletes new viewer folders bottom-up and consumes its own events', async () => {
@@ -190,73 +159,19 @@ describe('RoleGate', () => {
     expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
   });
 
-  it.each(['rename', 'move', 'delete', 'config move', 'rescue move'] as const)('viewer %s of a shared file is undone locally', async (type) => {
+  it.each(['rename', 'move', 'delete', 'config move', 'ordinary folder move'] as const)('viewer %s of a shared file is undone locally', async (type) => {
     const f = await fixture();
     if (type === 'delete') {
       await f.vault.trash('Note.md');
       await f.gate.admit({ type, path: 'Note.md', kind: 'file' });
     } else {
       const path = type === 'rename' ? 'Renamed.md' : type === 'config move' ? '.obsidian/Note.md'
-        : type === 'rescue move' ? 'Unsynced changes/Note.md' : 'folder/Note.md';
+        : type === 'ordinary folder move' ? 'Unsynced changes/Note.md' : 'folder/Note.md';
       await f.vault.rename('Note.md', path);
       await f.gate.admit({ type: 'rename', path, oldPath: 'Note.md', kind: 'file' });
       expect(await f.vault.stat(path)).toBeNull();
     }
     expect(await f.vault.readText('Note.md')).toBe('shared');
-  });
-
-  it.each(['editor', 'manager', 'owner'] as const)('rescue folder never syncs, even after an upgrade to %s', async (role) => {
-    const f = await fixture();
-    f.gate.setRole(role);
-    expect(await f.gate.admit({ type: 'create', path: 'Unsynced changes/a.md', kind: 'file' })).toBe('handled');
-    expect(f.gate.isRescuePath('UNSYNCED CHANGES/a.md')).toBe(true);
-    expect(f.gate.isRescuePath('Unsynced changes elsewhere/a.md')).toBe(false);
-  });
-
-  it('rescue folder name avoids a shared root entry', () => {
-    expect(chooseRescueFolder([])).toBe('Unsynced changes');
-    expect(chooseRescueFolder(['UNSYNCED CHANGES'])).toBe('Unsynced changes (Akashic)');
-    expect(chooseRescueFolder(['Unsynced changes', 'unsynced changes (akashic)', 'Unsynced changes (2)']))
-      .toBe('Unsynced changes (3)');
-  });
-
-  it('a remote node at the rescue path renames the local rescue folder', async () => {
-    const f = await fixture();
-    await f.gate.rescue('Note.md', 'private');
-    await f.gate.prepareRemotePath('UNSYNCED CHANGES');
-    expect(f.gate.rescueFolder()).toBe('Unsynced changes (Akashic)');
-    expect((await f.store.getBinding())?.rescueFolder).toBe('Unsynced changes (Akashic)');
-    expect(await f.vault.readText('Unsynced changes (Akashic)/Note (2026-12-06 14-05).md')).toBe('private');
-  });
-
-  it('serializes colliding rescue names and preserves every copy', async () => {
-    const f = await fixture();
-    const paths = await Promise.all([f.gate.rescue('Note.md', 'one'), f.gate.rescue('Note.md', 'two')]);
-    expect(paths).toEqual(['Unsynced changes/Note (2026-12-06 14-05).md', 'Unsynced changes/Note (2026-12-06 14-05) 2.md']);
-  });
-
-  it('a rescue-folder relocation interrupted after rename recovers before syncing', async () => {
-    const f = await fixture('editor');
-    await f.gate.rescue('Note.md', 'private');
-    const save = f.store.setBinding.bind(f.store);
-    vi.spyOn(f.store, 'setBinding').mockImplementation(async (binding) => {
-      if (binding?.rescueFolder === 'Unsynced changes (Akashic)') throw new Error('storage unavailable');
-      await save(binding);
-    });
-    await expect(f.gate.prepareRemotePath('Unsynced changes')).rejects.toThrow('storage unavailable');
-    expect(f.gate.isRescuePath('Unsynced changes (Akashic)/Note.md')).toBe(true);
-    const pending = await f.store.getBinding();
-    expect(pending?.rescueFolderMove).toEqual({ from: 'Unsynced changes', to: 'Unsynced changes (Akashic)' });
-    vi.restoreAllMocks();
-    f.gate.dispose();
-    const next = new RoleGate({ adapter: f.vault, store: f.store, clock: { now: () => 0 }, notice: f.notice,
-      tree: { trackedNodes: () => f.nodes, restore: f.restore } });
-    await next.initialize(pending!);
-    expect(next.rescueFolder()).toBe('Unsynced changes (Akashic)');
-    expect((await f.store.getBinding())?.rescueFolderMove).toBeUndefined();
-    expect(await f.vault.readText('Unsynced changes (Akashic)/Note (2026-12-06 14-05).md')).toBe('private');
-    expect(next.isRescuePath('Unsynced changes')).toBe(false);
-    next.dispose();
   });
 
   it('consumes plugin writes but reverts an external edit racing their delayed event', async () => {
@@ -276,65 +191,6 @@ describe('RoleGate', () => {
     expect(await f.gate.admit({ type: 'create', path: 'Unsynced changes/a.md', kind: 'file' })).toBe('pass');
   });
 
-  it('rescue-folder renames cannot publish rescued content after an upgrade', async () => {
-    const f = await fixture('editor');
-    await f.gate.rescue('Note.md', 'private');
-    await f.vault.rename('Unsynced changes', 'Publish');
-    await f.gate.admit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Publish', kind: 'folder' });
-    expect(await f.vault.pathExists('Publish')).toBe(false);
-    expect(await f.vault.pathExists('Unsynced changes')).toBe(true);
-  });
-
-  it.each<{ name: string; moves: Array<[string, string]> }>([
-    { name: 'root chain', moves: [['Unsynced changes', 'Temp'], ['Temp', 'Published']] },
-    { name: 'ancestor move', moves: [['Unsynced changes/private.bin', 'Temp/private.bin'], ['Temp', 'Published'],
-      ['Published/private.bin', 'Public.bin']] },
-    { name: 'split child', moves: [['Unsynced changes', 'Temp'], ['Temp/private.bin', 'Private.bin'],
-      ['Private.bin', 'Public.bin'], ['Temp', 'Published']] },
-    { name: 'return and leave', moves: [['Unsynced changes', 'Temp'], ['Temp', 'Unsynced changes'],
-      ['Unsynced changes', 'Published']] },
-    { name: 'nested return and split', moves: [['Unsynced changes', 'Temp'], ['Temp/private.bin', 'Private.bin'],
-      ['Private.bin', 'Temp/dir/renamed.bin'], ['Temp/other.bin', 'Temp/dir/other.bin'],
-      ['Temp/dir', 'Published']] },
-  ])('keeps rescue provenance through queued rename sequence: $name', async ({ moves }) => {
-    const f = await fixture('editor');
-    await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
-    await f.vault.writeText('Unsynced changes/other.bin', 'another private attachment');
-    const queued: LocalChange[] = [];
-    f.gate.adapter.onChange((change) => queued.push(change));
-    for (const [oldPath, path] of moves) {
-      await f.vault.rename(oldPath, path);
-      f.vault.emit({ type: 'rename', oldPath, path,
-        kind: oldPath.endsWith('.bin') ? 'file' : 'folder' });
-    }
-    for (const entry of (await f.vault.list()).filter((entry) => entry.path.endsWith('.bin'))) {
-      expect(f.gate.isRescuePath(entry.path)).toBe(true);
-    }
-    for (const change of queued) await f.gate.admit(change);
-    const files = (await f.vault.list()).filter((entry) => entry.path.endsWith('.bin'));
-    expect(files).toHaveLength(2);
-    expect(files.every((entry) => entry.path.startsWith('Unsynced changes/'))).toBe(true);
-    expect((await Promise.all(files.map((entry) => f.vault.readText(entry.path)))).sort())
-      .toEqual(['another private attachment', 'private attachment']);
-  });
-
-  it('queued rescue renames do not capture an unrelated entry reusing an intermediate path', async () => {
-    const f = await fixture('editor');
-    await f.vault.writeText('Unsynced changes/private.bin', 'private');
-    const queued: LocalChange[] = [];
-    f.gate.adapter.onChange((change) => queued.push(change));
-    await f.vault.rename('Unsynced changes', 'Temp');
-    f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Temp', kind: 'folder' });
-    await f.vault.rename('Temp', 'Published');
-    f.vault.emit({ type: 'rename', oldPath: 'Temp', path: 'Published', kind: 'folder' });
-    await f.vault.writeText('Temp/public.bin', 'public');
-    expect(f.gate.isRescuePath('Temp/public.bin')).toBe(false);
-    for (const change of queued) expect(await f.gate.admit(change)).toBe('handled');
-    expect(await f.vault.readText('Temp/public.bin')).toBe('public');
-    expect(await f.gate.admit({ type: 'create', path: 'Temp/public.bin', kind: 'file' })).toBe('pass');
-    expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private');
-  });
-
   it('viewer deletion of a folder restores its descendants', async () => {
     const f = await fixture();
     const note = [...f.nodes.values()][0]!;
@@ -345,26 +201,6 @@ describe('RoleGate', () => {
     await f.vault.trash('folder');
     await f.gate.admit({ type: 'delete', path: 'folder', kind: 'folder' });
     expect(await f.vault.readText('folder/Note.md')).toBe('shared');
-  });
-
-  // Final review C2: provenance lived only in the gate, so a crash before admission lost it.
-  it('rescue provenance survives a crash before its queued rename is admitted', async () => {
-    const f = await fixture('editor');
-    await f.vault.writeText('Unsynced changes/private.bin', 'private attachment');
-    await f.vault.rename('Unsynced changes', 'Published');
-    f.vault.emit({ type: 'rename', oldPath: 'Unsynced changes', path: 'Published', kind: 'folder' });
-    await vi.waitFor(async () => {
-      expect((await f.store.getBinding())?.rescueRenames).toEqual([{ path: 'Published', original: 'Unsynced changes' }]);
-    });
-    f.gate.dispose(); // A crash: no admission and no drain.
-    const next = new RoleGate({ adapter: f.vault, store: f.store, clock: { now: () => 0 }, notice: f.notice,
-      tree: { trackedNodes: () => f.nodes, restore: f.restore } });
-    await next.initialize((await f.store.getBinding())!);
-    expect(await f.vault.pathExists('Published')).toBe(false);
-    expect(await f.vault.readText('Unsynced changes/private.bin')).toBe('private attachment');
-    expect(next.isRescuePath('Unsynced changes/private.bin')).toBe(true);
-    expect((await f.store.getBinding())?.rescueRenames).toBeUndefined();
-    next.dispose();
   });
 
   // Final review C-I1: the first handler found Temp.md gone and left the shared note missing.

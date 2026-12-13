@@ -42,7 +42,6 @@ import { migrateLegacyBinding, openRegistry, type Registry } from './sync/regist
 import { RootActionModal, RootActions, createRootActionPrompt, pinShareTarget, type SharePrimary, type ShareTarget } from './sync/rootActions';
 import { RootActionCoordinator } from './sync/rootActionCoordinator';
 import type { RootInfo, RootKind } from './sync/rootsContract';
-import { chooseRescueFolder, RESCUE_MARKER } from './sync/roleGate';
 import { isSharedBinding, openLocalStore, type Binding, type LocalStore } from './sync/store';
 import { createBrowserThumbnailRenderer } from './sync/thumbnailRenderer';
 import { obsidianTransport } from './obsidianTransport';
@@ -68,9 +67,7 @@ import { AkashicUiState } from './ui/uiState';
 import { noticeText } from './ui/format';
 
 const INSTALL_ID_KEY = 'akashic-records-install-id';
-const RESCUE_FOLDERS_KEY = 'akashic-records-rescue-folders';
 const INSTALL_ID_PATTERN = /^[0-9a-f]{16}$/;
-const RESCUE_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 
 export const SHARED_VAULT_EMPTY_REFUSAL =
   'A shared vault opens only in an empty Obsidian vault. Create a new vault for it.';
@@ -104,11 +101,6 @@ type SyncSectionState =
 interface NotSyncedFile {
   path: string;
   reason: string;
-}
-
-interface RescueFolderRecord {
-  path: string;
-  nonce: string;
 }
 
 export default class AkashicRecordsPlugin extends Plugin {
@@ -227,7 +219,10 @@ export default class AkashicRecordsPlugin extends Plugin {
       return;
     }
     this.syncStore = syncStore;
-    const syncRegistry = await openRegistry(installId, indexedDB);
+    const syncRegistry = await openRegistry(installId, indexedDB, undefined, this.vaultAdapter).catch((error: unknown) => {
+      this.dropSyncStore(syncStore);
+      throw error;
+    });
     if (this.disposed) {
       syncRegistry.close();
       this.dropSyncStore(syncStore);
@@ -235,12 +230,17 @@ export default class AkashicRecordsPlugin extends Plugin {
     }
     try {
       await migrateLegacyBinding(syncRegistry, syncStore, installId,
-        (path, contents) => this.vaultAdapter.writeText(path, contents));
+        (path, contents) => this.vaultAdapter.writeText(path, contents), this.vaultAdapter);
     } catch (error) {
       syncRegistry.close();
       this.dropSyncStore(syncStore);
       throw error;
     }
+    // An unavailable device preference can wait until the next load.
+    try {
+      const retiredKey = 'akashic-records-rescue-folders';
+      if (this.app.loadLocalStorage(retiredKey) != null) this.app.saveLocalStorage(retiredKey, null);
+    } catch { /* The obsolete list is never consulted during setup. */ }
     this.syncRegistry = syncRegistry;
     const secrets: SecretStore = {
       get: (name) => this.app.secretStorage.getSecret(name),
@@ -520,55 +520,6 @@ export default class AkashicRecordsPlugin extends Plugin {
     const installId = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
     this.app.saveLocalStorage(INSTALL_ID_KEY, installId);
     return installId;
-  }
-
-  /** Creation-backed records survive removal locally; legacy name-only entries prove nothing. */
-  private recordedRescueFolders(): RescueFolderRecord[] {
-    try {
-      const stored: unknown = this.app.loadLocalStorage(RESCUE_FOLDERS_KEY);
-      const parsed: unknown = typeof stored === 'string' ? JSON.parse(stored) : [];
-      return Array.isArray(parsed) ? (parsed as unknown[]).flatMap((entry): RescueFolderRecord[] => {
-        if (
-          typeof entry !== 'object' || entry === null
-          || !('path' in entry) || typeof entry.path !== 'string' || entry.path === '' || entry.path.includes('/')
-          || !('nonce' in entry) || typeof entry.nonce !== 'string' || !RESCUE_NONCE_PATTERN.test(entry.nonce)
-        ) return [];
-        return [{ path: entry.path, nonce: entry.nonce }];
-      }) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  private recordRescueFolder(path: string, nonce: string): void {
-    const records = [...this.recordedRescueFolders().filter((entry) =>
-      nameKey(entry.path) !== nameKey(path) && entry.nonce !== nonce), { path, nonce }].slice(-8);
-    try {
-      this.app.saveLocalStorage(RESCUE_FOLDERS_KEY, JSON.stringify(records));
-    } catch {
-      // Rescue itself must still succeed. Without the record, a later bind safely blocks.
-    }
-  }
-
-  /** A record, matching marker and unique case-folded disk entry jointly prove provenance. */
-  private async proveRescueFolderAdoption(adapter: VaultAdapter): Promise<RescueFolderRecord | null> {
-    const recorded = this.recordedRescueFolders();
-    if (recorded.length === 0) return null;
-    const root = await adapter.listPath('');
-    for (const record of [...recorded].reverse()) {
-      const matches = [...root.files, ...root.folders]
-        .filter((entry) => nameKey(entry) === nameKey(record.path));
-      if (matches.length !== 1 || !root.folders.includes(matches[0]!)) continue;
-      const path = matches[0]!;
-      try {
-        if (await adapter.readText(`${path}/${RESCUE_MARKER}`) === record.nonce) {
-          return { path, nonce: record.nonce };
-        }
-      } catch {
-        // Missing/unreadable/mismatched markers leave the ordinary folder as a named blocker.
-      }
-    }
-    return null;
   }
 
   async updateSettings(patch: Partial<CoreSettings>): Promise<void> {
@@ -1374,19 +1325,18 @@ export default class AkashicRecordsPlugin extends Plugin {
     const sharedVaultId = target.kind === 'existing' && target.vault.role !== 'owner' ? target.vault.id : null;
     const resume = sharedVaultId === null ? null : await this.sharedSetupResume(sharedVaultId, session.user.id);
     const roleChanged = resume !== null && target.kind === 'existing' && resume.pending.role !== target.vault.role;
-    const resumable = resume === null ? null : resumableEntry(resume.placed, () => resume.pending);
-    const adopted = sharedVaultId === null || resumable !== null ? null : await this.proveRescueFolderAdoption(adapter);
+    const resumable = resume === null ? null : resumableEntry(resume.placed);
     const [local, server, sharedVaultBlockers] = await Promise.all([
       inventoryLocalNotes(adapter),
       target.kind === 'existing'
         ? this.createSyncApi().getTree(target.vault.id)
         : Promise.resolve({ seq: 0, nodes: [] }),
       sharedVaultId === null ? Promise.resolve([] as string[])
-        : resumable === null ? obsidianVaultBlockers(adapter, adopted?.path ?? null) : resumableVaultBlockers(adapter, resumable),
+        : resumable === null ? obsidianVaultBlockers(adapter) : resumableVaultBlockers(adapter, resumable),
     ]);
     // A resumed setup's own entries are server entries already placed, never local content.
     const comparable = resumable !== null ? local.filter((entry) => !resumable(entry.path, entry.kind ?? 'file'))
-      : adopted === null ? local : local.filter((entry) => !withinExactFolder(entry.path, adopted.path));
+      : local;
     return {
       target,
       plan: planBinding(comparable, server, adapter.configDir),
@@ -1437,27 +1387,14 @@ export default class AkashicRecordsPlugin extends Plugin {
         ? preview.target.vault
         : null;
       let sharedVaultChanged = false;
-      // Resuming the same setup admits only what its journal placed and its local-only rescue
-      // roots, read from the live binding the engine's gate maintains. Nothing else imports.
       const resume = sharedVault === null ? null : await this.sharedSetupResume(sharedVault.id, session.user.id);
-      // Ruling R28: a resume binds under the role its interrupted attempt started with. A changed
-      // role would publish (or wrongly rescue) edits made under the old one, so the setup is
-      // refused and kept: cancelling setup is how to discard it.
+      // A changed role could publish edits from the interrupted attempt. Keep it pending until cancelled.
       if (resume !== null && resume.pending.role !== sharedVault?.role) throw new Error(SHARED_SETUP_ROLE_CHANGED);
-      let liveBinding: Binding | null = null;
-      const resumable = resume === null ? null : resumableEntry(resume.placed, () => liveBinding ?? resume.pending);
-      const adopted = sharedVault === null || resumable !== null ? null : await this.proveRescueFolderAdoption(adapter);
+      const resumable = resume === null ? null : resumableEntry(resume.placed);
       const requireEmptySharedVault = async (): Promise<void> => {
-        let empty: boolean;
-        if (resumable !== null) {
-          empty = await isResumableSharedVault(adapter, resumable);
-        } else {
-          const currentAdoption = await this.proveRescueFolderAdoption(adapter);
-          const adoptionStillProven = sameRescueFolderRecord(currentAdoption, adopted);
-          const blockers = await obsidianVaultBlockers(adapter, adoptionStillProven ? adopted?.path ?? null : null);
-          empty = adoptionStillProven && blockers.length === 0;
-        }
-        if (!empty || sharedVaultChanged) throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
+        const blockers = resumable === null ? await obsidianVaultBlockers(adapter)
+          : await resumableVaultBlockers(adapter, resumable);
+        if (blockers.length || sharedVaultChanged) throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
       };
       if (sharedVault !== null) {
         stopSharedVaultMonitor = adapter.onChange((change) => {
@@ -1465,7 +1402,6 @@ export default class AkashicRecordsPlugin extends Plugin {
             (change.type === 'create' || change.type === 'rename')
             && !isObsidianConfigEntry(adapter.configDir, change.path, change.kind)
             && !isObsidianTrash(change.path)
-            && (adopted === null || !withinExactFolder(change.path, adopted.path))
             && resumable?.(change.path, change.kind) !== true
           ) sharedVaultChanged = true;
         });
@@ -1504,19 +1440,11 @@ export default class AkashicRecordsPlugin extends Plugin {
         : sharedVault === null
           ? pending
           : { ...pending, role: sharedVault.role, ownerName: sharedVault.ownerName };
-      if (sharedVault !== null && binding.rescueFolder === undefined) {
-        // Durable from the first attempt, so a resumed setup recognizes its own rescue folder.
-        const root = await adapter.listPath('');
-        // A rescue folder this plugin made for an earlier share is adopted: it stays local-only.
-        binding.rescueFolder = adopted?.path ?? chooseRescueFolder([...root.files, ...root.folders]);
-        if (adopted !== null) binding.rescueFolderNonce = adopted.nonce;
-      }
       if (pending === null || binding !== pending) {
         await store.setPendingBinding(binding);
         // A refused resume keeps its progress: cancelling setup is how to discard it.
         sharedPendingPersisted = sharedVault !== null && resume === null;
       }
-      liveBinding = binding;
       this.pendingSyncBinding = binding;
       this.restartInvitationPolling();
       this.notifySyncUi();
@@ -1532,12 +1460,6 @@ export default class AkashicRecordsPlugin extends Plugin {
           await requireEmptySharedVault();
           stopSharedVaultMonitor();
           stopSharedVaultMonitor = () => undefined;
-        },
-        // Apply has written the share's own entries by now: re-prove only the adoption, never emptiness.
-        adopted === null ? undefined : async () => {
-          if (!sameRescueFolderRecord(await this.proveRescueFolderAdoption(adapter), adopted)) {
-            throw new Error(SHARED_VAULT_EMPTY_REFUSAL);
-          }
         },
       );
       if (!result.committed) throw new Error('Sync binding was interrupted');
@@ -1808,7 +1730,7 @@ export default class AkashicRecordsPlugin extends Plugin {
 
     const scopedRegistry = await openRegistry(this.installId, indexedDB, {
       serviceUrl: this.settings.serviceUrl, userId: state.user.id,
-    });
+    }, this.vaultAdapter);
     if (this.disposed || generation !== this.syncGeneration) { scopedRegistry.close(); return; }
     this.syncRegistry.close();
     this.syncRegistry = scopedRegistry;
@@ -1822,9 +1744,6 @@ export default class AkashicRecordsPlugin extends Plugin {
     const engine = new SyncEngine({
       onNoteDocument: (path, id, doc) => {
         if (generation === this.syncGeneration) this.linkedFiles?.watch(path, id, doc);
-      },
-      onRescueFolderReady: (path, nonce) => {
-        if (this.syncEngine === engine) this.recordRescueFolder(path, nonce);
       },
       onAccessLost: () => {
         if (this.syncEngine !== engine || generation !== this.syncGeneration || this.disposed) return;
@@ -2248,7 +2167,7 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 }
 
-/** Obsidian's own trash: where the plugin itself sent a removed share's files. It is not vault content. */
+/** Ignore Obsidian's trash when checking whether the vault is empty. */
 const OBSIDIAN_TRASH = '.trash';
 const isObsidianTrash = (path: string): boolean => path === OBSIDIAN_TRASH || path.startsWith(`${OBSIDIAN_TRASH}/`);
 
@@ -2261,19 +2180,9 @@ function deleteLocalStore(name: string): Promise<void> {
   });
 }
 
-function withinExactFolder(path: string, folder: string): boolean {
-  return path === folder || path.startsWith(`${folder}/`);
-}
-
-function sameRescueFolderRecord(left: RescueFolderRecord | null, right: RescueFolderRecord | null): boolean {
-  return left === null ? right === null : right !== null && left.path === right.path && left.nonce === right.nonce;
-}
-
 /** Root-level entries that keep this Obsidian vault from being empty (config and trash excluded). */
-async function obsidianVaultBlockers(adapter: VaultAdapter, rescueFolder: string | null = null): Promise<string[]> {
+async function obsidianVaultBlockers(adapter: VaultAdapter): Promise<string[]> {
   const blockers = new Set<string>();
-  const ignored = (path: string): boolean =>
-    isObsidianTrash(path) || rescueFolder !== null && withinExactFolder(path, rescueFolder);
   const configParts = adapter.configDir.split('/').filter((part) => part !== '');
   const configAncestors = new Set<string>();
   let configPath = '';
@@ -2284,14 +2193,14 @@ async function obsidianVaultBlockers(adapter: VaultAdapter, rescueFolder: string
   for (const entry of await adapter.list()) {
     const insideConfig = entry.path === adapter.configDir || entry.path.startsWith(`${adapter.configDir}/`);
     const configAncestor = entry.kind === 'folder' && configAncestors.has(entry.path);
-    if (!insideConfig && !configAncestor && !ignored(entry.path)) blockers.add(entry.path.split('/')[0]!);
+    if (!insideConfig && !configAncestor && !isObsidianTrash(entry.path)) blockers.add(entry.path.split('/')[0]!);
   }
   let parent = '';
   for (const part of configParts) {
     const expected = parent === '' ? part : `${parent}/${part}`;
     const listing = await adapter.listPath(parent);
-    for (const file of listing.files) if (!ignored(file)) blockers.add(file);
-    for (const folder of listing.folders) if (folder !== expected && !ignored(folder)) blockers.add(folder);
+    for (const file of listing.files) if (!isObsidianTrash(file)) blockers.add(file);
+    for (const folder of listing.folders) if (folder !== expected && !isObsidianTrash(folder)) blockers.add(folder);
     if (!listing.folders.includes(expected)) break;
     parent = expected;
   }
@@ -2306,8 +2215,8 @@ interface SharedSetupResume {
 
 type EntryFilter = (path: string, kind: 'folder' | 'file') => boolean;
 
-/** A resumed shared setup's own entries: its placements, their folders and its rescue roots. */
-function resumableEntry(placed: readonly string[], binding: () => Binding): EntryFilter {
+/** A resumed setup admits its journaled placements and their parent folders. */
+function resumableEntry(placed: readonly string[]): EntryFilter {
   const keys = (path: string) => path.split('/').map(nameKey);
   const within = (path: string[], root: string[]) =>
     root.length <= path.length && root.every((part, index) => part === path[index]);
@@ -2315,16 +2224,8 @@ function resumableEntry(placed: readonly string[], binding: () => Binding): Entr
   return (path, kind) => {
     const key = keys(path);
     // A placed entry itself, or (for folders) one of its ancestors.
-    if (placedKeys.some((entry) => within(entry, key) && (entry.length === key.length || kind === 'folder'))) return true;
-    const current = binding();
-    const roots = [current.rescueFolder, current.rescueFolderMove?.from, current.rescueFolderMove?.to,
-      ...(current.rescueRenames ?? []).map((entry) => entry.path)];
-    return roots.some((root) => root !== undefined && within(key, keys(root)));
+    return placedKeys.some((entry) => within(entry, key) && (entry.length === key.length || kind === 'folder'));
   };
-}
-
-async function isResumableSharedVault(adapter: VaultAdapter, resumable: EntryFilter): Promise<boolean> {
-  return (await resumableVaultBlockers(adapter, resumable)).length === 0;
 }
 
 async function resumableVaultBlockers(adapter: VaultAdapter, resumable: EntryFilter): Promise<string[]> {

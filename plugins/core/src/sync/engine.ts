@@ -91,7 +91,6 @@ export interface SyncEngineDeps {
   clock?: Clock;
   createThumbnailRenderer: () => ThumbnailRenderer;
   onAccessLost?: () => void;
-  onRescueFolderReady?: (path: string, nonce: string) => void;
 }
 
 interface CleanupRequest {
@@ -153,7 +152,6 @@ export class SyncEngine {
   private readonly storageReader: StorageReader;
   private readonly createThumbnailRenderer: () => ThumbnailRenderer;
   private readonly onAccessLost: () => void;
-  private readonly onRescueFolderReady: (path: string, nonce: string) => void;
   private readonly byteBudget = new ByteBudget();
   private readonly transferLane = new TransferLane();
   private readonly downloadModes: DownloadModeController;
@@ -252,7 +250,6 @@ export class SyncEngine {
     }, this.clock);
     this.createThumbnailRenderer = deps.createThumbnailRenderer;
     this.onAccessLost = deps.onAccessLost ?? (() => undefined);
-    this.onRescueFolderReady = deps.onRescueFolderReady ?? (() => undefined);
     this.index = new PlacementIndex([], new Map(), this.adapter.configDir);
   }
 
@@ -2150,13 +2147,12 @@ export class SyncEngine {
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
     beforeApply?: () => Promise<void>,
-    beforeCommit?: () => Promise<void>,
   ): Promise<InitialBindResult> {
-    return this.trackStart(this.bindNow(binding, plan, onProgress, beforeApply, beforeCommit));
+    return this.trackStart(this.bindNow(binding, plan, onProgress, beforeApply));
   }
 
   private async bindNow(binding: Binding, plan: BindingPlan, onProgress: (progress: BindingProgress) => void,
-    beforeApply?: () => Promise<void>, beforeCommit?: () => Promise<void>): Promise<InitialBindResult> {
+    beforeApply?: () => Promise<void>): Promise<InitialBindResult> {
     this.checkActive();
     this.idleState = 'off';
     const record = rootRecord(binding,
@@ -2170,7 +2166,7 @@ export class SyncEngine {
     const { held } = await this.prepareRootRecord(record, binding);
     await this.seedFileNode(record, held.store);
     this.checkActive();
-    const result = await held.runtime.bind(binding, this.lifecycle.signal, plan, onProgress, beforeApply, beforeCommit);
+    const result = await held.runtime.bind(binding, this.lifecycle.signal, plan, onProgress, beforeApply);
     this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
@@ -2313,7 +2309,7 @@ export class SyncEngine {
 
   isReadOnly(path: string): boolean {
     const resolved = this.index.resolve(path);
-    return resolved !== null && this.runtime(resolved.rootId)?.isReadOnly(resolved.rel) === true;
+    return resolved !== null && this.runtime(resolved.rootId)?.isReadOnly() === true;
   }
 
   isSyncing(path: string): boolean { return this.rootForPath(path)?.roleGate != null; }
@@ -2612,22 +2608,6 @@ export class SyncEngine {
         () => this.placementChanges.get(record.rootId) ?? Promise.resolve(),
         () => this.placementVersions.get(record.rootId),
       ),
-      ...(record.kind === 'file' ? { rescue: {
-        adapter: this.adapter,
-        reserve: async (path: string) => {
-          await this.registry.reserveLocalPath(path);
-          await this.refreshIndex();
-        },
-        preserve: (from: string, to: string) => {
-          const source = this.index.toVault(record.rootId, from);
-          this.receipts.record(source, to);
-          return this.adapter.rename(source, to);
-        },
-      } } : {}),
-      reserveLocal: async (path) => {
-        await this.registry.reserveLocalPath(this.index.toVault(record.rootId, path));
-        await this.refreshIndex();
-      },
       feedHub: hub,
       activateFeed: () => this.activateHub(hub),
       byteBudget: this.byteBudget,
@@ -2652,7 +2632,6 @@ export class SyncEngine {
           void this.cleanupRoot(record.rootId, reason);
         }
       },
-      onRescueFolderReady: (path, nonce) => this.onRescueFolderReady(record.kind === 'file' ? path : this.toVault(record.rootId, path), nonce),
     });
     let token = runtime.bindingToken;
     held = {

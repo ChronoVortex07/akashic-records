@@ -80,6 +80,54 @@ const bindingJournal: BindingJournalEntry = {
 };
 
 describe('LocalStore', () => {
+  it('old pending and committed bindings migrate without losing a reset or access-loss claim', async () => {
+    const idb = new IDBFactory();
+    const name = 'old-bindings';
+    const store = await openLocalStore(name, idb);
+    await store.appendUpdate(node.id, new Uint8Array([1]), newId());
+    const beforeUploads = await store.noteUploads();
+    expect(beforeUploads).toHaveLength(1);
+    const raw = await new Promise<IDBDatabase>((resolve) => {
+      const request = idb.open(name);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const old = { ...binding, role: 'editor', ownerName: 'Alex', rescueFolder: 'Unsynced changes',
+      rescueFolderNonce: 'a'.repeat(32), rescueFolderMove: { from: 'Unsynced changes', to: 'Local' },
+      rescueRenames: [{ path: 'Renamed', original: 'Unsynced changes' }], rescueExtra: 1 };
+    const tx = raw.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put({ key: 'binding', value: { ...old, accessLost: 'removed', accessLossNotified: true,
+      accessReset: true, accessDiscardCount: 3, accessNoticeClaimed: true, roleEpoch: 5, upgradeEpoch: 4, upgradeReset: true } });
+    tx.objectStore('meta').put({ key: 'pendingBinding', value: { ...old, upgradeReset: true } });
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+
+    const migrated = await store.getBinding();
+    const pending = await store.getPendingBinding();
+    expect(migrated).toMatchObject({ accessLost: 'removed', accessLossNotified: true });
+    expect(Object.keys(migrated!).filter((key) => key.startsWith('rescue'))).toEqual([]);
+    expect(migrated).toEqual({ ...binding, role: 'editor', ownerName: 'Alex', accessLost: 'removed',
+      accessLossNotified: true, accessReset: true, accessDiscardCount: 3, accessNoticeClaimed: true,
+      roleEpoch: 5, upgradeEpoch: 4 });
+    expect(pending).toMatchObject({ ...binding, role: 'editor', ownerName: 'Alex',
+      accessReset: true, roleEpoch: 1, upgradeEpoch: 1 });
+    expect(pending).not.toHaveProperty('upgradeReset');
+    expect(Object.keys(pending!).filter((key) => key.startsWith('rescue'))).toEqual([]);
+    expect(await store.noteUploads()).toEqual(beforeUploads);
+    store.close();
+    const read = raw.transaction('meta');
+    const saved = read.objectStore('meta').get('binding');
+    const savedPending = read.objectStore('meta').get('pendingBinding');
+    await new Promise<void>((resolve) => { read.oncomplete = () => resolve(); });
+    expect(saved.result).toEqual({ key: 'binding', value: migrated });
+    expect(savedPending.result).toEqual({ key: 'pendingBinding', value: pending });
+    expect(raw.version).toBe(8);
+    raw.close();
+    const reopened = await openLocalStore(name, idb);
+    expect(await reopened.getBinding()).toEqual(migrated);
+    expect(await reopened.getPendingBinding()).toEqual(pending);
+    expect(await reopened.noteUploads()).toEqual(beforeUploads);
+    reopened.close();
+  });
+
   it('carries the admission epoch through ID replacement and a consumed local hook', async () => {
     const store = await openLocalStore('adoption', new IDBFactory());
     const editor = { role: 'editor', epoch: 4 } as const;
@@ -101,7 +149,7 @@ describe('LocalStore', () => {
     expect(await store.pendingHooks()).toEqual([{ ...created, admission: editor }]);
     await store.mutate({ deletePendingHooks: [created], putTreeNodes: [{ ...adopted, revision: 2 }] });
     expect(await store.nodes()).toEqual([{ ...adopted, revision: 2, admission: editor }]);
-    expect(await store.resetRefusedWork({ ...binding, role: 'manager', roleEpoch: 5, upgradeReset: true, upgradeEpoch: 4 }))
+    expect(await store.resetRefusedWork({ ...binding, role: 'manager', roleEpoch: 5, accessReset: true, upgradeEpoch: 4 }))
       .toEqual(new Set([adopted.id]));
     store.close();
   });
@@ -109,7 +157,7 @@ describe('LocalStore', () => {
   it('keeps the writable admission epoch across reopen, retry and reset, until a new downgrade', async () => {
     const idb = new IDBFactory();
     const store = await openLocalStore('epochs', idb);
-    const upgrade: Binding = { ...binding, role: 'editor', roleEpoch: 4, upgradeReset: true, upgradeEpoch: 4 };
+    const upgrade: Binding = { ...binding, role: 'editor', roleEpoch: 4, accessReset: true, upgradeEpoch: 4 };
     const editor = { role: 'editor', epoch: 4 } as const;
     await store.setBinding(upgrade);
     const viewerId = newId();
@@ -158,7 +206,6 @@ describe('LocalStore', () => {
       ...binding,
       role: 'editor',
       ownerName: 'Alex',
-      rescueFolder: 'Unsynced changes',
     };
     await store.setBinding(shared);
     expect(await store.getBinding()).toEqual(shared);

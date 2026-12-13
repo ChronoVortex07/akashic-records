@@ -39,8 +39,6 @@ import { FakeEl, type Menu as FakeMenu } from './stubs/obsidian';
 import { BASE, FakeClock, deferred, flush } from './helpers';
 
 const INSTALL_ID = '0123456789abcdef';
-const RESCUE_NONCE = 'a'.repeat(32);
-const RESCUE_MARKER = '.akashic-rescue';
 const PENDING_STATE = 's'.repeat(32);
 const USER = {
   id: '22222222222222222222222222222222',
@@ -97,7 +95,7 @@ function setup() {
       getSecret: (name: string) => secrets.get(name) ?? null,
       setSecret: (name: string, value: string) => secrets.set(name, value),
     },
-    loadLocalStorage: vi.fn<() => string | null>(() => INSTALL_ID),
+    loadLocalStorage: vi.fn((key: string): string | null => key === 'akashic-records-install-id' ? INSTALL_ID : null),
     saveLocalStorage: vi.fn(),
     workspace: {
       containerEl: { doc: { visibilityState: 'visible' } as Document },
@@ -1615,7 +1613,7 @@ describe('plugin account wiring', () => {
     const note = { id: noteId, parent_id: folderId, name: 'Remote.md', kind: 'note' as const, revision: 1,
       text_sha256: 'a'.repeat(64), content: null, mount: null };
     await store.setPendingBinding({ serviceUrl: BASE, vaultId, vaultName: 'Team', userId: USER.id, boundAt: 1,
-      role: 'editor', ownerName: 'Alex', rescueFolder: 'Unsynced changes' });
+      role: 'editor', ownerName: 'Alex' });
     await store.mutate({
       putNodes: [
         { id: folderId, parentId: null, name: 'Docs', kind: 'folder', revision: 1, path: 'Docs',
@@ -1632,8 +1630,6 @@ describe('plugin account wiring', () => {
     });
     await app.vault.createFolder('Docs');
     await app.vault.create('Docs/Remote.md', 'remote text edited during the interruption');
-    await app.vault.createFolder('Unsynced changes');
-    await app.vault.create('Unsynced changes/Remote (2026-12-06 14-05).md', 'rescued during the failed attempt');
     for (const [path, text] of Object.entries(extraRootFiles)) await app.vault.create(path, text);
     Object.assign(app.vault.adapter, {
       list: vi.fn(async (path: string) => {
@@ -1678,20 +1674,14 @@ describe('plugin account wiring', () => {
     expect(preview.plan).toMatchObject({ differ: [], localOnly: [], reservedLocalPaths: [] });
     await f.plugin.startBinding(preview, false, vi.fn());
     expect(f.bind).toHaveBeenCalledOnce();
-    expect(await f.store.getBinding()).toMatchObject({ vaultId: f.vaultId, role: 'editor', rescueFolder: 'Unsynced changes' });
+    expect(await f.store.getBinding()).toMatchObject({ vaultId: f.vaultId, role: 'editor' });
     expect(await f.store.getPendingBinding()).toBeNull();
     f.store.close();
   });
 
-  // 3A.1 defect 3: after removal the vault holds Obsidian's `.trash` (where the plugin itself sent the
-  // shared files) and perhaps the rescue folder. The empty-vault rule must not count the first, and
-  // must name the second instead of leaving a dead Start button.
-  async function removedSharedVault(rootFolders: string[], loose: string[] = [], recorded: unknown[] = []) {
+  async function removedSharedVault(rootFolders: string[]) {
     const { app, plugin } = setup();
-    app.loadLocalStorage.mockImplementation(((key: string) =>
-      key === 'akashic-records-rescue-folders' ? JSON.stringify(recorded) : INSTALL_ID) as unknown as () => string | null);
     const store = await syncStore.openLocalStore(`after-removal-${rootFolders.join('-')}`, new IDBFactory());
-    for (const path of loose) await app.vault.createFolder(path);
     Object.assign(app.vault.adapter, {
       list: vi.fn(async (path: string) => path === ''
         ? { files: [], folders: ['.obsidian', ...rootFolders] } : { files: [], folders: [] }),
@@ -1716,216 +1706,53 @@ describe('plugin account wiring', () => {
     f.store.close();
   });
 
-  it('names what blocks a shared vault (the rescue folder) instead of a bare refusal', async () => {
-    const f = await removedSharedVault(['.trash', 'Unsynced changes'], ['Unsynced changes']);
-    const preview = await f.plugin.previewBinding(f.target);
+  it('an old rescue folder and marker are ordinary occupants and survive upgrade', async () => {
+    const { app, plugin } = setup();
+    const nonce = 'a'.repeat(32);
+    const localStorage = new Window().localStorage;
+    localStorage.setItem('akashic-records-rescue-folders', JSON.stringify([{ path: 'Unsynced changes', nonce }]));
+    app.loadLocalStorage.mockImplementation((key) => key === 'akashic-records-install-id' ? INSTALL_ID : localStorage.getItem(key));
+    app.saveLocalStorage.mockImplementation((key: string, value: string | null) => {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    });
+    const vault = new MemoryVault({
+      'Unsynced changes/Private.md': 'old promise',
+      'Renamed/Private.md': 'renamed',
+      'Shared/Unsynced changes/Private.md': 'inside a placement',
+    }, '.obsidian', { 'Unsynced changes/.akashic-rescue': nonce });
+    Object.assign(plugin, { vaultAdapter: vault });
+    await plugin.onload();
+    expect(vault.calls.filter((c) => c.method === 'readText' || c.method === 'readBinary')).toEqual([]);
+    Object.assign(plugin, {
+      sessions: { getState: () => ({ kind: 'signed_in', user: USER, deviceSessionId: '1'.repeat(32) }) },
+      createSyncApi: () => ({ getTree: async () => ({ seq: 0, nodes: [] }) }),
+    });
+    const target = { kind: 'existing' as const,
+      vault: { id: '5'.repeat(32), name: 'Team', role: 'editor' as const, ownerName: 'Alex' } };
+    const preview = await plugin.previewBinding(target);
+    const blockers = preview.sharedVaultBlockers;
+    expect(blockers).toContain('Unsynced changes');
+    expect(blockers).toContain('Renamed');
+    expect(blockers).toContain('Shared');
     expect(preview.sharedVaultEmpty).toBe(false);
+    expect(await vault.readText('Unsynced changes/Private.md')).toBe('old promise');
+    expect(await vault.readText('Unsynced changes/.akashic-rescue')).toBe(nonce);
+    expect(await vault.readText('Renamed/Private.md')).toBe('renamed');
+    expect(await vault.readText('Shared/Unsynced changes/Private.md')).toBe('inside a placement');
+    expect(localStorage.getItem('akashic-records-rescue-folders')).toBeNull();
+    expect(vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+    expect(vault.calls.filter((c) => c.method === 'rename' || c.method === 'trash')).toEqual([]);
+  });
+
+  it('a resumed shared setup names an old local folder as a blocker and keeps its journal', async () => {
+    const f = await interruptedSharedSetup('shared-binding-resume-local');
+    await f.app.vault.createFolder('Unsynced changes');
+    await f.app.vault.create('Unsynced changes/Private.md', 'private');
+    const preview = await f.plugin.previewBinding(f.target);
     expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
-    f.store.close();
-  });
-
-  it('does not record a rescue folder merely because a shared binding chose its name', async () => {
-    const f = await removedSharedVault([]);
-    const preview = await f.plugin.previewBinding(f.target);
-    const bind = vi.fn(async () => ({ committed: true, connected: true }));
-    Object.assign(f.plugin as unknown as Record<string, unknown>, {
-      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
-    });
-
-    await f.plugin.startBinding(preview, false, vi.fn());
-
-    expect(f.app.saveLocalStorage.mock.calls
-      .filter(([key]) => key === 'akashic-records-rescue-folders')).toEqual([]);
-    f.store.close();
-  });
-
-  it('a deleted rescue folder recreated by the user with a note blocks the shared binding', async () => {
-    const f = await removedSharedVault(['Unsynced changes'], ['Unsynced changes'], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.create('Unsynced changes/Private.md', 'ordinary user note');
-
-    const preview = await f.plugin.previewBinding(f.target);
-
-    expect(preview.sharedVaultEmpty).toBe(false);
-    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
-    f.store.close();
-  });
-
-  it('a rescue folder whose marker nonce does not match its record blocks the shared binding', async () => {
-    const f = await removedSharedVault(['Unsynced changes'], [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, 'b'.repeat(32));
-
-    const preview = await f.plugin.previewBinding(f.target);
-
-    expect(preview.sharedVaultEmpty).toBe(false);
-    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
-    f.store.close();
-  });
-
-  it('case-ambiguous rescue folder twins block the shared binding and are both named', async () => {
-    const f = await removedSharedVault(['Unsynced changes', 'UNSYNCED CHANGES'], [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
-    await f.app.vault.createFolder('UNSYNCED CHANGES');
-
-    const preview = await f.plugin.previewBinding(f.target);
-
-    expect(preview.sharedVaultEmpty).toBe(false);
-    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes', 'UNSYNCED CHANGES']);
-    f.store.close();
-  });
-
-  it('adopts the rescue folder this plugin made for the removed share and never uploads its content', async () => {
-    const f = await removedSharedVault(['.trash', 'Unsynced changes'], [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
-    await f.app.vault.create('Unsynced changes/Note (2026-12-06 14-05).md', 'rescued edit');
-    const preview = await f.plugin.previewBinding(f.target);
-    expect(preview.sharedVaultEmpty).toBe(true);
-    expect(preview.plan).toMatchObject({ localOnly: [], differ: [], reservedLocalPaths: [] });
-    expect(preview.localNotePaths).toEqual([]);
-    const bind = vi.fn(async (binding: Binding) => {
-      await f.store.setBinding(binding);
-      return { committed: true, connected: true };
-    });
-    Object.assign(f.plugin as unknown as Record<string, unknown>, {
-      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
-    });
-    await f.plugin.startBinding(preview, false, vi.fn());
-    const [binding, plan] = bind.mock.calls[0] as unknown as [Binding, BindingPlan];
-    expect(binding.rescueFolder).toBe('Unsynced changes');
-    expect(binding.rescueFolderNonce).toBe(RESCUE_NONCE);
-    expect(JSON.stringify(plan)).not.toContain('Unsynced changes');
-    expect(JSON.stringify(plan)).not.toContain(RESCUE_MARKER);
-    f.store.close();
-  });
-
-  it('a note created inside the adopted rescue folder during setup does not refuse Start', async () => {
-    const f = await removedSharedVault(['Unsynced changes'], [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
-    const setupAwait = deferred<void>();
-    const continueSetup = deferred<void>();
-    const bind = vi.fn(async (
-      _binding: Binding,
-      _plan: BindingPlan,
-      _onProgress: unknown,
-      beforeApply?: () => Promise<void>,
-    ) => {
-      setupAwait.resolve();
-      await continueSetup.promise;
-      await beforeApply?.();
-      return { committed: true, connected: true };
-    });
-    Object.assign(f.plugin as unknown as Record<string, unknown>, {
-      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
-    });
-
-    const starting = f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn());
-    await setupAwait.promise;
-    await f.app.vault.createBinary(
-      'Unsynced changes/Late rescue.md',
-      new TextEncoder().encode('kept locally').buffer,
-    );
-    continueSetup.resolve();
-
-    await expect(starting).resolves.toEqual({ connected: true });
-    expect(bind).toHaveBeenCalledOnce();
-    f.store.close();
-  });
-
-  it('a case-fold rescue twin created during setup refuses Start and is named', async () => {
-    const rootFolders = ['Unsynced changes'];
-    const f = await removedSharedVault(rootFolders, [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
-    const beforeCommit = deferred<void>();
-    const continueCommit = deferred<void>();
-    const bind = vi.fn(async (
-      _binding: Binding,
-      _plan: BindingPlan,
-      _onProgress: unknown,
-      beforeApply?: () => Promise<void>,
-      validateCommit?: () => Promise<void>,
-    ) => {
-      await beforeApply?.();
-      beforeCommit.resolve();
-      await continueCommit.promise;
-      await validateCommit?.();
-      return { committed: true, connected: true };
-    });
-    Object.assign(f.plugin as unknown as Record<string, unknown>, {
-      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
-    });
-
-    const starting = f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn());
-    await beforeCommit.promise;
-    rootFolders.push('UNSYNCED CHANGES');
-    await f.app.vault.createFolder('UNSYNCED CHANGES');
-    const privateNote = await f.app.vault.create('UNSYNCED CHANGES/Private.md', 'ordinary user note');
-    f.app.vault.trigger('create', privateNote);
-    continueCommit.resolve();
-
-    await expect(starting).rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
-    const retry = await f.plugin.previewBinding(f.target);
-    expect(retry.sharedVaultEmpty).toBe(false);
-    expect(retry.sharedVaultBlockers).toHaveLength(2);
-    expect(retry.sharedVaultBlockers).toEqual(expect.arrayContaining([
-      'Unsynced changes', 'UNSYNCED CHANGES',
-    ]));
-    f.store.close();
-  });
-
-  it('entries the apply step writes for the share never refuse the adopted binding at commit', async () => {
-    const rootFolders = ['Unsynced changes'];
-    const f = await removedSharedVault(rootFolders, [], [
-      { path: 'Unsynced changes', nonce: RESCUE_NONCE },
-    ]);
-    await f.app.vault.createFolder('Unsynced changes');
-    await f.app.vault.create(`Unsynced changes/${RESCUE_MARKER}`, RESCUE_NONCE);
-    const bind = vi.fn(async (
-      _binding: Binding,
-      _plan: BindingPlan,
-      _onProgress: unknown,
-      beforeApply?: () => Promise<void>,
-      validateCommit?: () => Promise<void>,
-    ) => {
-      await beforeApply?.();
-      // What applyBinding does on a real vault: the share's own entries appear and Obsidian reports them.
-      rootFolders.push('Shared projects');
-      const folder = await f.app.vault.createFolder('Shared projects');
-      f.app.vault.trigger('create', folder);
-      const note = await f.app.vault.create('Shared projects/Plan.md', 'from the server');
-      f.app.vault.trigger('create', note);
-      await validateCommit?.();
-      return { committed: true, connected: true };
-    });
-    Object.assign(f.plugin as unknown as Record<string, unknown>, {
-      syncEngine: { bind, getStatus: () => ({ state: 'starting', queued: 0, notSynced: [] }) },
-    });
-
-    await expect(f.plugin.startBinding(await f.plugin.previewBinding(f.target), false, vi.fn()))
-      .resolves.toEqual({ connected: true });
-    f.store.close();
-  });
-
-  it('a user-made folder with the rescue folder name still blocks and is named', async () => {
-    const f = await removedSharedVault(['Unsynced changes'], ['Unsynced changes'], []);
-    const preview = await f.plugin.previewBinding(f.target);
-    expect(preview.sharedVaultEmpty).toBe(false);
-    expect(preview.sharedVaultBlockers).toEqual(['Unsynced changes']);
+    await expect(f.plugin.startBinding(preview, false, vi.fn())).rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
+    expect(await f.store.bindingJournal()).toHaveLength(2);
     f.store.close();
   });
 
@@ -1950,13 +1777,13 @@ describe('plugin account wiring', () => {
       .rejects.toThrow(SHARED_VAULT_EMPTY_REFUSAL);
     expect(f.bind).toHaveBeenCalledOnce();
     expect(await f.store.getBinding()).toBeNull();
-    expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId, rescueFolder: 'Unsynced changes' });
+    expect(await f.store.getPendingBinding()).toMatchObject({ vaultId: f.vaultId });
     expect(await f.store.bindingJournal()).toHaveLength(2);
     f.store.close();
   });
 
   // Ruling R28: resuming after a role change would bind under the new role and publish edits
-  // made while the interrupted setup was a viewer (the initial bind clears upgradeReset).
+  // made while the interrupted setup was a viewer.
   it.each([
     ['viewer', 'editor'],
     ['viewer', 'manager'],
@@ -4638,7 +4465,7 @@ describe('plugin account wiring', () => {
       f.expectPrompt('Media/b.jpg');
     });
 
-    it('never shares from a manager’s untracked rescue note inside an active placement', async () => {
+    it('never shares from a manager’s untracked local note inside an active placement', async () => {
       const f = await linkedFixture(true, true);
       f.records[0]!.role = 'manager';
       f.records[1]!.role = 'manager';

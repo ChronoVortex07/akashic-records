@@ -4,7 +4,7 @@ import { containsPath, overlaps } from './accessCleanup';
 import { pathKey } from './paths';
 import type { LocalChange, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
-import { openLocalStore, type Binding, type LocalStore, type SubtreeIdentity } from './store';
+import { legacyLocalPaths, openLocalStore, withoutLegacyFields, type Binding, type LocalStore, type SubtreeIdentity } from './store';
 
 export const DATABASE_VERSION = 1;
 const ROOTS = 'roots';
@@ -27,6 +27,7 @@ const BACKUP_FOLDER = 'Akashic Records backups';
 const LEGACY_MIGRATION = 'legacyMigration';
 const READ_MIGRATION_STATE = Symbol('readMigrationState');
 const WRITE_MIGRATION_STATE = Symbol('writeMigrationState');
+const BINDING_PATHS_MIGRATED = 'bindingPathsMigrated';
 const VAULT_RESERVATIONS_MIGRATED = 'vaultReservationsMigrated';
 
 export type RootState = 'active' | 'setting-up' | 'leaving';
@@ -230,6 +231,7 @@ class IndexedDbRegistry implements Registry {
     private readonly database: IDBDatabase,
     private readonly vaultDatabase: IDBDatabase,
     readonly scope?: AccountScope,
+    private readonly migrationVault?: MigrationVault,
   ) {}
 
   private queueBoundary<T>(task: () => Promise<T>): Promise<T> {
@@ -383,13 +385,35 @@ class IndexedDbRegistry implements Registry {
     const stored = await requestResult(transaction.objectStore(ROOTS).getAll());
     await transactionDone(transaction);
     if (!Array.isArray(stored) || !stored.every(isRootRecord)) throw new Error('Invalid root registry records');
+    for (const record of stored) {
+      if (withoutLegacyFields(record) === record) continue;
+      await this.reserveOldLocations(record);
+      // Reservations live in another database. Re-read under the write lock so a
+      // concurrent placement change or removal cannot be undone by migration.
+      const write = this.database.transaction(ROOTS, 'readwrite');
+      const roots = write.objectStore(ROOTS);
+      const current = await requestResult(roots.get(record.rootId));
+      if (isRootRecord(current) && current.path === record.path && current.storeName === record.storeName) {
+        roots.put(withoutLegacyFields(current));
+      }
+      await transactionDone(write);
+      return this.roots();
+    }
     return stored.sort((left, right) => left.rootId.localeCompare(right.rootId));
+  }
+
+  private async reserveOldLocations(record: RootRecord): Promise<void> {
+    for (const rel of legacyLocalPaths(record)) {
+      await reserveExisting(this, record.kind === 'file' ? rel : joinPath(record.path, rel), this.migrationVault);
+    }
   }
 
   async putRoot(record: RootRecord): Promise<void> {
     if (!isRootRecord(record)) throw new Error('Invalid root registry record');
+    const clean = withoutLegacyFields(record);
+    if (clean !== record) await this.reserveOldLocations(record);
     const transaction = this.database.transaction(ROOTS, 'readwrite');
-    transaction.objectStore(ROOTS).put(record);
+    transaction.objectStore(ROOTS).put(clean);
     await transactionDone(transaction);
   }
 
@@ -889,29 +913,54 @@ class IndexedDbRegistry implements Registry {
   }
 }
 
-export async function openRegistry(installId: string, idb: IDBFactory, scope?: AccountScope): Promise<Registry> {
+type MigrationVault = Pick<RawVaultAdapter, 'pathExists'>;
+
+async function reserveExisting(registry: Registry, path: string, vault?: MigrationVault): Promise<void> {
+  // Older bindings selected a name even when no folder was ever created. Leave
+  // unused names available. Invalid paths already fall outside the placement index.
+  if (!path || path.split('/').some((part) => validateName(part) !== null)) return;
+  if (!vault || await vault.pathExists(path)) await registry.reserveLocalPath(path);
+}
+
+export async function openRegistry(
+  installId: string, idb: IDBFactory, scope?: AccountScope, adapter?: MigrationVault,
+): Promise<Registry> {
   const name = `${REGISTRY_PREFIX}${installId}`;
   const vaultDatabase = await openDatabase(name, idb);
   let database = vaultDatabase;
   try {
     // Include unopened scopes: signing into B first must still protect A's bytes.
-    await migrateVaultReservations(vaultDatabase, name, idb);
+    await migrateVaultReservations(vaultDatabase, name, idb, adapter);
     if (scope !== undefined) database = await openDatabase(`${name}:${accountScopeKey(scope)}`, idb);
     if (scope !== undefined) await importUnscoped(database, name, idb, scope);
-    return new IndexedDbRegistry(database, vaultDatabase, scope);
+    return new IndexedDbRegistry(database, vaultDatabase, scope, adapter);
   } catch (error) { database.close(); vaultDatabase.close(); throw error; }
 }
 
 /** Export only physical exclusions; account state remains in its original scope. */
-async function migrateVaultReservations(vault: IDBDatabase, name: string, idb: IDBFactory): Promise<void> {
-  const names = (await idb.databases()).map((entry) => entry.name)
-    .filter((entry): entry is string => entry !== undefined && entry.startsWith(`${name}:`));
+async function migrateVaultReservations(
+  vault: IDBDatabase, name: string, idb: IDBFactory, adapter?: MigrationVault,
+): Promise<void> {
+  const databases = new Set((await idb.databases()).map((entry) => entry.name));
+  const names = [...databases].filter((entry): entry is string => entry !== undefined && entry.startsWith(`${name}:`));
+  const checkBindings = vault.transaction(META, 'readonly');
+  const migrated = await requestResult(checkBindings.objectStore(META).get(BINDING_PATHS_MIGRATED));
+  await transactionDone(checkBindings);
+  const placements = new Map<string, Set<string>>();
   for (const sourceName of [name, ...names]) {
     const source = sourceName === name ? vault : await openDatabase(sourceName, idb);
     try {
       const check = source.transaction(META, 'readonly');
       const marker = await requestResult(check.objectStore(META).get(VAULT_RESERVATIONS_MIGRATED));
       await transactionDone(check);
+      if (migrated === undefined) {
+        const registry = new IndexedDbRegistry(source, vault, undefined, adapter);
+        for (const root of await registry.roots()) {
+          const paths = placements.get(root.storeName) ?? new Set<string>();
+          paths.add(root.kind === 'file' ? '' : root.path);
+          placements.set(root.storeName, paths);
+        }
+      }
       if (marker !== undefined) continue;
       const read = source.transaction([ROOTS, LOCAL_ITEMS, META], 'readonly');
       const [roots, items, stored] = await Promise.all([
@@ -937,6 +986,23 @@ async function migrateVaultReservations(vault: IDBDatabase, name: string, idb: I
       await transactionDone(complete);
     } finally { if (source !== vault) source.close(); }
   }
+
+  // An imported store can have a stale unscoped placement and a newer scoped
+  // placement. Collect both before consuming its only record of local paths.
+  if (!placements.size) return;
+  const registry = new IndexedDbRegistry(vault, vault);
+  for (const [storeName, parents] of placements) {
+    if (!databases.has(storeName)) continue; // Never recreate a store retired by cleanup.
+    const store = await openLocalStore(storeName, idb);
+    try {
+      await store.migrateLocalPaths(async (rel) => {
+        for (const parent of parents) await reserveExisting(registry, joinPath(parent, rel), adapter);
+      });
+    } finally { store.close(); }
+  }
+  const complete = vault.transaction(META, 'readwrite');
+  complete.objectStore(META).put({ key: BINDING_PATHS_MIGRATED, value: true });
+  await transactionDone(complete);
 }
 
 /** Unowned pre-scope metadata is never used as an account cursor or preference.
@@ -981,7 +1047,10 @@ export async function migrateLegacyBinding(
   legacyStore: LocalStore,
   installId: string,
   backup: MigrationBackupWriter,
+  adapter?: MigrationVault,
 ): Promise<RootRecord | null> {
+  // A vault-top binding can predate the registry or have completed its earlier migration.
+  await legacyStore.migrateLocalPaths((path) => reserveExisting(registry, path, adapter));
   const legacyStoreName = `${LEGACY_STORE_PREFIX}${installId}`;
   const alreadyMigrated = (await registry.roots()).find((record) => record.storeName === legacyStoreName);
   const migrationRegistry = asMigrationRegistry(registry);

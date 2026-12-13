@@ -36,15 +36,6 @@ export interface Binding {
   accessLost?: 'removed' | 'left';
   /** Claimed durably before showing the loss notice; cleanup may still need retries. */
   accessLossNotified?: boolean;
-  rescueFolder?: string;
-  /** Nonce in the plugin-written marker that proves this rescue root's provenance. */
-  rescueFolderNonce?: string;
-  /** Durable relocation intent; both roots remain local-only until the rename is recorded. */
-  rescueFolderMove?: { from: string; to: string };
-  /** Rescued content renamed out of the rescue folder: local-only until it is moved back. */
-  rescueRenames?: Array<{ path: string; original: string }>;
-  /** A viewer-era vault became writable: reconcile before accepting edits. */
-  upgradeReset?: boolean;
 }
 
 export function isSharedBinding(binding: Binding): boolean {
@@ -227,8 +218,6 @@ export interface BindingJournalEntry {
   pendingFileRename?: boolean;
   /** Removal preservation that must stay local even when within the upload size limit. */
   localOnly?: boolean;
-  /** Retain the copy journal until its vault-wide rescue reservation succeeds. */
-  reserveLocal?: boolean;
 }
 
 export interface TreeMutation {
@@ -282,6 +271,7 @@ export interface LocalStore {
   relistRequired(): Promise<boolean>;
   setRelistRequired(required: boolean): Promise<void>;
   close(): void;
+  migrateLocalPaths(reserve: (path: string) => Promise<void>): Promise<void>;
   getBinding(): Promise<Binding | null>;
   setBinding(binding: Binding | null): Promise<void>;
   getPendingBinding(): Promise<Binding | null>;
@@ -338,6 +328,7 @@ export interface SubtreeExport extends SubtreeIdentity {
 
 const DATABASE_VERSION = 8;
 const META = 'meta';
+const PENDING_LOCAL_PATHS = 'pendingLocalPaths';
 const NOTE_UPLOAD_PREFIX = 'noteUpload:';
 const NODES = 'nodes';
 const QUEUE = 'queue';
@@ -538,31 +529,61 @@ class IndexedDbLocalStore implements LocalStore {
     this.database.close();
   }
 
-  async getBinding(): Promise<Binding | null> {
-    const record = await this.readMeta('binding');
-    if (record === undefined) return null;
-    if (!isBinding(record.value)) throw invalidStoredValue('binding');
-    return record.value;
-  }
+  getBinding(): Promise<Binding | null> { return this.bindingRecord('binding'); }
+  getPendingBinding(): Promise<Binding | null> { return this.bindingRecord('pendingBinding'); }
 
   async setBinding(binding: Binding | null): Promise<void> {
-    const transaction = this.database.transaction(META, 'readwrite');
-    if (binding === null) transaction.objectStore(META).delete('binding');
-    else transaction.objectStore(META).put({ key: 'binding', value: binding } satisfies MetaRecord);
-    await transactionDone(transaction);
-  }
-
-  async getPendingBinding(): Promise<Binding | null> {
-    const record = await this.readMeta('pendingBinding');
-    if (record === undefined) return null;
-    if (!isBinding(record.value)) throw invalidStoredValue('pending binding');
-    return record.value;
+    await this.bindingRecord('binding', binding);
   }
 
   async setPendingBinding(binding: Binding | null): Promise<void> {
+    await this.bindingRecord('pendingBinding', binding);
+  }
+
+  private async bindingRecord(key: 'binding' | 'pendingBinding', next?: Binding | null): Promise<Binding | null> {
     const transaction = this.database.transaction(META, 'readwrite');
-    if (binding === null) transaction.objectStore(META).delete('pendingBinding');
-    else transaction.objectStore(META).put({ key: 'pendingBinding', value: binding } satisfies MetaRecord);
+    const meta = transaction.objectStore(META);
+    let value = next;
+    if (next === undefined) {
+      const stored = await requestResult(meta.get(key));
+      if (stored !== undefined) {
+        if (!isObject(stored) || stored.key !== key || !isBinding(stored.value)) throw invalidStoredValue(key);
+        value = stored.value;
+      }
+    }
+    const binding = value == null ? null : normalizeBinding(value);
+    if (next === null) meta.delete(key);
+    else if (binding !== null && (next !== undefined || binding !== value)) {
+      // Keep the locations durable in this same transaction even when a binding
+      // is read before its placement registry has opened.
+      const paths = legacyLocalPaths(value);
+      if (paths.length) {
+        const pending = await requestResult(meta.get(PENDING_LOCAL_PATHS));
+        meta.put({ key: PENDING_LOCAL_PATHS, value: [...new Set([...pendingPaths(pending), ...paths])] });
+      }
+      meta.put({ key, value: binding });
+    }
+    await transactionDone(transaction);
+    return binding;
+  }
+
+  /** Reserve both bindings' locations before rewriting either record. There is no
+   * transaction across databases, so a failed reservation must be safe to repeat. */
+  async migrateLocalPaths(reserve: (path: string) => Promise<void>): Promise<void> {
+    const [committed, pending, staged] = await Promise.all([
+      this.readMeta('binding'), this.readMeta('pendingBinding'), this.readMeta(PENDING_LOCAL_PATHS),
+    ]);
+    const paths = new Set([...legacyLocalPaths(committed?.value), ...legacyLocalPaths(pending?.value),
+      ...pendingPaths(staged)]);
+    for (const path of paths) await reserve(path);
+    if (committed) await this.getBinding();
+    if (pending) await this.getPendingBinding();
+    if (!paths.size) return;
+    const transaction = this.database.transaction(META, 'readwrite');
+    const meta = transaction.objectStore(META);
+    const remaining = pendingPaths(await requestResult(meta.get(PENDING_LOCAL_PATHS))).filter((path) => !paths.has(path));
+    if (remaining.length) meta.put({ key: PENDING_LOCAL_PATHS, value: remaining });
+    else meta.delete(PENDING_LOCAL_PATHS);
     await transactionDone(transaction);
   }
 
@@ -943,12 +964,12 @@ class IndexedDbLocalStore implements LocalStore {
   /** A new downgrade refuses all outstanding work. Retrying an upgrade must also
    * protect writes admitted after its viewer drain, even across another role change. */
   async resetRefusedWork(binding: Binding): Promise<ReadonlySet<string>> {
-    if (!binding.accessReset && !binding.upgradeReset && binding.role !== 'viewer') throw invalidStoredValue('access reset');
+    if (!binding.accessReset && binding.role !== 'viewer') throw invalidStoredValue('access reset');
     const [nodes, local, uploads, queue, hooks, transfers, journals] = await Promise.all([
       this.nodes(), this.unsyncable(), this.noteUploads(), this.queued(), this.pendingHooks(),
       this.transfers(), this.bindingJournal(),
     ]);
-    const writable = ({ admission }: { admission?: Admission }) => binding.upgradeReset === true && binding.role !== 'viewer'
+    const writable = ({ admission }: { admission?: Admission }) => binding.accessReset === true && binding.role !== 'viewer'
       && binding.upgradeEpoch !== undefined && admission !== undefined && admission.role !== 'viewer'
       && admission.epoch >= binding.upgradeEpoch && admission.epoch <= (binding.roleEpoch ?? 0);
     const retained = new Set(nodes.filter(writable).map(({ id }) => id));
@@ -1195,6 +1216,47 @@ function isAdmission(value: unknown): value is Admission {
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer');
 }
 
+function pendingPaths(record: unknown): string[] {
+  if (record === undefined) return [];
+  if (!isObject(record) || !Array.isArray(record.value) || !record.value.every((path) => typeof path === 'string')) {
+    throw invalidStoredValue('local paths');
+  }
+  return record.value;
+}
+
+/** The old binding kept folder paths relative to its root and file-root paths at vault top. */
+export function legacyLocalPaths(value: unknown): string[] {
+  if (!isObject(value)) return [];
+  const move = value.rescueFolderMove;
+  const renamed = value.rescueRenames;
+  const paths = [value.rescueFolder, ...(isObject(move) ? [move.from, move.to] : [])];
+  if (Array.isArray(renamed)) for (const entry of renamed) if (isObject(entry)) paths.push(entry.path);
+  return paths.filter((path): path is string => typeof path === 'string' && path !== '');
+}
+
+export function withoutLegacyFields<T extends object>(record: T): T {
+  const obsolete = Object.keys(record).filter((key) => key.startsWith('rescue') || key === 'upgradeReset');
+  if (!obsolete.length) return record;
+  const clean = { ...record };
+  for (const key of obsolete) Reflect.deleteProperty(clean, key);
+  return clean;
+}
+
+function normalizeBinding(value: Binding): Binding {
+  const binding = withoutLegacyFields(value);
+  if ('upgradeReset' in value && value.upgradeReset === true) {
+    // An upgrade alone has no downgrade notice. Keep an earlier downgrade's
+    // outstanding count and claim when both transitions were interrupted.
+    if (!binding.accessReset) binding.accessNoticeClaimed = true;
+    binding.accessReset = true;
+    if (binding.upgradeEpoch === undefined) {
+      binding.roleEpoch = (binding.roleEpoch ?? 0) + 1;
+      binding.upgradeEpoch = binding.roleEpoch;
+    }
+  }
+  return binding;
+}
+
 function isBinding(value: unknown): value is Binding {
   return isObject(value) &&
     typeof value.serviceUrl === 'string' &&
@@ -1213,12 +1275,7 @@ function isBinding(value: unknown): value is Binding {
     (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
     (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
     (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&
-    (value.rescueFolder === undefined || typeof value.rescueFolder === 'string') &&
-    (value.rescueFolderMove === undefined || isObject(value.rescueFolderMove) &&
-      typeof value.rescueFolderMove.from === 'string' && typeof value.rescueFolderMove.to === 'string') &&
-    (value.rescueRenames === undefined || Array.isArray(value.rescueRenames) && value.rescueRenames.every((entry) =>
-      isObject(entry) && typeof entry.path === 'string' && typeof entry.original === 'string')) &&
-    (value.upgradeReset === undefined || typeof value.upgradeReset === 'boolean');
+    (value.accessNoticeClaimed === undefined || typeof value.accessNoticeClaimed === 'boolean');
 }
 
 function isLocalNode(value: unknown): value is LocalNode {
@@ -1410,8 +1467,7 @@ function isBindingJournalEntry(value: unknown): value is BindingJournalEntry {
       typeof value.ordinal === 'number' && Number.isSafeInteger(value.ordinal) && value.ordinal >= 1) &&
     (value.deferredKey === undefined || typeof value.deferredKey === 'string') &&
     (value.pendingFileRename === undefined || typeof value.pendingFileRename === 'boolean') &&
-    (value.localOnly === undefined || typeof value.localOnly === 'boolean') &&
-    (value.reserveLocal === undefined || typeof value.reserveLocal === 'boolean');
+    (value.localOnly === undefined || typeof value.localOnly === 'boolean');
 }
 
 function isRetryCount(value: unknown): value is number {

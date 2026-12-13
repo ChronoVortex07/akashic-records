@@ -2666,6 +2666,36 @@ describe('SyncEngine multi-root core', () => {
     expect(f.engine.rootRecord(ROOT_A)).toBeNull();
   });
 
+  it('leaves old local folders in place until verified loss of their placement', async () => {
+    const f = await twoRootFixture({ roleA: 'viewer' });
+    const nonce = 'a'.repeat(32);
+    const store = await openLocalStore('store-a', f.idb);
+    const old = { ...(await store.getBinding())!, rescueFolder: 'Unsynced changes', rescueFolderNonce: nonce,
+      rescueRenames: [{ path: 'Renamed', original: 'Unsynced changes/Folder' }] };
+    await store.setBinding(old);
+    store.close();
+    await f.vault.writeText('A/Unsynced changes/Private.md', 'old promise');
+    f.vault.addHiddenFile('A/Unsynced changes/.akashic-rescue', nonce);
+    await f.vault.writeText('A/Renamed/Private.md', 'moved');
+    await f.vault.writeText('Unsynced changes/Private.md', 'outside');
+
+    const registry = await openRegistry(f.installId, f.idb, undefined, f.vault);
+    registries.push(registry);
+    const { engine } = engineFixture({ ...f, registry });
+    await engine.startAll();
+    expect(engine.rootForPath('A/Unsynced changes/Private.md')).toBeNull();
+    expect(engine.rootForPath('A/Renamed/Private.md')).toBeNull();
+    expect(await f.vault.readText('A/Unsynced changes/Private.md')).toBe('old promise');
+    expect(await f.vault.readText('A/Unsynced changes/.akashic-rescue')).toBe(nonce);
+    expect(await f.vault.readText('A/Renamed/Private.md')).toBe('moved');
+    expect(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await engine.stopRoot(ROOT_A, 'removed');
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText('Unsynced changes/Private.md')).toBe('outside');
+    expect(f.vault.calls.filter((c) => c.method === 'trash')).toEqual([]);
+  });
+
   it('a stale account removal cannot delete a regranted placement', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();
@@ -4568,7 +4598,7 @@ describe('SyncEngine multi-root core', () => {
     }
   });
 
-  it.each(['stop', 'rescue', 'make-local'] as const)('P2c F17r %s reservations protect bytes from another account and service', async (kind) => {
+  it.each(['stop', 'vault-top', 'make-local'] as const)('P2c F17r %s reservations protect bytes from another account and service', async (kind) => {
     const idb = new IDBFactory();
     const scope = { serviceUrl: SERVICE_URL, userId: USER_ID };
     const first = await openRegistry('p2c-vault', idb, scope);
@@ -4584,11 +4614,10 @@ describe('SyncEngine multi-root core', () => {
       await first.putRoot(record);
       await own.engine.startAll();
       await own.engine.stopRoot(ROOT_A, 'stop');
-    } else if (kind === 'rescue') {
-      await first.putRoot({ ...record, kind: 'file', name: 'secret.md', path: privatePath, role: 'viewer' });
-      api.getTree = async () => ({ seq: 0, nodes: [nodeView(NOTE_A, 'secret.md', 'note', await hash('private'))] });
-      await own.engine.startAll();
-      privatePath = await own.engine.runtime(ROOT_A)!.roleGate!.rescue('secret.md', 'private');
+    } else if (kind === 'vault-top') {
+      await first.reserveLocalPath('Unsynced changes');
+      privatePath = 'Unsynced changes/secret.md';
+      await vault.rename('Team/Private/secret.md', privatePath);
       containingPath = '';
     } else {
       await first.putRoot({ ...record, path: 'Team' });
@@ -6584,7 +6613,8 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
 
 async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?: string[]; textA?: string } = {}) {
   const idb = new IDBFactory();
-  const registry = await openRegistry(`roots-${Math.random()}`, idb);
+  const installId = `roots-${Math.random()}`;
+  const registry = await openRegistry(installId, idb);
   registries.push(registry);
   const roleA = options.roleA ?? 'owner';
   const textA = options.textA ?? 'alpha';
@@ -6611,7 +6641,7 @@ async function twoRootFixture(options: { roleA?: RootRecord['role']; openPaths?:
     role: record.role, ownerName: record.ownerName, kind: record.kind, parent: null, leadRootId: null }));
   api.listRoots = async () => visibleRoots;
   const base = engineFixture({ idb, registry, vault, api, ...(options.openPaths && { openPaths: options.openPaths }) });
-  return { ...base, idb, registry, vault, api, nodes, textA,
+  return { ...base, installId, idb, registry, vault, api, nodes, textA,
     get visibleRoots() { return visibleRoots; },
     set visibleRoots(value) { visibleRoots = value; } };
 }

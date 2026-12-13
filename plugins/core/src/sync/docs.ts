@@ -899,12 +899,12 @@ export class DocManager implements DocHooks {
       const text = snapshot ?? await this.adapter.readText(currentNode.path);
       const hash = snapshotHash ?? await sha256(text);
       const previousBaseline = state.diskDocument.getText(TEXT_KEY).toJSON();
-      // The file has not caught up with text already held here: it carries no edit. Unless the editor still owns
-      // the file, write-back brings it level (and clears the marker).
+      // A stale read carries no edit. Viewers wait for the authoritative restore or remote write-back
+      // instead of writing a previous editor's snapshot during the role change.
       if (this.isStaleFile(state, text) || currentNode.fileBehind?.includes(hash)) {
         this.clearDiskChange(nodeId);
         state.fileBehindTexts.add(text);
-        if (snapshot === undefined) await this.performWriteBack(state);
+        if (snapshot === undefined && this.roleGate?.role() !== 'viewer') await this.performWriteBack(state);
         return;
       }
       if (currentNode.syncedSha256 === hash) {

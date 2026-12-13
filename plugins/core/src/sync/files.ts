@@ -1939,7 +1939,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   /** S11: the single upload entry checks provenance across node identities, including
    * resumed transfers. A queued intent alone is never evidence of user content. */
   private async mayUploadEmpty(node: LocalNode, disk: DiskSnapshot): Promise<boolean> {
-    if (this.deps.roleGate?.isRescuePath(disk.path)) return false;
     if (this.deps.roleGate?.role() === 'viewer') return false;
     if (disk.size !== 0 || contentOf(node)?.size === 0) return true;
     const state = this.states.get(node.id);

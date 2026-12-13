@@ -405,19 +405,18 @@ describe('FileManager', () => {
     expect(lane.transfers()).toEqual([]);
   });
 
-  it('the single upload entry refuses rescue paths including resumed transfers after upgrade', async () => {
+  it('a resumed editor transfer under an ordinary Unsynced changes folder uploads normally', async () => {
     const f = await fixture({ local: 'private' });
-    const gate = await gateFor(f, 'editor');
-    const path = `${gate.rescueFolder()}/private.bin`;
+    await gateFor(f, 'editor');
+    const path = 'Unsynced changes/private.bin';
     await f.vault.rename('asset.bin', path);
     f.nodes.set(FILE, { ...f.nodes.get(FILE)!, path, name: 'private.bin' });
     await f.store.putTransfer({ nodeId: FILE, uploadId: null, intentId: OTHER,
       sha256: await sha256Bytes(bytes('private')), size: 7, baseVersionId: null, queuedAt: 0 });
     await f.manager.start();
     await changed(f.manager, FILE);
-    expect(f.api.startUpload).not.toHaveBeenCalled();
-    expect(f.api.putPiece).not.toHaveBeenCalled();
-    expect(f.afterAnnounce).not.toHaveBeenCalled();
+    expect(f.api.startUpload).toHaveBeenCalled();
+    expect(f.api.putPiece).toHaveBeenCalled();
     expect(await f.vault.readText(path)).toBe('private');
   });
 
