@@ -40,7 +40,7 @@ async function openPanel(stored = new Map<string, unknown>()) {
     connection: { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' },
     roots: [{
       rootId: ROOT, name: 'Physics', kind: 'folder', role: 'owner',
-      ownerName: 'Alex', path: 'Physics', state: 'live',
+      ownerName: 'Alex', path: 'Physics', state: 'live', notUploaded: 0,
     }],
     transfers: [],
     overall: { state: 'synced', done: 0, total: 0 },

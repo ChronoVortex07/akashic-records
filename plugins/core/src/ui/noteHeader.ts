@@ -1,4 +1,4 @@
-import { MarkdownView, setIcon, type EventRef, type Workspace } from 'obsidian';
+import { FileView, setIcon, type EventRef, type Workspace } from 'obsidian';
 
 import type { SyncEngine } from '../sync/engine';
 import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
@@ -15,20 +15,20 @@ export interface NoteHeaderSyncSource {
 
 export interface NoteHeaderActions {
   openPanel(): void;
-  /** Shares only the note at `path` (owner ruling 2026-12-11), not its whole root. */
+  /** Shares only the file at `path` (owner ruling 2026-12-11). */
   share(rootId: string, path: string, generation: number): void;
 }
 
 interface PhoneViewActions {
   people: HTMLElement | null;
-  readonly state: HTMLElement;
+  readonly panel: HTMLElement;
   share: HTMLElement | null;
   rootId: string;
   generation: number;
   signature: string;
 }
 
-/** Adds plugin-owned note actions to public Markdown views. */
+/** Adds plugin-owned actions to note and attachment views. */
 export class NoteHeader {
   private engine: NoteHeaderSyncSource | null = null;
   private refs: EventRef[] = [];
@@ -37,7 +37,7 @@ export class NoteHeader {
   private offNodes: (() => void) | null = null;
   private offAwareness: (() => void) | null = null;
   private readonly groups = new Set<HTMLElement>();
-  private readonly phoneActions = new Map<MarkdownView, PhoneViewActions>();
+  private readonly phoneActions = new Map<FileView, PhoneViewActions>();
   private readonly names = new Map<string, readonly string[]>();
   private readonly requests = new Set<string>();
   private started = false;
@@ -110,7 +110,7 @@ export class NoteHeader {
     }
     const current = new Set<HTMLElement>();
     this.workspace.iterateAllLeaves((leaf) => {
-      if (!(leaf.view instanceof MarkdownView)) return;
+      if (!(leaf.view instanceof FileView)) return;
       const view = leaf.view;
       if (view.containerEl.doc !== this.document) {
         view.containerEl.querySelector<HTMLElement>(':scope > .akashic-note-header')?.remove();
@@ -137,9 +137,9 @@ export class NoteHeader {
   }
 
   private refreshPhoneActions(): void {
-    const current = new Set<MarkdownView>();
+    const current = new Set<FileView>();
     this.workspace.iterateAllLeaves((leaf) => {
-      if (!(leaf.view instanceof MarkdownView)) return;
+      if (!(leaf.view instanceof FileView)) return;
       const view = leaf.view;
       if (view.containerEl.doc !== this.document) return;
       const path = view.file?.path;
@@ -156,19 +156,22 @@ export class NoteHeader {
     }
   }
 
-  private renderPhoneActions(view: MarkdownView, path: string, root: RootView): void {
-    const badge = this.engine?.badgeFor(path) ?? null;
+  private panelAction(path: string, root: RootView) {
+    const label = this.engine?.badgeFor(path)?.detail ?? (roleRank(root.role) === 0 ? 'View only' : null);
+    const title = label === null ? 'Open the Akashic panel' : `${label}. Open the Akashic panel`;
+    return { label, title, icon: label === null ? 'cloud' : stateIconName(label) };
+  }
+
+  private renderPhoneActions(view: FileView, path: string, root: RootView): void {
+    const { label, title, icon } = this.panelAction(path, root);
     const names = this.names.get(path) ?? [];
-    const label = badge?.detail ?? (roleRank(root.role) === 0 ? 'View only' : rootStateLabel(root));
     let owned = this.phoneActions.get(view);
     if (owned === undefined) {
-      const state = view.addAction(stateIconName(label), `${label}. Open the Akashic panel`, () => {
-        this.actions.openPanel();
-      });
-      state.classList.add('akashic-note-action', 'akashic-note-action-state');
+      const panel = view.addAction(icon, title, () => this.actions.openPanel());
+      panel.classList.add('akashic-note-action');
       owned = {
         people: null,
-        state,
+        panel,
         share: null,
         rootId: root.rootId,
         generation: this.state.generation,
@@ -182,8 +185,9 @@ export class NoteHeader {
     owned.rootId = root.rootId;
     owned.generation = this.state.generation;
 
-    setIcon(owned.state, stateIconName(label));
-    owned.state.setAttribute('aria-label', `${label}. Open the Akashic panel`);
+    owned.panel.classList.toggle('akashic-note-action-state', label !== null);
+    setIcon(owned.panel, icon);
+    owned.panel.setAttribute('aria-label', title);
 
     if (names.length === 0) {
       owned.people?.remove();
@@ -196,7 +200,7 @@ export class NoteHeader {
       }
       owned.people.setAttribute('aria-label', peopleLabel);
       const avatars = names.map((name) => {
-        const avatar = owned.state.ownerDocument.createElement('span');
+        const avatar = owned.panel.ownerDocument.createElement('span');
         avatar.className = 'akashic-note-action-avatar';
         avatar.textContent = name.trim().slice(0, 1).toLocaleUpperCase();
         avatar.title = name;
@@ -219,13 +223,13 @@ export class NoteHeader {
       owned.share.setAttribute('aria-label', 'Share');
     }
 
-    if (owned.people !== null) owned.state.before(owned.people);
-    if (owned.share !== null) owned.state.after(owned.share);
+    if (owned.people !== null) owned.panel.before(owned.people);
+    if (owned.share !== null) owned.panel.after(owned.share);
   }
 
   private removePhoneActions(actions: PhoneViewActions): void {
     actions.people?.remove();
-    actions.state.remove();
+    actions.panel.remove();
     actions.share?.remove();
   }
 
@@ -238,9 +242,8 @@ export class NoteHeader {
   }
 
   private render(group: HTMLElement, path: string, root: RootView): void {
-    const badge = this.engine?.badgeFor(path) ?? null;
+    const { label, title, icon } = this.panelAction(path, root);
     const names = this.names.get(path) ?? [];
-    const label = badge?.detail ?? (roleRank(root.role) === 0 ? 'View only' : rootStateLabel(root));
     const signature = JSON.stringify([path, root.rootId, root.role, label, names, this.state.generation]);
     if (group.dataset.state === signature) return;
     group.dataset.state = signature;
@@ -262,29 +265,33 @@ export class NoteHeader {
       people.append(peopleLabel);
       group.append(people);
     }
-    const state = group.ownerDocument.createElement('button');
-    state.type = 'button';
-    state.className = 'clickable-icon akashic-note-header-state';
-    state.setAttribute('aria-label', `${label}. Open the Akashic panel`);
-    state.addEventListener('click', () => this.actions.openPanel());
-    const stateIcon = group.ownerDocument.createElement('span');
-    setIcon(stateIcon, stateIconName(label));
-    const stateLabel = group.ownerDocument.createElement('span');
-    stateLabel.className = 'akashic-note-header-state-label';
-    stateLabel.textContent = label;
-    state.append(stateIcon, stateLabel);
-    group.append(state);
+    const panel = group.ownerDocument.createElement('button');
+    panel.type = 'button';
+    panel.className = 'clickable-icon';
+    panel.setAttribute('aria-label', title);
+    panel.addEventListener('click', () => this.actions.openPanel());
+    const panelIcon = group.ownerDocument.createElement('span');
+    setIcon(panelIcon, icon);
+    panel.append(panelIcon);
+    if (label !== null) {
+      panel.classList.add('akashic-note-header-state');
+      const stateLabel = group.ownerDocument.createElement('span');
+      stateLabel.className = 'akashic-note-header-state-label';
+      stateLabel.textContent = label;
+      panel.append(stateLabel);
+    }
+    group.append(panel);
     if (roleRank(root.role) >= 2) {
       const share = group.ownerDocument.createElement('button');
       share.type = 'button';
       share.className = 'mod-cta akashic-note-header-share';
       share.setAttribute('aria-label', 'Share');
-      const icon = group.ownerDocument.createElement('span');
-      setIcon(icon, 'share');
+      const shareIcon = group.ownerDocument.createElement('span');
+      setIcon(shareIcon, 'share');
       const text = group.ownerDocument.createElement('span');
       text.className = 'akashic-note-header-share-label';
       text.textContent = 'Share';
-      share.append(icon, text);
+      share.append(shareIcon, text);
       const generation = this.state.generation;
       share.addEventListener('click', () => this.actions.share(root.rootId, path, generation));
       group.append(share);
@@ -316,20 +323,8 @@ export class NoteHeader {
   }
 }
 
-function rootStateLabel(root: RootView): string {
-  const labels: Record<RootView['state'], string> = {
-    off: 'Not syncing',
-    starting: 'Starting',
-    live: 'Synced',
-    offline: 'Offline',
-    error: 'Needs attention',
-    'signed-out': 'Not signed in',
-  };
-  return labels[root.state];
-}
-
 function stateIconName(label: string): string {
-  if (label === 'Synced') return 'cloud-check';
+  if (label === 'Not uploaded') return 'cloud-upload';
   if (label.startsWith('Downloading')) return 'download';
   if (label.startsWith('Uploading')) return 'upload';
   if (label === 'View only') return 'eye';

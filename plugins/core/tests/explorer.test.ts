@@ -44,7 +44,8 @@ class TestUiState implements AkashicUiStateReader {
   peopleFor(): Promise<readonly Person[]> { return Promise.resolve(this.people); }
   rootIdForPath(path: string): string | null {
     if ([...this.localItems].some((item) => path === item || path.startsWith(`${item}/`))) return null;
-    return path === 'Physics' || path.startsWith('Physics/') ? ROOT : null;
+    return this.roots.find((item) => path === item.path ||
+      (item.kind === 'folder' && path.startsWith(`${item.path}/`)))?.rootId ?? null;
   }
   isLocalItem(path: string): boolean { return this.localItems.has(path); }
   subscribe(listener: (change: AkashicUiChange) => void): () => void {
@@ -65,6 +66,7 @@ function root(role: RootView['role'] = 'owner'): RootView {
     ownerName: 'Alex',
     path: 'Physics',
     state: 'live',
+    notUploaded: 0,
   };
 }
 
@@ -233,6 +235,68 @@ describe('Akashic explorer', () => {
     integration.stop();
   });
 
+  it('a pending note or attachment has one upload badge and acknowledgement removes it', () => {
+    const folder = row('Physics', 'folder');
+    const fileRow = row('Physics/Lecture.md');
+    explorer(folder, fileRow);
+    const state = new TestUiState();
+    const standalone: RootView = {
+      ...root(), rootId: 'b'.repeat(32), kind: 'file', name: 'Solo', path: 'Solo.md',
+    };
+    const badges = new Map<string, ReturnType<SyncEngine['badgeFor']>>();
+    const sync = source(badges);
+    const integration = new Explorer(document, state, actions());
+    integration.start();
+    integration.setEngine(sync);
+    try {
+      for (const path of ['Physics/Lecture.md', 'Solo.md', 'Physics/image.png']) {
+        state.roots = [
+          { ...root(), state: 'starting', notUploaded: path === standalone.path ? 0 : 1 },
+          { ...standalone, notUploaded: path === standalone.path ? 1 : 0 },
+        ];
+        fileRow.dataset.path = path;
+        badges.set(path, { badge: 'not-uploaded', detail: 'Not uploaded' });
+        sync.emitStatus();
+        const badge = fileRow.querySelector<HTMLElement>('.akashic-explorer-badge')!;
+        expect(badge.getAttribute('aria-label')).toBe('Not uploaded');
+        expect(badge.querySelector('[data-icon="cloud-upload"]')).not.toBeNull();
+        expect(badge.textContent).toBe('');
+        expect(fileRow.querySelectorAll('.akashic-explorer-badge')).toHaveLength(1);
+        expect(fileRow.querySelector('[data-icon="file-check-2"]')).toBeNull();
+        expect(folder.querySelector('.akashic-explorer-badge')).toBeNull();
+
+        badges.clear();
+        sync.emitStatus();
+        expect(fileRow.querySelector('[aria-label="Synced"]')).toBeNull();
+        expect(fileRow.querySelector('[aria-label="Not uploaded"]')).toBeNull();
+        expect(fileRow.querySelector('.akashic-explorer-badge')).toBeNull();
+      }
+    } finally { integration.stop(); }
+  });
+
+  it('moves the upload badge between files when the root count stays the same', () => {
+    const before = row('Physics/Before.md');
+    const after = row('Physics/After.md');
+    explorer(before, after);
+    const state = new TestUiState();
+    state.roots = [{ ...root(), notUploaded: 1 }];
+    const pending = { badge: 'not-uploaded' as const, detail: 'Not uploaded' };
+    const badges = new Map([['Physics/Before.md', pending]]);
+    const sync = source(badges);
+    const integration = new Explorer(document, state, actions());
+    integration.start();
+    integration.setEngine(sync);
+    try {
+      expect(before.querySelector('[aria-label="Not uploaded"]')).not.toBeNull();
+      expect(after.querySelector('.akashic-explorer-badge')).toBeNull();
+      badges.clear();
+      badges.set('Physics/After.md', pending);
+      sync.emitStatus();
+      expect(before.querySelector('.akashic-explorer-badge')).toBeNull();
+      expect(after.querySelector('[aria-label="Not uploaded"]')).not.toBeNull();
+    } finally { integration.stop(); }
+  });
+
   it.each([
     ['not-downloaded', 'cloud-download', '', 'Not downloaded', undefined],
     ['transferring', 'download', '↓ 42%', 'Downloading — 42%', 0.42],
@@ -363,18 +427,19 @@ describe('Akashic explorer', () => {
     const integration = new Explorer(document, new TestUiState(), actions());
     integration.start();
     integration.setEngine(sync);
-    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Not downloaded');
+    try {
+      expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Not downloaded');
 
-    badges.delete('Physics/Before.pdf');
-    badges.set('Physics/After.pdf', { badge: 'too-large', detail: 'Too large to sync' });
-    fileRow.dataset.path = 'Physics/After.pdf';
-    sync.emitNodes();
-    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Too large to sync');
+      badges.delete('Physics/Before.pdf');
+      badges.set('Physics/After.pdf', { badge: 'too-large', detail: 'Too large to sync' });
+      fileRow.dataset.path = 'Physics/After.pdf';
+      sync.emitNodes();
+      expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Too large to sync');
 
-    badges.clear();
-    sync.emitStatus();
-    expect(fileRow.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Synced');
-    integration.stop();
+      badges.clear();
+      sync.emitStatus();
+      expect(fileRow.querySelector('.akashic-explorer-badge')).toBeNull();
+    } finally { integration.stop(); }
   });
 
   it('decorates a row added by an explorer re-render', async () => {
@@ -421,14 +486,20 @@ describe('Akashic explorer', () => {
     integration.stop();
   });
 
-  it('hover swaps the folder badge for actions', () => {
+  it('hover swaps the folder badge for actions', async () => {
     const folder = row('Physics', 'folder');
     explorer(folder);
     const handlers = actions();
-    const integration = new Explorer(document, new TestUiState(), handlers);
+    const state = new TestUiState();
+    state.people = [
+      { userId: '1', displayName: 'Alex', role: 'owner', email: null, inherited: false },
+      { userId: '2', displayName: 'Ana', role: 'editor', email: null, inherited: false },
+    ];
+    const integration = new Explorer(document, state, handlers);
     integration.start();
     integration.setEngine(source());
-    expect(folder.querySelector('.akashic-explorer-badge')).not.toBeNull();
+    await flush();
+    expect(folder.querySelector('[aria-label="Shared with 2 people"]')).not.toBeNull();
 
     folder.dispatchEvent(new MouseEvent('mouseenter'));
 

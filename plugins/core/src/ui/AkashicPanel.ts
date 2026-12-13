@@ -385,7 +385,7 @@ export class AkashicPanel extends ItemView {
     // Emptying a scrolled container clamps its scrollTop to 0 in a browser; put it back after the refill.
     const scrollTop = pane.body.scrollTop;
     pane.body.empty();
-    if (id === 'transfers') this.renderTransfers(pane.body);
+    if (id === 'transfers') this.renderTransfers(pane.body, activeRoot);
     else if (id === 'invitations') this.renderInvitations(pane.body);
     else this.renderPeople(pane.body, activeRoot);
     pane.body.scrollTop = scrollTop;
@@ -439,7 +439,15 @@ export class AkashicPanel extends ItemView {
     this.host.app.saveLocalStorage(PANEL_WEIGHTS_KEY, weightsToStorage(this.weights));
   }
 
-  private renderTransfers(section: HTMLElement): void {
+  private renderTransfers(section: HTMLElement, activeRoot: RootView | undefined): void {
+    const pending = this.host.uiState.roots
+      .filter((root) => root.notUploaded > 0)
+      .sort((left, right) => Number(right === activeRoot) - Number(left === activeRoot));
+    for (const root of pending) {
+      const line = section.createDiv({ cls: 'akashic-panel-line' });
+      line.createSpan({ cls: 'akashic-panel-file-name', text: root.name });
+      line.createSpan({ cls: 'akashic-panel-value', text: `${root.notUploaded} not uploaded` });
+    }
     for (const transfer of this.host.uiState.transfers) {
       const row = section.createDiv({ cls: 'akashic-panel-transfer' });
       const line = row.createDiv({ cls: 'akashic-panel-line' });

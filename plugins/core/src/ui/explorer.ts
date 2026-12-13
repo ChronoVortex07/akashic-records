@@ -357,15 +357,19 @@ export class Explorer {
     icon.dataset.state = signature;
     icon.setAttribute('aria-hidden', 'true');
     markInjected(icon);
-    setIcon(icon, folder ? 'folder-sync' : 'file-check-2');
+    setIcon(icon, folder ? 'folder-sync' : 'file');
     row.prepend(icon);
   }
 
   private renderBadge(row: HTMLElement, path: string, root: RootView): void {
     row.querySelector(`:scope > .${ACTIONS_CLASS}`)?.remove();
     const view = this.badgeView(path, root);
-    const signature = JSON.stringify([path, view.icon, view.text, view.label, view.download]);
     const existing = row.querySelector<HTMLElement>(`:scope > .${BADGE_CLASS}`);
+    if (view === null) {
+      existing?.remove();
+      return;
+    }
+    const signature = JSON.stringify([path, view.icon, view.text, view.label, view.download]);
     if (existing?.dataset.state === signature) return;
     existing?.remove();
     const badge = this.document.createElement('span');
@@ -403,7 +407,7 @@ export class Explorer {
     row.append(badge);
   }
 
-  private badgeView(path: string, root: RootView): BadgeView {
+  private badgeView(path: string, root: RootView): BadgeView | null {
     const syncBadge = this.engine?.badgeFor(path) ?? null;
     if (syncBadge !== null) return syncBadgeView(syncBadge);
     const present = this.presence.get(path) ?? [];
@@ -416,10 +420,7 @@ export class Explorer {
     if (path === root.path && count > 1) {
       return { icon: 'users', text: String(count), label: `Shared with ${count} people`, download: false };
     }
-    if (root.state === 'starting') {
-      return { icon: 'refresh-cw', text: '', label: 'Syncing', download: false };
-    }
-    return { icon: 'check', text: '', label: 'Synced', download: false };
+    return null;
   }
 
   private renderActions(row: HTMLElement, path: string, root: RootView): void {
@@ -575,6 +576,9 @@ interface BadgeView {
 }
 
 function syncBadgeView(state: FileSyncBadgeState): BadgeView {
+  if (state.badge === 'not-uploaded') {
+    return { icon: 'cloud-upload', text: '', label: 'Not uploaded', download: false };
+  }
   if (state.badge === 'transferring' || state.badge === 'arriving') {
     const percent = Math.round(Math.max(0, Math.min(1, state.progress ?? 0)) * 100);
     const down = state.detail.startsWith('Downloading');

@@ -29,7 +29,7 @@ describe('rebuilt UI toggle focus', () => {
       connection: { kind: 'idle', baseUrl: 'https://api.example.test', message: 'Ready' },
       roots: [{
         rootId: 'a'.repeat(32), name: 'Physics', kind: 'folder', role: 'owner',
-        ownerName: 'Alex', path: 'Physics', state: 'live',
+        ownerName: 'Alex', path: 'Physics', state: 'live', notUploaded: 0,
       }],
       transfers: [],
       overall: { state: 'synced', done: 0, total: 0 },

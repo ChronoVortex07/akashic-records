@@ -43,6 +43,7 @@ export interface RootView {
   ownerName: string;
   path: string;
   state: EngineStatus['aggregate']['state'];
+  notUploaded: number;
 }
 
 export interface AkashicUiStateReader {
@@ -230,6 +231,7 @@ export class AkashicUiState implements AkashicUiStateReader {
 }
 
 function rootView(record: RootRecord, status: EngineStatus): RootView {
+  const root = status.roots.get(record.rootId);
   return {
     rootId: record.rootId,
     name: record.name,
@@ -237,7 +239,8 @@ function rootView(record: RootRecord, status: EngineStatus): RootView {
     role: record.role,
     ownerName: record.ownerName,
     path: record.path,
-    state: status.roots.get(record.rootId)?.state ?? 'off',
+    state: root?.state ?? 'off',
+    notUploaded: root?.notUploaded ?? 0,
   };
 }
 
@@ -264,6 +267,7 @@ function overallView(
   if (
     status !== null && (
       status.aggregate.queued > 0
+      || status.aggregate.notUploaded > 0
       || status.aggregate.pendingDocumentUpdates > 0
       || status.aggregate.files.queued > 0
     )

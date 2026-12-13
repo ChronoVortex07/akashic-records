@@ -91,6 +91,7 @@ function root(rootId = ROOT_A, name = 'Physics 2026'): RootView {
     ownerName: 'Alex',
     path: name,
     state: 'live',
+    notUploaded: 0,
   };
 }
 
@@ -103,7 +104,7 @@ function signedIn(state: TestUiState): void {
   state.activeRoot = ROOT_A;
 }
 
-function setup(state = new TestUiState(), storage = new Map<string, unknown>()) {
+function setup(state: AkashicUiStateReader = new TestUiState(), storage = new Map<string, unknown>()) {
   const app = {
     loadLocalStorage: vi.fn((key: string): unknown | null =>
       storage.has(key) ? storage.get(key) ?? null : null),
@@ -953,9 +954,46 @@ describe('Akashic panel', () => {
     expect(host.openSignInCodeModal).toHaveBeenCalledOnce();
   });
 
+  it('the panel shows only the positive root count, never a file list', async () => {
+    const pending = ['Physics 2026/Private pending note.md', 'Physics 2026/Talk.md', 'Physics 2026/Chart.png'];
+    const roots = new Map([
+      [ROOT_A, { ...liveStatus(), notUploaded: pending.length }],
+      [ROOT_B, { ...liveStatus(), notUploaded: 1 }],
+    ]);
+    const projection = projectionHost(projectionEngine(roots), async () => [
+      record(ROOT_A, 'Physics 2026'), record(ROOT_B, 'Biology'),
+    ]);
+    projection.rootIdForPath = (path) => path.startsWith('Biology/') ? ROOT_B : ROOT_A;
+    const ui = new AkashicUiState(projection);
+    await ui.refresh();
+    const { host, panel, root: rootEl } = setup(ui);
+    vi.mocked(host.activeFilePath).mockReturnValue(pending[0]!);
+    await panel.onOpen();
+    const statuses = () => withClass(pane(rootEl, 'transfers'), 'akashic-panel-line').map((line) => line.textContent);
+    expect(rootEl.textContent).toContain('3 not uploaded');
+    expect(rootEl.textContent).not.toContain('Private pending note.md');
+    expect(statuses()).toEqual(['Physics 2026 3 not uploaded', 'Biology 1 not uploaded']);
+    expect(pane(rootEl, 'transfers').textContent).not.toContain('Private pending note');
+    expect(rootEl.textContent).not.toContain('Pause all');
+
+    vi.mocked(host.activeFilePath).mockReturnValue('Biology/Outline.md');
+    await ui.refresh();
+    expect(statuses()).toEqual(['Biology 1 not uploaded', 'Physics 2026 3 not uploaded']);
+    roots.set(ROOT_B, liveStatus());
+    await ui.refresh();
+    expect(statuses()).toEqual(['Physics 2026 3 not uploaded']);
+    expect(rootEl.textContent).not.toContain('0 not uploaded');
+    roots.set(ROOT_A, liveStatus());
+    await ui.refresh();
+    expect(rootEl.textContent).not.toContain('not uploaded');
+    await panel.onClose();
+    ui.dispose();
+  });
+
   it('panel lists transfers with progress and Pause all pauses the lane', async () => {
     const state = new TestUiState();
     signedIn(state);
+    state.roots = [{ ...root(), notUploaded: 2 }];
     state.transfers = [{
       rootId: ROOT_A,
       nodeId: '1'.repeat(32),
@@ -974,6 +1012,7 @@ describe('Akashic panel', () => {
     await panel.onOpen();
 
     expect(rootEl.textContent).toContain('Transfers');
+    expect(rootEl.textContent).toContain('Physics 2026 2 not uploaded');
     expect(rootEl.textContent).toContain('Lab video.mp4');
     expect(rootEl.textContent).toContain('↓ 32 MB of 70 MB');
     const progress = descendants(rootEl).find((el) => el.tagName === 'progress');
@@ -1279,6 +1318,7 @@ describe('Akashic panel', () => {
 
 describe('Akashic UI state', () => {
   it.each([
+    ['unacknowledged upload', { notUploaded: 1 }, new Map([[ROOT_A, { ...liveStatus(), notUploaded: 1 }]]), 'syncing'],
     ['pending note update', { pendingDocumentUpdates: 1 }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],
     ['queued tree operation', { queued: 1 }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],
     ['queued attachment', { files: { ...liveStatus().files, queued: 1 } }, new Map([[ROOT_A, liveStatus()]]), 'syncing'],

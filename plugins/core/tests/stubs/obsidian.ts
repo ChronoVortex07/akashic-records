@@ -684,7 +684,7 @@ function wantsRealDom(owner: unknown): boolean {
     && (owner as { __obsidianTestRealDom?: unknown }).__obsidianTestRealDom === true;
 }
 
-export class MarkdownView {
+export class FileView {
   file: TFile | null = null;
   containerEl: HTMLElement;
   actionsEl: HTMLElement;
@@ -710,6 +710,8 @@ export class MarkdownView {
     return action;
   }
 }
+
+export class MarkdownView extends FileView {}
 
 export class Plugin {
   readonly commands: Array<{
