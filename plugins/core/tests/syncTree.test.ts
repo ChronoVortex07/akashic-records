@@ -1266,13 +1266,15 @@ describe('TreeSync remote reconciliation', () => {
     expect(await store.deferred()).toEqual([]);
   });
 
-  it.each(['feed', 'relist', 'interrupted child commit'])(
+  it.each(['feed', 'relist', 'interrupted child commit', 'interrupted absent child commit'])(
     'protects a replacement at a cleared child path across shared folder replay (%s)', async (route) => {
       const folder = localNode({ id: FOLDER_ID, kind: 'folder', name: 'Folder', path: 'Folder' });
       const child = localNode({ parentId: FOLDER_ID, path: 'Folder/Note.md' });
       const store = await makeStore();
       await store.mutate({ putNodes: [folder, child] });
-      const adapter = new MemoryVault({ [child.path]: 'tracked' });
+      const absent = route === 'interrupted absent child commit';
+      const adapter = new MemoryVault(absent ? {} : { [child.path]: 'tracked' });
+      if (absent) await adapter.createFolder(folder.path);
       const roleGate = new RoleGate({ adapter, store, clock: { now: () => 0 }, notice: vi.fn(),
         tree: { trackedNodes: () => new Map([[folder.id, folder], [child.id, child]]), restore: vi.fn() } });
       await roleGate.initialize({ serviceUrl: 'https://example.test', vaultId: VAULT_ID, userId: CHILD_ID,
@@ -1289,7 +1291,7 @@ describe('TreeSync remote reconciliation', () => {
         await expect(first.applyRemotePage([event], false, 2)).rejects.toThrow('lookup unavailable');
         expect((await store.nodes()).find((node) => node.id === child.id)).toEqual(child);
       }
-      const interrupted = route === 'interrupted child commit';
+      const interrupted = route === 'interrupted child commit' || absent;
       const list = adapter.listPath.bind(adapter);
       const mutate = store.mutate.bind(store);
       const failure = interrupted
@@ -1313,7 +1315,7 @@ describe('TreeSync remote reconciliation', () => {
       if (route === 'relist') await restarted.relist();
       else if (interrupted) await expect.soft(restarted.applyRemotePage([], false, 2)).rejects.toThrow('Unverified');
       else await restarted.applyRemotePage([], false, 2);
-      expect(adapter.calls.filter((c) => c.method === 'removePermanent' && c.path === child.path)).toHaveLength(1);
+      expect(adapter.calls.filter((c) => c.method === 'removePermanent' && c.path === child.path)).toHaveLength(absent ? 0 : 1);
       expect(await adapter.readText(child.path)).toBe('private replacement');
       if (interrupted) {
         expect(await store.deferred()).toMatchObject([{ event }]);

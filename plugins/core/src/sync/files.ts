@@ -2,7 +2,7 @@ import type { CheckAccess } from './access';
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { Clock } from '../client/connection';
-import type { LocalChange, VaultAdapter } from './adapter';
+import type { LocalChange, RemovalGuard, VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse, StorageInfo } from './contract';
@@ -30,6 +30,26 @@ export interface FilesApi {
   downloadRange: SyncApi['downloadRange'];
 }
 
+export interface RemovalIdentity {
+  revision: number | null;
+  stat: { size: number; mtime: number } | null;
+}
+
+interface WriteReceipt {
+  path: string;
+  revision: number;
+  size: number;
+  mtime?: number;
+}
+
+/** Only the local write already in flight at cancellation can supersede the initial identity. */
+export interface PreparedFileRemoval {
+  /** Absent means there was no local write. Null means its readback failed to prove ownership. */
+  write?: WriteReceipt | null;
+  hashMatches?: boolean;
+  placeholder?: { owned: () => boolean; remove: (verify: RemovalGuard) => Promise<void> };
+}
+
 /**
  * Hooks acknowledge queued work, not transfers; TreeSync may await them inside splitOccupied.
  * beforeRemoteRemoval waits only for local I/O. TreeSync persists node changes before hooks;
@@ -40,7 +60,7 @@ export interface FileHooks {
   fileContentChanged(nodeId: string): Promise<void>;
   fileRemoved(nodeId: string): Promise<void>;
   beforeRemoteRemoval(nodeId: string, mode: 'permanent' | 'trash',
-    beforePlaceholderDelete?: () => Promise<void>): Promise<void | 'placeholder-removed'>;
+    initial?: RemovalIdentity): Promise<void | 'placeholder-removed' | PreparedFileRemoval>;
 }
 
 export type FileNotice =
@@ -151,7 +171,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private readonly stopOwnershipTracking: () => void;
   private readonly uploads = new Map<string, Transfer>();
   private readonly removing = new Set<string>();
-  private readonly localWrites = new Map<string, Promise<unknown>>();
+  private readonly localWrites = new Map<string, Promise<{ receipt: WriteReceipt | null }>>();
   private readonly uploadEpochs = new Map<string, number>();
   private readonly announced = new Set<string>();
   private readonly jobs: Job[] = [];
@@ -684,23 +704,50 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 
   async beforeRemoteRemoval(nodeId: string, _mode: 'permanent' | 'trash',
-    beforePlaceholderDelete?: () => Promise<void>): Promise<void | 'placeholder-removed'> {
+    initial?: RemovalIdentity): Promise<void | 'placeholder-removed' | PreparedFileRemoval> {
     if (this.disposed) throw new Error('File synchronization was disposed');
     // This is owned by the tree queue, never FileManager's transfer/announcement queue.
     const node = this.deps.nodes().get(nodeId);
     if (!node) return;
+    const { adapter } = this.deps;
+    const hash = initial?.stat && this.deps.knownDiskHash?.(node.path, initial.stat);
     this.removing.add(nodeId);
     this.uploadEpochs.set(nodeId, (this.uploadEpochs.get(nodeId) ?? 0) + 1);
     this.transferLane.cancel(this.laneScope, new Set([nodeId]));
     this.removeJobs(nodeId);
     // Cancellation prevents the next write, but the adapter may already be
-    // creating the file. Wait only for that local call, never the transfer.
-    await this.localWrites.get(nodeId);
+    // creating the file. Join only its local write and readback, never the transfer.
+    const written = await this.localWrites.get(nodeId);
     await this.load();
     this.removeJobs(nodeId); // Cold metadata can reintroduce a durable upload.
+    if (this.disposed) throw new Error('File synchronization was disposed');
+    if (initial) {
+      // TreeSync checks the same identity for both kinds of permanent deletion.
+      // Even an empty placeholder must survive if preparation lost ownership.
+      const prepared: PreparedFileRemoval = { write: written?.receipt };
+      if (this.ownsPlaceholder(node)) prepared.placeholder = {
+        owned: () => !this.disposed && this.deps.nodes().get(nodeId)?.path === node.path && this.ownsPlaceholder(node),
+        remove: (verify) => this.removePlaceholder(node, verify),
+      };
+      if (!written && hash && initial.stat) {
+        // Reuse inventory evidence only for the revision it describes. Do not
+        // wait behind a network transfer for a byte lease on the tree queue.
+        const stat = await adapter.stat(node.path, true);
+        if (stat && sameStat(stat, initial.stat) && adapter.fileRevision(node.path) === initial.revision) {
+          const release = this.deps.byteBudget.tryRead(stat.size);
+          if (!release) throw new Error('Unverified file removal');
+          try {
+            const data = await adapter.readBinary(node.path);
+            prepared.hashMatches = data.length === stat.size && await sha256Bytes(data) === hash;
+          } finally { release(); }
+        }
+      }
+      if (this.disposed) throw new Error('File synchronization was disposed');
+      return prepared;
+    }
     // Both modes leave real bytes at the tracked path for TreeSync. Only the
     // plugin's own still-empty placeholder is disposable in either mode.
-    const removed = await this.deleteEmptyPlaceholder(node, false, beforePlaceholderDelete);
+    const removed = await this.deleteEmptyPlaceholder(node);
     // fileRemoved queues retryable cancellation after tree commit, off the tree queue.
     if (this.disposed) throw new Error('File synchronization was disposed');
     if (removed) return 'placeholder-removed';
@@ -747,8 +794,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     } finally { release(); }
   }
 
-  private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false,
-    beforeDelete?: () => Promise<void>): Promise<boolean> {
+  private async deleteEmptyPlaceholder(node: LocalNode, abandonedIncoming = false): Promise<boolean> {
     if (!this.ownsPlaceholder(node)) return false;
     const { adapter } = this.deps;
     const revision = adapter.fileRevision(node.path);
@@ -758,17 +804,16 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (stat?.size !== 0 || current?.path !== node.path || !this.ownsPlaceholder(node)) return false;
     // A commit or a new announcement can supersede incoming cleanup during stat.
     if (abandonedIncoming && (contentOf(current) !== null || current.incoming)) return false;
-    if (beforeDelete) {
-      await this.mutate(beforeDelete);
-      if (revision !== adapter.fileRevision(node.path) || !this.ownsPlaceholder(node)) {
-        throw new Error('Unverified child removal');
-      }
-    }
-    // No awaited operation between the final ownership guard and deletion.
+    await this.removePlaceholder(node);
+    return true;
+  }
+
+  private async removePlaceholder(node: LocalNode, verify?: RemovalGuard): Promise<void> {
+    const { adapter } = this.deps;
     // Any abandoned transfer is cancelled by the durable removal hook afterward.
     this.placeholderDeletes.add(node.path);
     try {
-      await this.mutate(() => adapter.deleteFile(node.path));
+      await this.mutate(() => verify ? adapter.deleteFile(node.path, verify) : adapter.deleteFile(node.path));
     } catch (error: unknown) {
       // A failed deletion must not swallow a later user delete. If the call
       // did reach disk, retain its receipt for a delayed vault event.
@@ -776,7 +821,6 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       throw error;
     }
     this.removeJobs(node.id);
-    return true;
   }
 
   download(nodeId: string): Promise<void> {
@@ -988,8 +1032,10 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     return result;
   }
 
-  private async writeLocalFile<T>(nodeId: string, write: () => Promise<T>): Promise<T> {
-    const pending = this.mutate(write);
+  private async writeLocalFile<T extends { receipt: WriteReceipt | null }>(
+    nodeId: string, write: () => Promise<T>,
+  ): Promise<T> {
+    const pending = write();
     this.localWrites.set(nodeId, pending);
     try { return await pending; }
     finally { this.localWrites.delete(nodeId); }
@@ -1047,7 +1093,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   private node(nodeId: string): LocalNode | null {
     if (this.removing.has(nodeId)) return null;
     const node = this.deps.nodes().get(nodeId);
-    return node?.kind === 'file' && !node.removalAttempted ? node : null;
+    return node?.kind === 'file' && !node.removalAttempted && !node.removalProtected ? node : null;
   }
 
   private async preserveDetachedPlaceholder(nodeId: string): Promise<void> {
@@ -1510,8 +1556,15 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     const owner = { path: node.path };
     this.placeholderOwners.set(node.id, owner);
     let created: boolean;
-    try { created = await this.writeLocalFile(node.id, () => this.deps.adapter.createEmptyFile(node.path)); }
-    catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
+    try {
+      ({ created } = await this.writeLocalFile(node.id, async () => {
+        const created = await this.mutate(() => this.deps.adapter.createEmptyFile(node.path));
+        const revision = this.deps.adapter.fileRevision(node.path);
+        const receipt = created && revision !== null && this.placeholderOwners.get(node.id) === owner &&
+          owner.path === node.path ? { path: node.path, revision, size: 0 } : null;
+        return { created, receipt };
+      }));
+    } catch (error: unknown) { this.placeholderOwners.delete(node.id); throw error; }
     if (created) {
       await this.saveState({ ...descriptor, status: 'placeholder' });
       if (descriptor.sha256 !== null) {
@@ -2036,13 +2089,19 @@ export class FileManager implements FileHooks, DownloadModeTarget {
         throw new DownloadChanged();
       };
       try {
-        await this.writeLocalFile(nodeId, () => this.deps.adapter.writeBinary(node.path, data!));
-        data = null; // Release the destination before allocating the verification read.
-        this.downloadBufferHeld = false;
+        const { disk } = await this.writeLocalFile(nodeId, async () => {
+          await this.mutate(() => this.deps.adapter.writeBinary(node.path, data!));
+          data = null; // Release the destination before allocating the verification read.
+          this.downloadBufferHeld = false;
+          const revision = this.deps.adapter.fileRevision(node.path);
+          const disk = await this.readWrittenFile(written, Math.max(content.size, this.maxBytes()));
+          // A matching remote descriptor alone cannot identify a replacement.
+          const receipt = disk?.path === node.path && written.valid && disk.sha256 === content.sha256 &&
+            disk.size === content.size && revision !== null && revision === this.deps.adapter.fileRevision(node.path)
+            ? { path: disk.path, revision, size: disk.size, mtime: disk.mtime } : null;
+          return { disk, receipt };
+        });
         if (this.disposed) return;
-        // Record V1 before retrying V2, but only for this exact write. A placement
-        // change alone cannot carry its identity, even to a file with identical bytes.
-        const disk = await this.readWrittenFile(written, Math.max(content.size, this.maxBytes()));
         if (!disk || this.node(nodeId)?.path !== disk.path) return await retryOccupied();
         if (disk.sha256 === content.sha256) {
           await this.recordSynced(nodeId, content, disk);

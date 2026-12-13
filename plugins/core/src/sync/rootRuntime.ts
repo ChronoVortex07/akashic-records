@@ -7,7 +7,7 @@ import type { CapabilitiesV2 } from '../client/contract';
 import { defaultClock, type Clock } from '../client/connection';
 import { effectiveMobileDownloadBytes } from '../settings';
 import { formatBytes } from '../ui/format';
-import type { VaultAdapter } from './adapter';
+import type { RemovalGuard, VaultAdapter } from './adapter';
 import type { LocalChange, LocalDirectoryListing, LocalEntry } from './adapter';
 import { AccessMonitor, listAccessRoots } from './access';
 import { exactKind } from './accessCleanup';
@@ -2183,10 +2183,10 @@ class RoutedRootAdapter implements VaultAdapter {
   writeBinary(path: string, data: Uint8Array): Promise<void> { return this.delegate.writeBinary(path, data); }
   createEmptyFile(path: string): Promise<boolean> { return this.delegate.createEmptyFile(path); }
   createTextFile(path: string, text: string): Promise<boolean> { return this.delegate.createTextFile(path, text); }
-  deleteFile(path: string): Promise<void> { return this.delegate.deleteFile(path); }
+  deleteFile(path: string, verify?: RemovalGuard): Promise<void> { return this.delegate.deleteFile(path, verify); }
   canRemoveFolder(path: string): boolean { return this.delegate.canRemoveFolder?.(path) ?? true; }
-  removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
-    return this.delegate.removePermanent(path, kind);
+  removePermanent(path: string, kind: LocalEntry['kind'], verify?: RemovalGuard): Promise<void> {
+    return this.delegate.removePermanent(path, kind, verify);
   }
   processText(path: string, fn: (current: string) => string): Promise<void> {
     return this.delegate.processText(path, fn);
@@ -2195,7 +2195,9 @@ class RoutedRootAdapter implements VaultAdapter {
   createFolderExclusive(path: string): Promise<boolean> { return this.delegate.createFolderExclusive(path); }
   rename(from: string, to: string): Promise<void> { return this.delegate.rename(from, to); }
   trash(path: string): Promise<void> { return this.delegate.trash(path); }
-  stat(path: string): Promise<{ mtime: number; size: number } | null> { return this.delegate.stat(path); }
+  stat(path: string, physical = false): Promise<{ mtime: number; size: number } | null> {
+    return this.delegate.stat(path, physical);
+  }
   onChange(listener: (change: LocalChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

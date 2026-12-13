@@ -1893,7 +1893,10 @@ describe('FileManager', () => {
         expect(await f.vault.pathExists(path)).toBe(false);
         expect(f.vault.calls.some((c) => c.method === 'trash' && c.path === path)).toBe(role === 'owner');
         expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path === path)).toBe(role !== 'owner');
-        expect(before).toHaveBeenCalledWith(FILE, role === 'owner' ? 'trash' : 'permanent');
+        if (role === 'owner') expect(before).toHaveBeenCalledWith(FILE, 'trash');
+        else expect(before).toHaveBeenCalledWith(FILE, 'permanent', {
+          revision: expect.any(Number), stat: expect.objectContaining({ size: 8 }),
+        });
         expect(await f.store.transfers()).toEqual([]);
         expect(await f.store.fileStates()).toEqual([]);
         expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
@@ -1947,6 +1950,137 @@ describe('FileManager', () => {
       expect(await f.store.nodes()).toEqual([]);
       expect(await f.store.deferred()).toEqual([]);
     } finally { f.close(); }
+  });
+
+  it.each(['same size', 'same content', 'empty placeholder', 'unindexed', 'metadata failure', 'cached hash'] as const)(
+    'protects a private replacement while fileStates is pending (%s)', async (replacement) => {
+      const f = await sharedFolderRemoval();
+      const placeholder = replacement === 'empty placeholder';
+      const original = placeholder ? '' : 'shared';
+      const occupant = replacement === 'same content' || placeholder ? original
+        : replacement === 'unindexed' ? 'private' : 'secret';
+      const hidden = replacement === 'unindexed' || replacement === 'cached hash';
+      if (hidden) f.vault.addHiddenFile(f.path, original);
+      else await f.vault.writeBinary(f.path, bytes(original));
+      if (replacement === 'cached hash') {
+        const stat = await f.vault.stat(f.path, true);
+        vi.spyOn(f.vault, 'stat').mockResolvedValue(stat);
+        const hash = await sha256Bytes(bytes(original));
+        Object.assign(f.deps, { knownDiskHash: () => hash });
+      }
+      if (placeholder) {
+        await f.store.putFileState({ nodeId: FILE, versionId: VERSION, sha256: f.nodes.get(FILE)!.syncedSha256,
+          mtime: 0, size: 6, status: 'placeholder', pinned: false, placeholderPath: f.path });
+      }
+      const loading = deferred<void>();
+      const finish = deferred<void>();
+      const states = f.store.fileStates.bind(f.store);
+      vi.spyOn(f.store, 'fileStates').mockImplementationOnce(async () => {
+        loading.resolve();
+        await finish.promise;
+        if (replacement === 'metadata failure') throw new Error('metadata unavailable');
+        return states();
+      });
+      try {
+        const removing = f.remove();
+        await loading.promise;
+        if (hidden) f.vault.addHiddenFile(f.path, occupant);
+        else await f.vault.writeBinary(f.path, bytes(occupant));
+        finish.resolve();
+        await expect.soft(removing).rejects.toThrow(replacement === 'metadata failure' ? 'metadata unavailable' : 'Unverified');
+        await expect.soft(f.replay()).rejects.toThrow('Unverified');
+        expect(f.vault.calls.filter((c) => (c.method === 'removePermanent' || c.method === 'deleteFile') &&
+          c.path === f.path)).toEqual([]);
+        expect(await f.vault.readBinary(f.path)).toEqual(bytes(occupant));
+        expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+      } finally { finish.resolve(); f.close(); }
+    });
+
+  it('protects a private replacement reaching disk during the removal checkpoint before its vault event', async () => {
+    const f = await sharedFolderRemoval();
+    f.vault.addHiddenFile(f.path, 'shared');
+    const mutate = f.store.mutate.bind(f.store);
+    vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+      await mutate(mutation);
+      if (mutation.putTreeNodes?.some((node) => node.id === FILE && node.removalAttempted)) {
+        f.vault.addHiddenFile(f.path, 'private');
+      }
+    });
+    try {
+      await expect.soft(f.remove()).rejects.toThrow('Unverified');
+      await expect.soft(f.replay()).rejects.toThrow('Unverified');
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('private'));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+    } finally { f.close(); }
+  });
+
+  it.each([
+    { placeholder: false, during: 'physical lookup' }, { placeholder: true, during: 'physical lookup' },
+    { placeholder: false, during: 'checkpoint' }, { placeholder: true, during: 'checkpoint' },
+  ])('replays a delayed vault event during the removal $during (placeholder=$placeholder)', async ({ placeholder, during }) => {
+    const f = await sharedFolderRemoval(placeholder);
+    if (!placeholder) await f.vault.writeBinary(f.path, bytes('shared'));
+    let delayed = true;
+    const emit = () => {
+      delayed = false;
+      f.vault.emit({ type: 'modify', path: f.path, kind: 'file' });
+    };
+    if (during === 'checkpoint') {
+      const mutate = f.store.mutate.bind(f.store);
+      vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+        await mutate(mutation);
+        if (delayed && mutation.putTreeNodes?.some((node) => node.id === FILE && node.removalAttempted)) emit();
+      });
+    } else {
+      const exists = f.vault.pathExists.bind(f.vault);
+      let lookups = 0;
+      vi.spyOn(f.vault, 'pathExists').mockImplementation(async (path) => {
+        const present = await exists(path);
+        if (path === f.path && ++lookups === 2) emit();
+        return present;
+      });
+    }
+    try {
+      await expect(f.remove()).rejects.toThrow('Unverified');
+      expect(delayed).toBe(false);
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes(placeholder ? '' : 'shared'));
+      expect.soft(await f.store.nodes()).toContainEqual(f.nodes.get(FILE));
+      const replayStart = f.vault.calls.length;
+      await f.replay();
+      expect(f.vault.calls.slice(replayStart).filter((c) => c.method === (placeholder ? 'deleteFile' : 'removePermanent') &&
+        c.path === f.path)).toHaveLength(1);
+      expect(await f.vault.pathExists(f.path)).toBe(false);
+      expect(await f.store.nodes()).toEqual([]);
+      expect(await f.store.deferred()).toEqual([]);
+    } finally { f.close(); }
+  });
+
+  it('protects a same-size replacement of a download finishing during removal', async () => {
+    const f = await sharedFolderRemoval();
+    const writing = deferred<void>();
+    const finish = deferred<void>();
+    const write = f.vault.writeBinary.bind(f.vault);
+    vi.spyOn(f.vault, 'writeBinary').mockImplementationOnce(async (path, data) => {
+      writing.resolve();
+      await finish.promise;
+      await write(path, data);
+      await write(path, bytes('secret'));
+    });
+    const before = f.manager.beforeRemoteRemoval.bind(f.manager);
+    vi.spyOn(f.manager, 'beforeRemoteRemoval').mockImplementation(async (...args) => {
+      finish.resolve();
+      return before(...args);
+    });
+    const downloading = f.manager.start();
+    try {
+      await writing.promise;
+      await expect.soft(f.remove()).rejects.toThrow('Unverified');
+      await downloading;
+      await expect.soft(f.replay()).rejects.toThrow('Unverified');
+      expect(f.vault.calls).not.toContainEqual({ method: 'removePermanent', path: f.path, kind: 'file' });
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('secret'));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+    } finally { finish.resolve(); await downloading; f.close(); }
   });
 
   it.each([false, true])('removes a shared download that finishes during the removal hook (delayed=%s)', async (delayed) => {

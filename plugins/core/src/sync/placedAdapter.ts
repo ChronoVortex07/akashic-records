@@ -6,6 +6,7 @@ import type {
   LocalDirectoryListing,
   LocalEntry,
   RawVaultAdapter,
+  RemovalGuard,
   VaultAdapter,
 } from './adapter';
 import type { PlacementIndex } from './placements';
@@ -110,16 +111,16 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.adapter.createTextFile(this.requiredVaultPath(path), text);
   }
 
-  deleteFile(path: string): Promise<void> {
+  deleteFile(path: string, verify?: RemovalGuard): Promise<void> {
     const vaultPath = this.requiredVaultPath(path);
-    return this.pluginDelete(vaultPath, () => this.adapter.deleteFile(vaultPath));
+    return this.pluginDelete(vaultPath, () => verify ? this.adapter.deleteFile(vaultPath, verify) : this.adapter.deleteFile(vaultPath));
   }
 
   canRemoveFolder(path: string): boolean {
     return this.placements().physicalDescendant(this.root().rootId, path, true) !== null;
   }
 
-  async removePermanent(path: string, kind: LocalEntry['kind']): Promise<void> {
+  async removePermanent(path: string, kind: LocalEntry['kind'], guard?: RemovalGuard): Promise<void> {
     if (!path) throw new Error('Cannot remove the placement folder');
     const version = this.placementVersion();
     const removalPath = () => {
@@ -139,7 +140,10 @@ export class PlacedRootAdapter implements VaultAdapter {
     };
     await this.placementSettled?.();
     verify();
-    await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, verify), false);
+    await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, (stat) => {
+      verify();
+      guard?.(stat);
+    }), false);
   }
 
   processText(path: string, fn: (current: string) => string): Promise<void> {
@@ -187,10 +191,11 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.deleteReceipts === undefined ? action() : this.deleteReceipts.perform(path, action, delayed);
   }
 
-  async stat(path: string): Promise<{ mtime: number; size: number } | null> {
+  async stat(path: string, physical = false): Promise<{ mtime: number; size: number } | null> {
     return this.readPlacement(() => {
       const vaultPath = this.visibleVaultPath(path);
-      return vaultPath === null ? Promise.resolve(null) : this.adapter.stat(vaultPath);
+      if (vaultPath === null) return Promise.resolve(null);
+      return physical ? this.adapter.stat(vaultPath, true) : this.adapter.stat(vaultPath);
     }, (stats) => stats === null);
   }
 

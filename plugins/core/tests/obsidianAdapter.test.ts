@@ -6,6 +6,7 @@ import { exactKind, sweepPlacement } from '../src/sync/accessCleanup';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
+import { removeSyncedEntries } from '../src/sync/tree';
 import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -238,6 +239,27 @@ describe('ObsidianVaultAdapter', () => {
     expect(vault.getAbstractFileByPath('Placeholder.bin')).toBeNull();
     expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
   });
+
+  it.each(['event', 'replacement', 'stat failure'] as const)(
+    'vetoes a stale shared removal before Vault.delete (%s)', async (change) => {
+      const { adapter, vault, raw } = deletionFixture();
+      const file = await vault.create('Note.md', 'shared');
+      const node = { id: '1'.repeat(32), parentId: null, name: file.path, path: file.path, kind: 'note' as const,
+        revision: 1, mtime: 1, size: 6, syncedSha256: null };
+      let size = node.size;
+      raw.stat.mockImplementation(async () => ({ type: 'file' as const, size, mtime: 1 }));
+      const states: string[] = [];
+      await expect(removeSyncedEntries(adapter, [node], 'permanent', undefined, undefined, async (_, state) => {
+        states.push(state);
+        if (state !== 'attempt') return;
+        if (change === 'event') adapter.changed(file.path);
+        else if (change === 'replacement') size++;
+        else raw.stat.mockRejectedValueOnce(new Error('stat unavailable'));
+      })).rejects.toThrow();
+      expect(vault.delete).not.toHaveBeenCalled();
+      expect(vault.getAbstractFileByPath(file.path)).toBe(file);
+      expect(states).toEqual(['attempt', change === 'replacement' ? 'protect' : 'retry']);
+    });
 
   it('requires a loaded TFile before sealing a physically empty placeholder', async () => {
     const { adapter, vault } = makeAdapter();

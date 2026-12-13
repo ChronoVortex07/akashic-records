@@ -12,6 +12,12 @@ export interface LocalDirectoryListing {
   folders: string[];
 }
 
+/** Synchronous veto at the physical mutation, after any adapter-side disk checks. */
+export type RemovalGuard = (stat: { size: number; mtime: number } | null) => void;
+
+/** Only raised before the physical delete has been issued. */
+export class RemovalNotStarted extends Error {}
+
 export type LocalChange =
   | { type: 'create' | 'modify'; path: string; kind: LocalEntry['kind'] }
   /** Only the physical adapter can identify an echo of its verified removal. */
@@ -41,11 +47,11 @@ export interface VaultAdapter {
   /** Creates a zero-byte file only when the exact path is unoccupied. */
   createEmptyFile(path: string): Promise<boolean>;
   /** Permanently deletes a file. Reserved for plugin-created empty placeholders. */
-  deleteFile(path: string): Promise<void>;
+  deleteFile(path: string, verify?: RemovalGuard): Promise<void>;
   /** False when a filtered listing hides a protected placement or local boundary. */
   canRemoveFolder?(path: string): boolean;
   /** Removes one verified file or physically empty folder, never its descendants. */
-  removePermanent(path: string, kind: 'file' | 'folder'): Promise<void>;
+  removePermanent(path: string, kind: 'file' | 'folder', verify?: RemovalGuard): Promise<void>;
   /** Atomically replaces an existing file from its current text. */
   processText(path: string, fn: (current: string) => string): Promise<void>;
   createFolder(path: string): Promise<void>;
@@ -53,20 +59,18 @@ export interface VaultAdapter {
   createFolderExclusive(path: string): Promise<boolean>;
   rename(from: string, to: string): Promise<void>;
   trash(path: string): Promise<void>;
-  stat(path: string): Promise<{ mtime: number; size: number } | null>;
+  /** Physical file metadata includes entries missing from the loaded index. */
+  stat(path: string, physical?: boolean): Promise<{ mtime: number; size: number } | null>;
   /** Registers directly with the vault; the returned function offrefs every registration. */
   onChange(cb: (change: LocalChange) => void): () => void;
 }
 
 /** The physical adapter can recheck placement ownership after its asynchronous disk checks. */
 export interface RawVaultAdapter extends VaultAdapter {
-  /** Cleanup must size a source on disk even when the loaded index is stale. */
-  stat(path: string, physical?: boolean): Promise<{ mtime: number; size: number } | null>;
   /** Exact physical kind, including occupants absent from the loaded-file index. */
   placementKind(path: string): Promise<LocalEntry['kind'] | null>;
   /** For a new claim, require the exact object returned by exclusive creation. */
   folderCreatedAt?(path: string, claim?: boolean): Promise<number | null>;
-  removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void>;
 }
 
 /** Prove each validated component against its parent, including non-syncable raw names. */

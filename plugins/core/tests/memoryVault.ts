@@ -3,6 +3,7 @@ import {
   type LocalDirectoryListing,
   type LocalEntry,
   type RawVaultAdapter,
+  type RemovalGuard,
   removalSegments,
 } from '../src/sync/adapter';
 
@@ -186,21 +187,22 @@ export class MemoryVault implements RawVaultAdapter {
     return true;
   }
 
-  async deleteFile(path: string): Promise<void> {
+  async deleteFile(path: string, verify?: RemovalGuard): Promise<void> {
     this.calls.push({ method: 'deleteFile', path });
     const existing = this.entries.get(path);
     if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
+    verify?.(existing);
     this.entries.delete(path);
     this.emit({ type: 'delete', path, kind: 'file' });
   }
 
-  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void> {
+  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: RemovalGuard): Promise<void> {
     this.calls.push({ method: 'removePermanent', path, kind });
     removalSegments(path, this.configDir);
     const entry = this.entries.get(path) ?? this.hiddenEntries.get(path);
     if (!entry) return;
     if (entry.kind !== kind) throw new Error(`Expected a ${kind} at vault path: ${path}`);
-    verifyPlacement?.();
+    verifyPlacement?.(entry);
     if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
       .some((child) => child.startsWith(`${path}/`))) throw new Error(`Folder is not empty: ${path}`);
     if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind, permanentDeleteEcho: true });
