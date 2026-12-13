@@ -1,43 +1,23 @@
 // Whole-vault sharing against the real knowledge-api and sync-server containers.
 // The setup provisions and approves its member account when needed, so this file is standalone.
-import { readFileSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
-
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import { newId, TEXT_KEY } from '@akashic-records/sync-shared';
 import { IDBFactory } from 'fake-indexeddb';
 import * as Y from 'yjs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { SignInFlow } from '../../src/account/signin';
-import { SessionManager } from '../../src/account/session';
-import {
-  API_VERSION_HEADER,
-  CLIENT_API_VERSION,
-  type CapabilitiesV2,
-} from '../../src/client/contract';
+import { API_VERSION_HEADER, CLIENT_API_VERSION } from '../../src/client/contract';
 import { inventoryLocalNotes, planBinding } from '../../src/sync/binding';
-import { SyncApi } from '../../src/sync/api';
+import type { SyncApi } from '../../src/sync/api';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
 import { migrateLegacyBinding, openRegistry, type Registry } from '../../src/sync/registry';
 import { openLocalStore, type Binding, type LocalStore } from '../../src/sync/store';
 import { MemoryVault } from '../memoryVault';
-import {
-  BrowserSession,
-  MemorySecrets,
-  csrfFrom,
-  emailCode,
-  extract,
-  fetchTransport,
-  locationOf,
-  mailFiles,
-  nodeClock,
-} from './support';
+import { deferred } from '../helpers';
+import { accessNotices, ensureActiveMember, persistedText, signInDevice, waitFor as poll, type SignedInDevice } from './support';
 
 const URL_ = process.env.KAPI_E2E_URL;
-const INTERNAL_SOCKET = process.env.KAPI_E2E_INTERNAL_SOCKET;
-const INTERNAL_SECRET_FILE = process.env.KAPI_E2E_INTERNAL_SECRET_FILE;
 const OWNER_EMAIL = 'e2e-owner@example.com';
 const FRIEND_EMAIL = 'e2e-member@example.com';
 const UNKNOWN_EMAIL = 'sharing-unknown@example.com';
@@ -62,16 +42,14 @@ const OWN_MARKERS = [
 const TEST_TIMEOUT = 45_000;
 const INVITE_SCENARIO = 'invite responses match and the friend accepts into an empty vault';
 const CONVERGENCE_SCENARIO = "concurrent edits converge and the owner's cursor label uses the friend's display name";
-const DOWNGRADE_SCENARIO = 'downgrade mid-edit discards the late edit and reconnects read-only';
-const REMOVAL_SCENARIO = "removal closes the friend's shared-vault connections within five seconds and permanently removes shared files";
+const DOWNGRADE_SCENARIO = 'downgrade mid-edit discards the late edit, announces once and reconnects read-only';
+const REMOVAL_SCENARIO = 'removal closes shared connections within five seconds and permanently deletes tracked files';
 const OWN_VAULT_SCENARIO = "the friend's own vault keeps syncing throughout shared-vault kicks";
 const KICK_BOUND_MS = 5_000;
 
-interface SignedInDevice {
-  sessions: SessionManager;
-  api: SyncApi;
-  capabilities: CapabilitiesV2;
-}
+// Keep the original sharing suite's 10-second default.
+const waitFor = (check: () => boolean | Promise<boolean>, message: string, timeout = 10_000) =>
+  poll(check, message, timeout);
 
 interface SocketRecord<T> {
   socket: T;
@@ -110,7 +88,7 @@ let installSequence = 0x100;
 beforeAll(async () => {
   if (URL_ === undefined) return;
   Object.assign(globalThis, { window: globalThis });
-  await ensureActiveMember();
+  await ensureActiveMember(OWNER_EMAIL, FRIEND_EMAIL);
   owner = await signIn(OWNER_EMAIL, 'E2E Sharing Owner');
   friend = await signIn(FRIEND_EMAIL, 'E2E Sharing Friend');
 
@@ -136,6 +114,8 @@ beforeAll(async () => {
   await waitFor(() => openRawSockets(friendOwn).length === 1, 'friend own-vault document socket did not open');
   friendOwnSocket = openRawSockets(friendOwn)[0]!;
 }, TEST_TIMEOUT);
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 afterAll(async () => {
   for (const release of releases.splice(0).reverse()) release();
@@ -240,6 +220,8 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 
   it(DOWNGRADE_SCENARIO, async () => {
+    const messages = accessNotices(friendShared.engine.runtime(sharedVaultId)!.accessMonitor!);
+    const start = messages.length;
     const kickedConnections = openConnections(friendShared);
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
@@ -255,8 +237,8 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     // Every pass the friend's plugin obtains after the role change (its reconnect uses one).
     const originalIssuePasses = friend.api.issuePasses.bind(friend.api);
     const issuedAfterChange: Array<{ node_id: string; pass: string; mode: string }> = [];
-    friend.api.issuePasses = async (nodeIds) => {
-      const response = await originalIssuePasses(nodeIds);
+    friend.api.issuePasses = async (...args) => {
+      const response = await originalIssuePasses(...args);
       issuedAfterChange.push(...response.passes);
       return response;
     };
@@ -301,6 +283,10 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(await friendShared.vault.pathExists('Unsynced changes')).toBe(false);
     expect(await friendShared.vault.readText(SHARED_PATH)).toBe(sharedAcceptedText);
 
+    expect(messages.slice(start)).toEqual([
+      `${SHARED_VAULT_NAME} is now view-only for you · 1 unsent changes discarded`,
+    ]);
+
     // Reconnected read-only: the pass the plugin's reconnect used is a read pass, and a write
     // transmitted on a connection admitted with that exact pass is refused by the sync server,
     // while an owner edit made afterwards is applied, persisted and relayed to that connection.
@@ -319,18 +305,31 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
 
+    const messages = accessNotices(friendShared.engine.runtime(sharedVaultId)!.accessMonitor!);
     const requestSentAt = performance.now();
     await owner.api.removePerson(sharedVaultId, friend.capabilities.auth.user.id);
     const responseAt = performance.now();
     await assertConnectionsClosedWithin(kickedConnections, requestSentAt, responseAt, 'removal');
-    await waitFor(() => friendShared.engine.getStatus().state === 'off',
+    await waitFor(() => friendShared.engine.rootRecord(sharedVaultId) === null,
       'removed shared binding did not finish access-loss cleanup');
     await friendShared.engine.accessSettled;
 
     expect(await friendShared.vault.stat(SHARED_PATH)).toBeNull();
+    expect(await friendShared.vault.pathExists('Unsynced changes')).toBe(false);
     expect(friendShared.vault.calls.filter((call) => call.method === 'trash')).toEqual([]);
     expect(friendShared.vault.calls).toContainEqual({ method: 'removePermanent', path: SHARED_PATH, kind: 'file' });
     expect(await friendShared.vault.list()).toEqual([]);
+    expect((await friendShared.registry.roots()).some(({ rootId }) => rootId === sharedVaultId)).toBe(false);
+    expect(await friendShared.store.getBinding()).toBeNull();
+    expect(await friendShared.store.getPendingBinding()).toBeNull();
+    expect(await friendShared.store.nodes()).toEqual([]);
+    expect(await friendShared.store.updates(sharedNoteId)).toEqual([]);
+    expect(await friendShared.store.noteUploads()).toEqual([]);
+    expect(friendShared.engine.getStatus().lastError).toContain('Unverified cleanup placement');
+    expect(await persistedText(sharedNoteId)).toBe(sharedAcceptedText);
+    expect(docText(requireDoc(ownerShared, sharedNoteId))).toBe(sharedAcceptedText);
+    expect(sharedAcceptedText).not.toContain(LATE_EDIT);
+    expect(messages).toEqual([`E2E Owner stopped sharing ${SHARED_VAULT_NAME} with you`]);
     expect((await friend.api.listVaults({ includeShared: true })).vaults
       .some(({ id }) => id === sharedVaultId)).toBe(false);
     expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
@@ -348,86 +347,8 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
   }, TEST_TIMEOUT);
 });
 
-async function ensureActiveMember(): Promise<void> {
-  const memberSignIn = await webEmailSignIn(FRIEND_EMAIL);
-  const memberDestination = locationOf(memberSignIn.response);
-  if (memberDestination === '/account') return;
-  if (memberDestination !== '/auth/waiting') {
-    throw new Error(`Member provisioning redirected to ${memberDestination}`);
-  }
-
-  const ownerSignIn = await webEmailSignIn(OWNER_EMAIL);
-  if (locationOf(ownerSignIn.response) !== '/account') {
-    throw new Error('Owner web sign-in did not reach the account page');
-  }
-  const admin = await ownerSignIn.browser.get('/admin');
-  if (admin.status !== 200) throw new Error(`Admin requests page returned ${admin.status}`);
-  const adminHtml = await admin.text();
-  const memberOffset = adminHtml.indexOf(FRIEND_EMAIL);
-  if (memberOffset < 0) throw new Error('Pending member was not listed for approval');
-  const memberBlockEnd = adminHtml.indexOf('</li>', memberOffset);
-  if (memberBlockEnd < 0) throw new Error('Pending member approval row was malformed');
-  const approvalPath = extract(
-    adminHtml.slice(memberOffset, memberBlockEnd),
-    /action="(\/admin\/requests\/[A-Za-z0-9_-]+\/approve)"/,
-    'member approval action',
-  );
-  const approved = await ownerSignIn.browser.postForm(approvalPath, { csrf: csrfFrom(adminHtml) });
-  if (approved.status !== 303 || locationOf(approved) !== '/admin') {
-    throw new Error(`Member approval returned ${approved.status}`);
-  }
-}
-
-async function webEmailSignIn(address: string): Promise<{
-  browser: BrowserSession;
-  response: Response;
-}> {
-  const browser = new BrowserSession();
-  const start = await browser.get('/auth/start?client=web');
-  if (start.status !== 200) throw new Error(`Web sign-in start returned ${start.status}`);
-  const before = mailFiles();
-  const requested = await browser.postForm('/auth/email', {
-    csrf: csrfFrom(await start.text()),
-    email: address,
-  });
-  if (requested.status !== 303) throw new Error(`Web email request returned ${requested.status}`);
-  const form = await browser.get(locationOf(requested));
-  if (form.status !== 200) throw new Error(`Web email form returned ${form.status}`);
-  const response = await browser.postForm('/auth/email/verify', {
-    csrf: csrfFrom(await form.text()),
-    code: await emailCode(address, before),
-  });
-  if (response.status !== 303) throw new Error(`Web email verification returned ${response.status}`);
-  return { browser, response };
-}
-
-async function signIn(address: string, deviceName: string): Promise<SignedInDevice> {
-  if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
-  const installId = (installSequence++).toString(16).padStart(16, '0');
-  const secrets = new MemorySecrets();
-  const sessions = new SessionManager(fetchTransport, secrets, installId, nodeClock);
-  const flow = new SignInFlow(sessions, secrets, installId, nodeClock);
-  const startUrl = await flow.begin(URL_, deviceName, 'linux');
-  if (startUrl === null) throw new Error('SignInFlow did not return the browser URL');
-  const browser = new BrowserSession();
-  const start = await browser.get(startUrl);
-  const before = mailFiles();
-  const requested = await browser.postForm('/auth/email', {
-    csrf: csrfFrom(await start.text()),
-    email: address,
-  });
-  const form = await browser.get(locationOf(requested));
-  const verified = await browser.postForm('/auth/email/verify', {
-    csrf: csrfFrom(await form.text()),
-    code: await emailCode(address, before),
-  });
-  expect(locationOf(verified)).toBe('/auth/done');
-  const done = await browser.get(locationOf(verified));
-  const code = extract(await done.text(), /<p class="code">([0-9A-Z]{5}-[0-9A-Z]{5})<\/p>/, 'fallback code');
-  await expect(flow.completeFromTypedCode(code)).resolves.toMatchObject({ kind: 'signed_in' });
-  flow.dispose();
-  const api = new SyncApi(fetchTransport, sessions, URL_, 5_000);
-  return { sessions, api, capabilities: await api.capabilities() };
+function signIn(address: string, deviceName: string) {
+  return signInDevice(address, deviceName, (installSequence++).toString(16).padStart(16, '0'));
 }
 
 function ownedBinding(auth: SignedInDevice, vaultId: string, vaultName: string): Binding {
@@ -646,60 +567,4 @@ async function appendOwn(marker: string): Promise<void> {
   await waitFor(async () => await persistedText(ownNoteId) === ownExpectedText,
     'friend own-vault edit did not reach Python persistence');
   expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
-}
-
-async function persistedText(nodeId: string): Promise<string> {
-  if (INTERNAL_SOCKET === undefined || INTERNAL_SECRET_FILE === undefined) {
-    throw new Error('Python persistence socket credentials are required');
-  }
-  const authorization = `Bearer ${readFileSync(INTERNAL_SECRET_FILE).toString('hex')}`;
-  const state = await new Promise<Buffer>((resolve, reject) => {
-    const request = httpRequest({
-      socketPath: INTERNAL_SOCKET,
-      method: 'POST',
-      path: `/internal/documents/${encodeURIComponent(nodeId)}/load`,
-      headers: { Authorization: authorization, Connection: 'close' },
-    }, (response) => {
-      const chunks: Buffer[] = [];
-      response.on('data', (chunk: Buffer) => chunks.push(chunk));
-      response.on('end', () => {
-        if (response.statusCode !== 200) {
-          reject(new Error(`Python document load returned ${response.statusCode ?? 'no status'}`));
-          return;
-        }
-        resolve(Buffer.concat(chunks));
-      });
-    });
-    request.on('error', reject);
-    request.end();
-  });
-  const document = new Y.Doc();
-  try {
-    Y.applyUpdate(document, state);
-    return docText(document);
-  } finally {
-    document.destroy();
-  }
-}
-
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  message: string,
-  timeout = 10_000,
-): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (!await check()) {
-    if (Date.now() >= deadline) throw new Error(message);
-    await delay(20);
-  }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

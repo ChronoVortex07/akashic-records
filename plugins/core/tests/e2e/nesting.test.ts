@@ -1,9 +1,9 @@
-// Sharing part of an Akashic folder on three devices — owner devices A and B and a second
-// account C — through the real API and relay, including the 0.6-client refusal. Run only
+// Sharing part of an Akashic folder on owner devices A and B and recipient devices C
+// and D — through the real API and relay, including the 0.6-client refusal. Run only
 // through scripts/e2e.sh; the ordinary unit suite has no KAPI_E2E_URL.
 //
-// Budgets (a suite-position flake is a budget): each account signs in once and every scenario
-// reuses the same three device sessions and engines (the owner email allows 3 codes per 15 min);
+// Budgets (a suite-position flake is a budget): provisioning and two sign-ins per account
+// fit the three-code limit per 15 minutes. D restarts with the same session and IndexedDB;
 // each engine keeps one storage reader (60 reads/min per session), and every poll below waits at
 // least 20 ms between local checks and 250 ms between server reads.
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
@@ -15,7 +15,7 @@ import type * as Y from 'yjs';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { CLIENT_REVISION_HEADER } from '../../src/client/contract';
-import type { HttpTransport } from '../../src/client/transport';
+import { NetworkError, type HttpTransport } from '../../src/client/transport';
 import { AccountSync } from '../../src/sync/accountSync';
 import { SyncApi } from '../../src/sync/api';
 import { embeddedCompanions, groupFolderName, noteBasename } from '../../src/sync/companions';
@@ -28,8 +28,8 @@ import { RootActions, type ShareTarget } from '../../src/sync/rootActions';
 import { openLocalStore, type LocalStore } from '../../src/sync/store';
 import { deferred } from '../helpers';
 import { MemoryVault } from '../memoryVault';
-import { Notice } from '../stubs/obsidian';
 import {
+  accessNotices,
   ensureActiveMember,
   fetchTransport,
   persistedText,
@@ -71,6 +71,15 @@ const EMBED_TEXT = `AR_NEST_EMBED_TEXT_ebfc ![[${EMBED_IMAGE}]]`;
 const DELETED = 'ARNestDeleted-fd0e';
 const DELETED_NOTE = 'ARNestDeletedNote-0f1a.md';
 const DELETED_TEXT = 'AR_NEST_DELETED_TEXT_1b2c';
+const LEAVE = 'ARLeave-3d4e';
+const OFFLINE = 'AROffline-4e5f';
+const OTHER_DEVICE = 'AROtherDevice-5f60';
+const PENDING_NOTE = 'ARPending-6071.md';
+const PENDING_FILE = 'ARPending-7182.bin';
+const PENDING_TEXT = 'AR_PENDING_BASE_8293';
+const LEAVE_EDIT = 'AR_LEAVE_EDIT_93a4';
+const OFFLINE_EDIT = 'AR_OFFLINE_EDIT_a4b5';
+const LEAVE_BYTES = patternedBytes(32 * 1024, 93);
 const SHARED_BYTES = patternedBytes(96 * 1024, 41);
 const IMAGE_BYTES = patternedBytes(12 * 1024, 59);
 
@@ -91,6 +100,8 @@ interface FeedSocketRecord {
 }
 
 interface Runtime {
+  id: string;
+  idb: IDBFactory;
   label: string;
   auth: SignedInDevice;
   vault: MemoryVault;
@@ -102,7 +113,7 @@ interface Runtime {
   stores: LocalStore[];
   feedSockets: FeedSocketRecord[];
   docSockets: DocSocketRecord[];
-  hooks: { adoption?: (step: string) => Promise<void> };
+  hooks: { adoption?: (step: string) => Promise<void>; progress?: (message: string) => void };
   /** Every adoption step this engine reached, in order (diagnostics only). */
   steps: string[];
 }
@@ -110,6 +121,10 @@ interface Runtime {
 let deviceA: SignedInDevice;
 let deviceB: SignedInDevice;
 let deviceC: SignedInDevice;
+let deviceD: SignedInDevice;
+let transportC: HttpTransport = fetchTransport;
+let transportD: HttpTransport = fetchTransport;
+const extraRoots: string[] = [];
 let a: Runtime;
 let b: Runtime;
 let c: Runtime;
@@ -132,7 +147,10 @@ beforeAll(async () => {
   await ensureActiveMember(OWNER_EMAIL, FRIEND_EMAIL);
   deviceA = await signInDevice(OWNER_EMAIL, 'E2E Nesting Device A', installId());
   deviceB = await signInDevice(OWNER_EMAIL, 'E2E Nesting Device B', installId());
-  deviceC = await signInDevice(FRIEND_EMAIL, 'E2E Nesting Friend C', installId());
+  deviceC = await signInDevice(FRIEND_EMAIL, 'E2E Nesting Friend C', installId(), (req) => transportC(req));
+  deviceD = await signInDevice(FRIEND_EMAIL, 'E2E Nesting Friend D', installId(), (req) => transportD(req));
+  expect(deviceD.capabilities.auth.user.id).toBe(deviceC.capabilities.auth.user.id);
+  expect(deviceD.capabilities.auth.device_session_id).not.toBe(deviceC.capabilities.auth.device_session_id);
   a = await createRuntime('A', deviceA);
   b = await createRuntime('B', deviceB);
   c = await createRuntime('C', deviceC);
@@ -163,6 +181,8 @@ beforeAll(async () => {
 }, 180_000);
 
 afterEach(() => {
+  transportC = transportD = fetchTransport;
+  if (c) c.hooks.progress = undefined;
   vi.restoreAllMocks();
 });
 
@@ -171,12 +191,14 @@ afterAll(async () => {
   if (outerId !== '' && deviceA !== undefined) {
     if ((await deviceA.api.listRoots()).some(({ id }) => id === outerId)) await deviceA.api.trashRoot(outerId);
   }
+  for (const id of extraRoots) await deviceA.api.trashRoot(id);
   deviceA?.sessions.dispose();
   deviceB?.sessions.dispose();
   deviceC?.sessions.dispose();
+  deviceD?.sessions.dispose();
 }, TEST_TIMEOUT);
 
-describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devices', () => {
+describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four devices', () => {
   it('share a sub-folder: B hands it over with zero transfers', async () => {
     const before = await deviceA.api.getTree(outerId);
     const folder = nodeAt(before.nodes, SHARED);
@@ -241,6 +263,9 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
       'owner and friend edits did not converge');
     await waitFor(async () => await persistedText(noteId) === sharedText, 'converged text was not persisted',
       15_000, SERVER_POLL_MS);
+    // Obsidian saves an open editor's converged text before closing it.
+    await c.vault.writeText(`${placed}/${SHARED_NOTE}`, sharedText);
+    c.vault.emit({ type: 'modify', path: `${placed}/${SHARED_NOTE}`, kind: 'file' });
     a.engine.detach(noteId);
     c.engine.detach(noteId);
   }, TEST_TIMEOUT);
@@ -248,17 +273,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
   it('typing on B across the split lands in the nested root', async () => {
     const path = `${OUTER}/${TYPING}/${TYPED_NOTE}`;
     const noteId = await nodeIdIn(outerId, `${TYPING}/${TYPED_NOTE}`);
-    const { dom, restore: restoreDom } = installDom();
-    const { EditorState } = await import('@codemirror/state');
-    const { EditorView } = await import('@codemirror/view');
-    const { syncEditorExtension } = await import('../../src/sync/editor');
-    const view = new EditorView({
-      parent: dom.document.body as unknown as HTMLElement,
-      state: EditorState.create({ doc: await b.vault.readText(path), extensions: [
-        editorInfoField.init(() => ({ file: { path } }) as never),
-        syncEditorExtension(b.engine),
-      ] }),
-    });
+    const { view, close } = await openEditor(b, path);
     const type = (marker: string) => {
       view.dispatch({ changes: { from: view.state.doc.length, insert: ` ${marker}` } });
       typedText = `${typedText} ${marker}`;
@@ -302,9 +317,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
       expect((await deviceA.api.getTree(typingId)).nodes.map(({ id }) => id)).toEqual([noteId]);
       expect(await filesUnder(b.vault, `${OUTER}/${TYPING}`)).toEqual([path]);
     } finally {
-      view.destroy();
-      await dom.happyDOM.close();
-      restoreDom();
+      await close();
     }
   }, TEST_TIMEOUT);
 
@@ -375,9 +388,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     const inheritedNote = await nodeIdIn(typingId, TYPED_NOTE);
     const inheritedText = await persistedText(inheritedNote);
     await waitForRootFile(c, typingId, `${outerPath}/${TYPING}/${TYPED_NOTE}`, inheritedText);
-    // A live attach stands in for an open editor, so that note's disk copy is Obsidian's to save.
-    await waitFor(async () => await c.vault.stat(`${outerPath}/${SHARED}/${SHARED_NOTE}`) !== null,
-      'the sub-folder did not move to its mount on C');
+    await waitForRootFile(c, sharedId, `${outerPath}/${SHARED}/${SHARED_NOTE}`, sharedText);
     expect(await c.vault.stat(`Shared with me/${OWNER_NAME} · ${SHARED}`)).toBeNull();
 
     const directNote = await nodeIdIn(sharedId, SHARED_NOTE);
@@ -398,24 +409,75 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
       'C was not view-only on the nested root it reaches through the outer folder');
 
     // C's own editor grant on the first sub-folder is untouched by the outer folder's change.
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await c.account.catchUp();
+    await c.engine.accessSettled;
+    await c.engine.rootsSettled();
     expect(revokedSince(c, feedReceived)).not.toContain(sharedId);
     expect(documentClosedSince(c, directNote, requestSentAt)).toBe(false);
     expect(c.engine.isReadOnly(`${outerPath}/${SHARED}/${SHARED_NOTE}`)).toBe(false);
     c.engine.detach(inheritedNote);
     c.engine.detach(directNote);
+  }, TEST_TIMEOUT);
 
-    // Leaving the outer folder keeps the directly granted sub-folder, re-placed under Shared with me.
+  it('failed relocation keeps the directly granted sub-folder until retry', async () => {
+    const outerPath = `Shared with me/${OWNER_NAME} · ${OUTER}`;
+    const original = `${outerPath}/${SHARED}`;
     const standalone = `Shared with me/${OWNER_NAME} · ${SHARED}`;
-    await deviceA.api.removePerson(outerId, deviceC.capabilities.auth.user.id);
+    expect(await c.vault.readText(`${original}/${SHARED_NOTE}`)).toBe(sharedText);
+    expect(equalBytes(await c.vault.readBinary(`${original}/${SHARED_FILE}`), SHARED_BYTES)).toBe(true);
+    // Fail selection before the move is reserved. A failure *after* reservation
+    // permanently protects both ambiguous paths (T11-E). Hold the retry at rename.
+    const available = c.engine.placementAvailable.bind(c.engine);
+    let failed = false;
+    vi.spyOn(c.engine, 'placementAvailable').mockImplementation(async (path, id) => {
+      if (!failed && id === sharedId && path === standalone) {
+        failed = true;
+        throw new Error('Survivor destination unavailable');
+      }
+      return available(path, id);
+    });
+    const swept = deferred<void>(), retry = deferred<void>(), release = deferred<void>();
+    const sweep = c.engine.relocateAndSweep.bind(c.engine);
+    vi.spyOn(c.engine, 'relocateAndSweep').mockImplementation(async (...args) => {
+      const result = await sweep(...args);
+      if (failed) swept.resolve();
+      return result;
+    });
+    const rename = c.vault.rename.bind(c.vault);
+    vi.spyOn(c.vault, 'rename').mockImplementation(async (from, to) => {
+      if (from === original && to === standalone) {
+        retry.resolve();
+        await release.promise;
+      }
+      await rename(from, to);
+    });
+    try {
+      await deviceA.api.removePerson(outerId, deviceC.capabilities.auth.user.id);
+      await within(swept.promise, 15_000, 'C did not sweep after the failed move');
+      expect(await c.vault.pathExists(`${original}/${SHARED_NOTE}`)).toBe(true);
+      expect(await c.vault.pathExists(`${original}/${SHARED_FILE}`)).toBe(true);
+      await within(retry.promise, 15_000, 'C did not retry the survivor move');
+      expect(failed).toBe(true);
+      expect(c.engine.rootRecord(sharedId)?.path).toBe(original);
+      expect(await c.vault.readText(`${original}/${SHARED_NOTE}`)).toBe(sharedText);
+      expect(equalBytes(await c.vault.readBinary(`${original}/${SHARED_FILE}`), SHARED_BYTES)).toBe(true);
+      const pending = (await c.registry.pendingCleanups()).find((intent) => intent.leadRootId === outerId);
+      expect(pending?.moves).toContainEqual({ rootId: sharedId, from: original, to: standalone });
+      expect(pending!.cleared).not.toContain(outerId);
+    } finally {
+      release.resolve();
+    }
     await waitFor(() => c.engine.rootRecord(outerId) === null && c.engine.rootRecord(typingId) === null
       && c.engine.rootRecord(renamingId) === null, 'C kept roots it lost with the outer folder', 30_000);
     await waitFor(() => c.engine.rootRecord(sharedId)?.path === standalone
       && c.engine.rootRecord(sharedId)?.mount === undefined, 'the sub-folder was not re-placed under Shared with me');
     await waitFor(async () => await c.vault.stat(`${standalone}/${SHARED_NOTE}`) !== null
       && await c.vault.stat(`${standalone}/${SHARED_FILE}`) !== null, "the sub-folder's files did not survive on C");
-    await waitFor(async () => (await filesUnder(c.vault, outerPath)).length === 0,
-      "the outer folder's files stayed on C's disk");
+    await c.engine.accessSettled;
+    expect(await c.vault.readText(`${standalone}/${SHARED_NOTE}`)).toBe(sharedText);
+    expect(equalBytes(await c.vault.readBinary(`${standalone}/${SHARED_FILE}`), SHARED_BYTES)).toBe(true);
+    expect(await c.vault.pathExists(outerPath)).toBe(false);
+    expect(await c.registry.pendingCleanups()).toEqual([]);
   }, TEST_TIMEOUT);
 
   it("removing C from the sub-folder closes C's connections within 5 s", async () => {
@@ -428,7 +490,7 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     await waitFor(() => subscribed(c, sharedId), 'C is not subscribed to the sub-folder');
     const feedReceived = c.feedSockets.map(({ received }) => received.length);
     const notice = `${OWNER_NAME} stopped sharing ${SHARED} with you`;
-    const notices = noticeCount(notice);
+    const messages = accessNotices(c.engine);
 
     const requestSentAt = performance.now();
     await deviceA.api.removePerson(sharedId, deviceC.capabilities.auth.user.id);
@@ -437,10 +499,11 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
 
     await waitFor(() => c.engine.rootRecord(sharedId) === null, 'C still holds the sub-folder');
     await waitFor(async () => await c.vault.stat(path) === null, "the sub-folder's files stayed on C's disk");
-    expect(c.vault.calls.some((call) => call.method === 'trash'
-      && (call.path === path || path.startsWith(`${call.path}/`)))).toBe(true);
+    await c.engine.accessSettled;
+    await expectGone(c, standalone);
+    expect(await c.vault.pathExists('Shared with me')).toBe(false);
     expect((await deviceC.api.listRoots()).some(({ id }) => id === sharedId)).toBe(false);
-    expect(noticeCount(notice) - notices).toBe(1);
+    expect(messages).toEqual([notice]);
     // The owner's devices keep the sub-folder.
     expect(a.engine.rootForPath(`${OUTER}/${SHARED}/${SHARED_NOTE}`)?.rootId).toBe(sharedId);
   }, TEST_TIMEOUT);
@@ -498,8 +561,12 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     const placed = `Shared with me/${OWNER_NAME} · ${DELETED}`;
     await waitForRootFile(c, deletedId, `${placed}/${DELETED_NOTE}`, DELETED_TEXT);
     await waitForMounted(a, deletedId, outerId, `${OUTER}/${DELETED}`);
+    const noteId = await nodeIdIn(deletedId, DELETED_NOTE);
+    const store = c.engine.runtime(deletedId)!.store;
+    expect((await store.updates(noteId)).length).toBeGreaterThan(0);
+    expect(await store.noteUploads()).toEqual([]);
     const notice = `${OWNER_NAME} stopped sharing ${DELETED} with you`;
-    const notices = noticeCount(notice);
+    const messages = accessNotices(c.engine);
 
     const folder = `${OUTER}/${DELETED}`;
     const entries = (await a.vault.list()).filter(({ path }) => path === folder || path.startsWith(`${folder}/`))
@@ -510,7 +577,9 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     await waitFor(() => c.engine.rootRecord(deletedId) === null, 'C still holds the deleted sub-folder', 30_000);
     await waitFor(async () => await c.vault.stat(`${placed}/${DELETED_NOTE}`) === null,
       "the deleted sub-folder's files stayed on C's disk");
-    const afterDelete = noticeCount(notice) - notices;
+    await c.engine.accessSettled;
+    await expectGone(c, placed);
+    expect(messages).toEqual([notice]);
     const trash = await deviceA.api.listTrash(outerId);
     const entry = trash.entries.find(({ name }) => name === DELETED);
     expect(entry).toBeDefined();
@@ -521,20 +590,15 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     expect(restored.results).toMatchObject([{ op_id: operation.op_id, status: 'ok' }]);
 
     await waitFor(() => c.engine.rootRecord(deletedId) !== null, 'the restored sub-folder did not return to C', 30_000);
-    // 3A keeps C's cached note in the old folder's rescue folder, so the return may keep both names.
     const restoredPath = c.engine.rootRecord(deletedId)!.path;
-    expect([placed, `${placed} (2)`]).toContain(restoredPath);
+    expect(restoredPath).toBe(placed);
     await waitForRootFile(c, deletedId, `${restoredPath}/${DELETED_NOTE}`, DELETED_TEXT);
     await waitForMounted(a, deletedId, outerId, folder, TEST_TIMEOUT);
     await waitForRootFile(a, deletedId, `${folder}/${DELETED_NOTE}`, DELETED_TEXT);
-    // Notices are process-wide; each device's removal records how many notices it raised.
-    const removals = [a, b, c].flatMap((runtime) => runtime.steps
-      .filter((step) => step.startsWith(`stopRoot removed ${deletedId.slice(0, 6)}`)).map((step) => `${runtime.label}: ${step}`));
-    expect({ afterDelete, afterRestore: noticeCount(notice) - notices }, `notices by device: ${JSON.stringify(removals)}`)
-      .toEqual({ afterDelete: 1, afterRestore: 1 });
     // The owner's other device holds the restored sub-folder at its mount again.
     await waitForMounted(b, deletedId, outerId, folder, TEST_TIMEOUT);
     await waitForRootFile(b, deletedId, `${folder}/${DELETED_NOTE}`, DELETED_TEXT);
+    expect(messages).toEqual([notice]);
   }, 180_000);
 
   it('0.6 client is refused and deletes nothing', async () => {
@@ -575,7 +639,226 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on three devic
     expect((await deviceC.api.getAccountFeed(friendCursorAfterOuter)).events.map(({ rootId }) => rootId))
       .toEqual(expect.arrayContaining([embedNoteId, embedImageId, deletedId]));
   }, TEST_TIMEOUT);
+
+  it('removing C from a note removes the invited image with one notice', async () => {
+    const group = `Shared with me/${groupFolderName(OWNER_NAME, noteBasename(EMBED_NOTE))}`;
+    const notePath = `${group}/${EMBED_NOTE}`, imagePath = `${group}/${EMBED_IMAGE}`;
+    expect(await c.vault.readText(notePath)).toBe(EMBED_TEXT);
+    expect(equalBytes(await c.vault.readBinary(imagePath), IMAGE_BYTES)).toBe(true);
+    const messages = accessNotices(c.engine);
+    await deviceA.api.removePerson(embedNoteId, deviceC.capabilities.auth.user.id);
+    expect((await deviceC.api.listRoots()).some((r) =>
+      r.id === embedNoteId || r.id === embedImageId)).toBe(false);
+    await waitFor(() => !c.engine.rootRecord(embedNoteId) && !c.engine.rootRecord(embedImageId),
+      'C kept an invited root');
+    await c.account.catchUp();
+    await c.engine.accessSettled;
+    expect(await c.vault.pathExists(notePath)).toBe(false);
+    expect(await c.vault.pathExists(imagePath)).toBe(false);
+    await expectGone(c, group);
+    expect(messages).toEqual([`${OWNER_NAME} stopped sharing ${EMBED_NOTE} with you`]);
+    for (const { vault } of [a, b]) {
+      expect(await vault.readText(`${OUTER}/${EMBED_NOTE}`)).toBe(EMBED_TEXT);
+      expect(equalBytes(await vault.readBinary(`${OUTER}/${EMBED_IMAGE}`), IMAGE_BYTES)).toBe(true);
+    }
+  }, TEST_TIMEOUT);
+
+  it('Leave waits for the last upload and stores relay-acknowledged note text before 204', async () => {
+    const { rootId, noteId, placed } = await shareFreshFolder(LEAVE);
+    // Keep the document loaded through C's kick. Otherwise disconnecting the
+    // last provider can store it on unload even when Leave skips its flush.
+    const ownerDoc = await attachLive(a, noteId);
+    const messages = accessNotices(c.engine);
+    const progress = deferred<string>(), committing = deferred<void>(), release = deferred<void>();
+    c.hooks.progress = progress.resolve;
+    const commit = deviceC.api.commitUpload.bind(deviceC.api);
+    let committed = false;
+    vi.spyOn(deviceC.api, 'commitUpload').mockImplementation(async (...args) => {
+      committing.resolve();
+      await release.promise;
+      const result = await commit(...args);
+      committed = true;
+      return result;
+    });
+    const store = c.engine.runtime(rootId)!.store;
+    const acknowledge = store.acknowledgeNote.bind(store);
+    const acknowledged = deferred<void>();
+    vi.spyOn(store, 'acknowledgeNote').mockImplementation(async (id, uploadId) => {
+      const saved = await acknowledge(id, uploadId);
+      if (saved && id === noteId) acknowledged.resolve();
+      return saved;
+    });
+    const posts: Array<{ committed: boolean; before: string; status: number; after: string }> = [];
+    const posted = deferred<void>();
+    let attempts = 0;
+    transportC = async (request) => {
+      if (request.method !== 'POST' || new URL(request.url).pathname !== `/v2/vaults/${rootId}/leave`) {
+        return fetchTransport(request);
+      }
+      attempts++;
+      posted.resolve();
+      const uploaded = committed;
+      // Read Python directly on both sides of the wire. Never ask the relay
+      // to flush or let client cleanup detach the editor before this sample.
+      const before = await persistedText(noteId);
+      const response = await fetchTransport(request);
+      const after = await persistedText(noteId);
+      posts.push({ committed: uploaded, before, status: response.status, after });
+      return response;
+    };
+    const { view, close } = await openEditor(c, `${placed}/${PENDING_NOTE}`);
+    try {
+      await waitFor(() => c.engine.awareness(noteId) !== null, 'Leave editor did not bind');
+      const path = `${placed}/${PENDING_FILE}`;
+      await c.vault.writeBinary(path, LEAVE_BYTES);
+      c.vault.emit({ type: 'create', path, kind: 'file' });
+      await within(committing.promise, 15_000, 'attachment commit was never reached');
+      view.dispatch({ changes: { from: view.state.doc.length, insert: ` ${LEAVE_EDIT}` } });
+      const expected = `${PENDING_TEXT} ${LEAVE_EDIT}`;
+      expect(view.state.doc.toString()).toBe(expected);
+      await within(acknowledged.promise, 15_000, 'relay did not acknowledge the live edit');
+      expect(docText(c.engine.ydoc(noteId)!)).toBe(expected);
+      await waitFor(() => docText(ownerDoc) === expected, 'the relay did not send the live edit to A');
+      const leaving = c.actions.leave(rootId);
+      let outcome;
+      try {
+        const first = await within(Promise.race([progress.promise, posted.promise.then(() => 'POST'), leaving]),
+          15_000, 'Leave never reported upload progress');
+        expect(first).toBe('Uploading 1 changes…');
+        expect(attempts).toBe(0);
+      } finally {
+        release.resolve();
+        outcome = await leaving;
+      }
+      expect(outcome).toBe('left');
+      expect(attempts).toBe(1);
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.committed).toBe(true);
+      expect(posts[0]!.before, 'Leave must encounter an unstored edit').toBe(PENDING_TEXT);
+      expect(posts[0]!.status).toBe(204);
+      expect(posts[0]!.after, 'Python text immediately after 204').toBe(expected);
+      expect(messages).toEqual([`You left ${LEAVE}`]);
+      await expectGone(c, placed);
+      await waitForBinary(a.vault, `${LEAVE}/${PENDING_FILE}`, LEAVE_BYTES, TEST_TIMEOUT);
+    } finally {
+      release.resolve();
+      a.engine.detach(noteId);
+      await close();
+    }
+  }, TEST_TIMEOUT);
+
+  it('offline recipient cleans up before sending on reconnect', async () => {
+    await offlineLoss(OFFLINE, true);
+  }, TEST_TIMEOUT);
+
+  it("Leave on one device discards another offline device's pending edit on reconnect", async () => {
+    await offlineLoss(OTHER_DEVICE, false);
+  }, TEST_TIMEOUT);
 });
+
+async function shareFreshFolder(name: string) {
+  await a.vault.writeText(`${name}/${PENDING_NOTE}`, PENDING_TEXT);
+  const root = await a.actions.makeAkashic(name, 'folder');
+  if (!root) throw new Error('Fresh root setup cancelled');
+  const { rootId } = root;
+  extraRoots.push(rootId);
+  const noteId = await nodeIdIn(rootId, PENDING_NOTE);
+  await waitFor(async () => await persistedText(noteId) === PENDING_TEXT, 'baseline was not stored',
+    15_000, SERVER_POLL_MS);
+  await deviceA.api.invite(rootId, FRIEND_EMAIL, 'editor');
+  const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === rootId);
+  const { path: placed } = await c.actions.acceptInvitation(invitation!.id);
+  await waitForRootFile(c, rootId, `${placed}/${PENDING_NOTE}`, PENDING_TEXT);
+  await c.engine.rootsSettled();
+  return { rootId, noteId, placed };
+}
+
+async function offlineLoss(name: string, withFile: boolean) {
+  const { rootId, noteId, placed } = await shareFreshFolder(name);
+  const d = await createRuntime('D', deviceD);
+  let storeName: string;
+  try {
+    await d.actions.addRoots([rootId]);
+    await waitForRootFile(d, rootId, `${placed}/${PENDING_NOTE}`, PENDING_TEXT);
+    await d.engine.rootsSettled();
+    const doc = await attachLive(d, noteId);
+    await waitFor(() => docText(doc) === PENDING_TEXT && openDocument(d, noteId), 'D never attached');
+    const runtime = d.engine.runtime(rootId)!;
+    storeName = d.engine.rootRecord(rootId)!.storeName;
+    transportD = async () => { throw new NetworkError('offline'); };
+    runtime.pauseNetwork();
+    doc.getText(TEXT_KEY).insert(0, OFFLINE_EDIT);
+    if (withFile) {
+      const path = `${placed}/${PENDING_FILE}`;
+      await d.vault.writeBinary(path, LEAVE_BYTES);
+      d.vault.emit({ type: 'create', path, kind: 'file' });
+    }
+    await waitFor(async () => (await runtime.store.noteUploads()).some((row) => row.nodeId === noteId)
+      && (!withFile || (await runtime.store.queued()).some((op) => op.type === 'create' && op.name === PENDING_FILE)),
+    'D did not persist its offline changes');
+  } finally {
+    await stopRuntime(d);
+  }
+  // A fresh reader proves these survived shutdown and closes before database deletion.
+  const saved = await openLocalStore(storeName, d.idb);
+  try {
+    expect(await saved.noteUploads()).toMatchObject([{ nodeId: noteId }]);
+    if (withFile) expect(await saved.queued()).toMatchObject([{ type: 'create', name: PENDING_FILE }]);
+  } finally { saved.close(); }
+
+  const initiating = accessNotices(c.engine);
+  if (withFile) await deviceA.api.removePerson(rootId, deviceC.capabilities.auth.user.id);
+  else expect(await c.actions.leave(rootId)).toBe('left');
+  await waitFor(() => c.engine.rootRecord(rootId) === null, 'C still holds the root');
+  await c.engine.accessSettled;
+  const removed = `${OWNER_NAME} stopped sharing ${name} with you`;
+  expect(initiating).toEqual([withFile ? removed : `You left ${name}`]);
+  const writes: string[] = [];
+  let listings = 0;
+  transportD = async (request) => {
+    const path = new URL(request.url).pathname;
+    if (request.method !== 'GET') writes.push(`${request.method} ${path}`);
+    const response = await fetchTransport(request);
+    if (path === '/v2/roots' && response.status === 200) listings++;
+    return response;
+  };
+  let messages: string[] = [];
+  const restarted = await createRuntime('D', deviceD, d, (engine) => { messages = accessNotices(engine); });
+  try {
+    await restarted.engine.accessSettled;
+    await restarted.engine.rootsSettled();
+    expect(listings).toBeGreaterThan(0);
+    expect(writes).toEqual([]); // includes passes, tree operations, upload start, pieces and commit
+    expect(restarted.docSockets).toHaveLength(0);
+    expect(restarted.engine.rootRecord(rootId)).toBeNull();
+    expect(await restarted.registry.roots()).toEqual([]);
+    expect(messages).toEqual([`${removed} · ${withFile ? 2 : 1} unsent changes discarded`]);
+    await expectGone(restarted, placed);
+    expect(await restarted.vault.list()).toEqual([]);
+    expect(await persistedText(noteId)).toBe(PENDING_TEXT);
+    expect(await a.vault.readText(`${name}/${PENDING_NOTE}`)).toBe(PENDING_TEXT);
+    expect((await deviceA.api.getTree(rootId)).nodes.map(({ id }) => id)).toEqual([noteId]);
+  } finally { await stopRuntime(restarted); }
+}
+
+async function openEditor(runtime: Runtime, path: string) {
+  const { dom, restore: restoreDom } = installDom();
+  const { EditorState } = await import('@codemirror/state');
+  const { EditorView } = await import('@codemirror/view');
+  const { syncEditorExtension } = await import('../../src/sync/editor');
+  const view = new EditorView({
+    parent: dom.document.body as unknown as HTMLElement,
+    state: EditorState.create({ doc: await runtime.vault.readText(path), extensions: [
+      editorInfoField.init(() => ({ file: { path } }) as never),
+      syncEditorExtension(runtime.engine),
+    ] }),
+  });
+  return { view, close: async () => {
+    view.destroy();
+    await dom.happyDOM.close();
+    restoreDom();
+  } };
+}
 
 function installId(): string {
   return (installSequence++).toString(16).padStart(16, '0');
@@ -585,10 +868,11 @@ function target(rel: string, kind: 'folder' | 'file'): ShareTarget {
   return { rootId: outerId, rel, name: rel, kind };
 }
 
-async function createRuntime(label: string, auth: SignedInDevice): Promise<Runtime> {
-  const id = `nesting-e2e-${installSequence++}`;
-  const idb = new IDBFactory();
-  const vault = new MemoryVault();
+async function createRuntime(label: string, auth: SignedInDevice, previous?: Runtime,
+  observe?: (engine: SyncEngine) => void): Promise<Runtime> {
+  const id = previous?.id ?? `nesting-e2e-${installSequence++}`;
+  const idb = previous?.idb ?? new IDBFactory();
+  const vault = previous?.vault ?? new MemoryVault();
   const registry = await openRegistry(id, idb);
   const stores: LocalStore[] = [];
   const feedSockets: FeedSocketRecord[] = [];
@@ -641,16 +925,6 @@ async function createRuntime(label: string, auth: SignedInDevice): Promise<Runti
       jitter: false,
     }),
   });
-  // Removals record the notices they raised (notices are process-wide) for the failure messages.
-  const stopRoot = engine.stopRoot.bind(engine);
-  engine.stopRoot = async (rootId, mode) => {
-    const before = Notice.messages.length;
-    try {
-      await stopRoot(rootId, mode);
-    } finally {
-      steps.push(`stopRoot ${mode} ${rootId.slice(0, 6)} notices+${Notice.messages.length - before}`);
-    }
-  };
   // Mount failures are retried and never surface in a status; keep them for the failure message.
   const mountRoot = engine.mountRoot.bind(engine);
   engine.mountRoot = async (root) => {
@@ -667,8 +941,16 @@ async function createRuntime(label: string, auth: SignedInDevice): Promise<Runti
     registry,
     api: auth.api,
     coordinator,
-    prompt: async ({ actions: choices }) => {
-      for (const choice of ['make-local', 'stop', 'move-back']) {
+    prompt: async ({ actions: choices, onProgress, signal }) => {
+      if (onProgress && signal) {
+        const off = onProgress((message) => hooks.progress?.(message));
+        if (!signal.aborted) await new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        off();
+        return null;
+      }
+      for (const choice of ['leave', 'make-local', 'stop', 'move-back']) {
         if (choices.some(({ id: candidate }) => candidate === choice)) return choice;
       }
       return null;
@@ -676,8 +958,9 @@ async function createRuntime(label: string, auth: SignedInDevice): Promise<Runti
   });
   engine.setRootActions(actions);
   const account = new AccountSync(engine, registry, auth.api, engine.accountFeedHub(), coordinator);
-  const runtime: Runtime = { label, auth, vault, registry, engine, actions, account, stores, feedSockets, docSockets, hooks, steps };
-  await account.prime();
+  const runtime: Runtime = { id, idb, label, auth, vault, registry, engine, actions, account, stores, feedSockets, docSockets, hooks, steps };
+  observe?.(engine);
+  if (!previous) await account.prime();
   await engine.startAll();
   actions.start();
   await account.start();
@@ -815,8 +1098,11 @@ async function assertRevokedWithin(runtime: Runtime, rootId: string, requestSent
   expect(elapsed, `feed subscription revoked ${elapsed} ms after the request was sent`).toBeLessThanOrEqual(KICK_BOUND_MS);
 }
 
-function noticeCount(message: string): number {
-  return Notice.messages.filter((text) => text === message).length;
+async function expectGone(runtime: Runtime, placement: string): Promise<void> {
+  expect(await runtime.vault.pathExists(placement)).toBe(false);
+  expect((await runtime.vault.list()).filter(({ path }) =>
+    path.startsWith(`${placement}/`) || path.split('/').includes('Unsynced changes'))).toEqual([]);
+  expect(runtime.vault.calls.filter(({ method }) => method === 'trash')).toEqual([]);
 }
 
 function transferSpies(auth: SignedInDevice) {
@@ -913,10 +1199,8 @@ function nodePath(nodes: NodeView[], node: NodeView): string {
   return parts.join('/');
 }
 
-/** Files outside rescue folders (3A keeps every cached note there on access loss, by design). */
 async function filesIn(vault: MemoryVault): Promise<string[]> {
-  return (await vault.list()).filter(({ kind, path }) => kind === 'file'
-    && !path.startsWith('Unsynced changes/') && !path.includes('/Unsynced changes/')).map(({ path }) => path).sort();
+  return (await vault.list()).filter(({ kind }) => kind === 'file').map(({ path }) => path).sort();
 }
 
 async function filesUnder(vault: MemoryVault, folder: string): Promise<string[]> {

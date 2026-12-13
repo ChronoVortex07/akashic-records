@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 
 import { TEXT_KEY } from '@akashic-records/sync-shared';
+import { vi } from 'vitest';
 import * as Y from 'yjs';
 
 import { SessionManager, type SecretStore } from '../../src/account/session';
@@ -9,7 +11,10 @@ import { SignInFlow } from '../../src/account/signin';
 import type { CapabilitiesV2 } from '../../src/client/contract';
 import type { Clock } from '../../src/client/connection';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
+import type { AccessMonitor } from '../../src/sync/access';
+import type { SyncEngine } from '../../src/sync/engine';
 import { SyncApi } from '../../src/sync/api';
+import { Notice } from '../stubs/obsidian';
 
 const URL_ = process.env.KAPI_E2E_URL;
 const MAIL = process.env.KAPI_E2E_MAIL_DIR;
@@ -134,8 +139,37 @@ export interface SignedInDevice {
   capabilities: CapabilitiesV2;
 }
 
+const noticeScope = new AsyncLocalStorage<string[]>();
+
+/**
+ * Obsidian's test Notice log is process-wide. Attribute its actual pushes to the
+ * device running the access decision, even when another device runs concurrently.
+ * Install before the trigger. The suites restore spies after each scenario.
+ */
+export function accessNotices(source: SyncEngine | AccessMonitor): string[] {
+  const messages: string[] = [];
+  vi.spyOn(Notice.messages, 'push').mockImplementation((...items) => {
+    noticeScope.getStore()?.push(...items);
+    return Array.prototype.push.apply(Notice.messages, items);
+  });
+  if ('check' in source) {
+    const check = source.check.bind(source);
+    vi.spyOn(source, 'check').mockImplementation((reason) => noticeScope.run(messages, check, reason));
+  } else {
+    const cleanup = source.cleanupRoot.bind(source);
+    const resume = source.resumeCleanups.bind(source);
+    const post = source.postLeave.bind(source);
+    vi.spyOn(source, 'cleanupRoot').mockImplementation((...args) => noticeScope.run(messages, cleanup, ...args));
+    vi.spyOn(source, 'resumeCleanups').mockImplementation(() => noticeScope.run(messages, resume));
+    vi.spyOn(source, 'postLeave').mockImplementation((...args) => noticeScope.run(messages, post, ...args));
+  }
+  return messages;
+}
+
 /** Signs one device in through the browser flow; each call spends one sign-in code for `address`. */
-export async function signInDevice(address: string, deviceName: string, installId: string): Promise<SignedInDevice> {
+export async function signInDevice(
+  address: string, deviceName: string, installId: string, transport: HttpTransport = fetchTransport,
+): Promise<SignedInDevice> {
   if (URL_ === undefined) throw new Error('KAPI_E2E_URL is required');
   const secrets = new MemorySecrets();
   const sessions = new SessionManager(fetchTransport, secrets, installId, nodeClock);
@@ -157,7 +191,7 @@ export async function signInDevice(address: string, deviceName: string, installI
   const result = await flow.completeFromTypedCode(code);
   flow.dispose();
   if (result.kind !== 'signed_in') throw new Error(`Sign-in for ${deviceName} ended as ${result.kind}`);
-  const api = new SyncApi(fetchTransport, sessions, URL_, 5_000);
+  const api = new SyncApi(transport, sessions, URL_, 5_000);
   return { sessions, api, capabilities: await api.capabilities() };
 }
 

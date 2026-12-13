@@ -95,7 +95,7 @@ interface Runtime {
   engine: SyncEngine;
   actions: RootActions | null;
   account: AccountSync | null;
-  stores: Map<string, LocalStore>;
+  legacyStore?: LocalStore;
   feedSockets: FeedSocketRecord[];
 }
 
@@ -279,8 +279,10 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     await deviceA.api.trashRoot(root.rootId);
     await waitFor(() => fixture.b.engine.rootRecord(root.rootId) === null,
       'trashed root remained held on device B');
+    await fixture.b.engine.accessSettled;
     await waitFor(async () => await fixture.b.vault.stat(path) === null,
       'trashed root files remained on device B');
+    expect(fixture.b.vault.calls).toContainEqual({ method: 'trash', path });
 
     await deviceA.api.restoreRoot(root.rootId);
     await waitFor(() => fixture.b.engine.rootRecord(root.rootId) !== null,
@@ -378,7 +380,7 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
     await fixture.a.vault.writeBinary(filePath, fileBytes);
     await waitForBinary(fixture.b.vault, filePath, fileBytes, TEST_TIMEOUT);
     const sourceRuntime = fixture.b.engine.runtime(root.rootId)!;
-    const sourceStore = runtimeStore(fixture.b, root.rootId);
+    const sourceStore = sourceRuntime.store;
     await waitFor(async () => (await sourceStore.fileStates())
       .some(({ status }) => status === 'synced'), 'source file state did not settle');
     const [nodes, fileStates, cursor] = await Promise.all([
@@ -481,14 +483,13 @@ async function createRuntime(auth: SignedInDevice, vault: MemoryVault): Promise<
   const installId = `roots-e2e-${installSequence++}`;
   const idb = new IDBFactory();
   const registry = await openRegistry(installId, idb);
-  const stores = new Map<string, LocalStore>();
   const feedSockets: FeedSocketRecord[] = [];
   const engine = new SyncEngine({
     api: auth.api,
     registry,
-    openStore: async (name) => openCachedStore(stores, name, idb),
+    // As in main.ts, cleanup can reopen a root after closing its runtime's handle.
+    openStore: (name) => openLocalStore(name, idb),
     deleteStore: async (name) => deleteDatabase(idb, name),
-    onStoreReleased: (name) => stores.delete(name),
     legacyStoreName: `akashic-records-sync:${installId}`,
     adapter: vault,
     serviceUrl: URL_!,
@@ -526,7 +527,7 @@ async function createRuntime(auth: SignedInDevice, vault: MemoryVault): Promise<
   });
   engine.setRootActions(actions);
   const account = new AccountSync(engine, registry, auth.api, engine.accountFeedHub(), coordinator);
-  const runtime = { auth, vault, idb, registry, engine, actions, account, stores, feedSockets };
+  const runtime = { auth, vault, idb, registry, engine, actions, account, feedSockets };
   runtimes.push(runtime);
   await account.prime();
   await engine.startAll();
@@ -555,12 +556,11 @@ async function createMigratedRuntime(
   }
   const registry = await openRegistry(installId, idb);
   await migrateLegacyBinding(registry, store, installId, async () => undefined);
-  const stores = new Map([[legacyName, store]]);
   const feedSockets: FeedSocketRecord[] = [];
   const engine = new SyncEngine({
     api: auth.api,
     registry,
-    openStore: async (name) => openCachedStore(stores, name, idb),
+    openStore: async (name) => name === legacyName ? store : openLocalStore(name, idb),
     legacyStoreName: legacyName,
     adapter: vault,
     serviceUrl: URL_!,
@@ -577,7 +577,7 @@ async function createMigratedRuntime(
     createDocSocket: (url) => new HocuspocusProviderWebsocket({ url, WebSocketPolyfill: WebSocket }),
   });
   const runtime: Runtime = {
-    auth, vault, idb, registry, engine, actions: null, account: null, stores, feedSockets,
+    auth, vault, idb, registry, engine, actions: null, account: null, legacyStore: store, feedSockets,
   };
   runtimes.push(runtime);
   return runtime;
@@ -647,13 +647,6 @@ function nodePath(nodes: NodeView[], node: NodeView): string {
   return parts.join('/');
 }
 
-function runtimeStore(runtime: Runtime, rootId: string): LocalStore {
-  const name = runtime.engine.rootRecord(rootId)?.storeName;
-  const store = name === undefined ? undefined : runtime.stores.get(name);
-  if (store === undefined) throw new Error(`No store for ${rootId}`);
-  return store;
-}
-
 async function adjustNodesForVault(nodes: LocalNode[], vault: MemoryVault): Promise<LocalNode[]> {
   return Promise.all(nodes.map(async (node) => {
     const stat = await vault.stat(node.path);
@@ -693,18 +686,6 @@ function revisionFiveApi(auth: SignedInDevice): SyncApi {
   return new SyncApi(transport, auth.sessions, URL_!, 5_000);
 }
 
-async function openCachedStore(
-  stores: Map<string, LocalStore>,
-  name: string,
-  idb: IDBFactory,
-): Promise<LocalStore> {
-  const existing = stores.get(name);
-  if (existing !== undefined) return existing;
-  const store = await openLocalStore(name, idb);
-  stores.set(name, store);
-  return store;
-}
-
 async function deleteDatabase(idb: IDBFactory, name: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const request = idb.deleteDatabase(name);
@@ -718,7 +699,7 @@ async function stopRuntime(runtime: Runtime): Promise<void> {
   await runtime.account?.stop();
   runtime.actions?.stop();
   await runtime.engine.stop();
-  for (const store of runtime.stores.values()) store.close();
+  runtime.legacyStore?.close();
   runtime.registry.close();
 }
 

@@ -10,6 +10,22 @@ if [[ "$INVOKING_UID" -eq 0 ]]; then
   exit 1
 fi
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cpu_args=()
+if [[ -n "${E2E_CPUS:-}" ]]; then
+  cpu_args=(--cpus "$E2E_CPUS")
+fi
+# Accept suite names only. An empty selection must never yield a green run.
+read -r -a suites <<< "${E2E_SUITES-live sharing sync files roots nesting}"
+if (( ${#suites[@]} == 0 )); then
+  echo "FAIL: E2E_SUITES is empty" >&2
+  exit 1
+fi
+for suite in "${suites[@]}"; do
+  case "$suite" in
+    live|sharing|sync|files|roots|nesting) ;;
+    *) echo "FAIL: unknown E2E suite $suite" >&2; exit 1 ;;
+  esac
+done
 NAME="akashic-e2e-api-$$"
 SYNC_NAME="akashic-e2e-sync-$$"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akashic-e2e.XXXXXX")"
@@ -26,12 +42,12 @@ mkdir -m 0700 "$WORK/run"
 docker build -q -t knowledge-api:e2e "$ROOT/backend" >/dev/null
 docker build -q -t akashic-sync-server:e2e -f "$ROOT/services/sync-server/Dockerfile" "$ROOT" >/dev/null
 docker build -q -t akashic-records-node -f "$ROOT/tools/node.Dockerfile" "$ROOT/tools" >/dev/null
-cli() { docker run --rm --network none --user "$U" -v "$WORK/data":/data knowledge-api:e2e python -m knowledge_api.cli "$@"; }
+cli() { docker run "${cpu_args[@]}" --rm --network none --user "$U" -v "$WORK/data":/data knowledge-api:e2e python -m knowledge_api.cli "$@"; }
 
 umask 077
-docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
+docker run "${cpu_args[@]}" --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
   knowledge-api:e2e python -m knowledge_api.cli secret init --path /run/secrets/kapi_secret_key >/dev/null
-docker run --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
+docker run "${cpu_args[@]}" --rm --network none --user "$U" -v "$WORK/service-secrets":/run/secrets \
   knowledge-api:e2e python -m knowledge_api.cli secret init-pass-key --path /run/secrets/kapi_pass_signing_key >/dev/null
 INTERNAL_BEARER_HEX="$(od -An -v -tx1 "$WORK/service-secrets/kapi_secret_key" | tr -d ' \n')"
 if [[ ! "$INTERNAL_BEARER_HEX" =~ ^[0-9a-f]{64}$ ]]; then
@@ -43,7 +59,7 @@ cli tokens create --name e2e-revoked 2>/dev/null > "$WORK/plugin-secrets/revoked
 cli tokens revoke "$(cut -d_ -f2 "$WORK/plugin-secrets/revoked.token")" >/dev/null
 cli admin create-owner --email e2e-owner@example.com --name "E2E Owner" >/dev/null
 
-docker run -d --name "$NAME" --user "$U" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+docker run "${cpu_args[@]}" -d --name "$NAME" --user "$U" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --health-interval 1s --health-start-period 1s --health-retries 30 \
   -e KAPI_INSTANCE_NAME=e2e -e KAPI_ALLOW_INSECURE_TEST_FEATURES=true \
   -e KAPI_EMAIL_BACKEND=file -e KAPI_EMAIL_FILE_DIR=/data/mail \
@@ -76,7 +92,7 @@ wait_healthy() {
 
 wait_healthy "$NAME" "API"
 
-docker run -d --name "$SYNC_NAME" --network "container:$NAME" --user "$U" \
+docker run "${cpu_args[@]}" -d --name "$SYNC_NAME" --network "container:$NAME" --user "$U" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --health-interval 1s --health-start-period 1s --health-retries 30 \
   -e SYNC_PORT=8090 -e SYNC_HOST=127.0.0.1 \
@@ -90,7 +106,7 @@ wait_healthy "$SYNC_NAME" "sync server"
 
 status=0
 run_live_test() {
-  docker run --rm --network "container:$NAME" --user "$U" -e HOME=/tmp \
+  docker run "${cpu_args[@]}" --rm --network "container:$NAME" --user "$U" -e HOME=/tmp \
     -e KAPI_E2E_URL=http://127.0.0.1:8080 -e KAPI_E2E_INSTANCE=e2e -e KAPI_E2E_SECRETS_DIR=/secrets \
     -e KAPI_E2E_MAIL_DIR=/mail -e KAPI_E2E_INTERNAL_SOCKET=/run/akashic/kapi.sock \
     -e KAPI_E2E_INTERNAL_SECRET_FILE=/service-secrets/kapi_secret_key \
@@ -99,41 +115,17 @@ run_live_test() {
     -v "$WORK/plugin-secrets":/secrets:ro -v "$ROOT":/repo -w /repo/plugins/core akashic-records-node \
     node_modules/.bin/vitest run "$1" || status=$?
 }
-run_live_test tests/e2e/live.test.ts
-# Reset the in-memory limiter before the standalone sharing proof provisions or reuses its
-# active member and signs in both accounts.
-docker restart "$NAME" >/dev/null
-wait_healthy "$NAME" "API after limiter reset"
-docker restart "$SYNC_NAME" >/dev/null
-wait_healthy "$SYNC_NAME" "sync server after network reset"
-run_live_test tests/e2e/sharing.test.ts
-# M1 and the two-device suite intentionally exercise several owner sign-ins. Reset the
-# in-memory email limiter between them while preserving the real database and sync server.
-docker restart "$NAME" >/dev/null
-wait_healthy "$NAME" "API before two-device sync"
-docker restart "$SYNC_NAME" >/dev/null
-wait_healthy "$SYNC_NAME" "sync server before two-device sync"
-run_live_test tests/e2e/sync.test.ts
-# Reset the email limiter again before the attachment suite signs in its two devices.
-docker restart "$NAME" >/dev/null
-wait_healthy "$NAME" "API before file sync"
-docker restart "$SYNC_NAME" >/dev/null
-wait_healthy "$SYNC_NAME" "sync server before file sync"
-run_live_test tests/e2e/files.test.ts
-# The Akashic-folders proof signs in two fresh devices and intentionally creates several
-# roots. Reset both in-memory limiter and relay transport state before the suite.
-docker restart "$NAME" >/dev/null
-wait_healthy "$NAME" "API before Akashic folders"
-docker restart "$SYNC_NAME" >/dev/null
-wait_healthy "$SYNC_NAME" "sync server before Akashic folders"
-run_live_test tests/e2e/roots.test.ts
-# The nesting proof signs in two owner devices and the member once each and splits one outer
-# folder several times. Reset the limiters and relay transport state before it.
-docker restart "$NAME" >/dev/null
-wait_healthy "$NAME" "API before nested Akashic folders"
-docker restart "$SYNC_NAME" >/dev/null
-wait_healthy "$SYNC_NAME" "sync server before nested Akashic folders"
-run_live_test tests/e2e/nesting.test.ts
+for suite in "${suites[@]}"; do
+  # Reset in-memory sign-in limits and the relay's network namespace before each
+  # standalone proof, including when a filtered run starts at sharing or nesting.
+  if [[ "$suite" != live ]]; then
+    docker restart "$NAME" >/dev/null
+    wait_healthy "$NAME" "API before $suite"
+    docker restart "$SYNC_NAME" >/dev/null
+    wait_healthy "$SYNC_NAME" "sync server before $suite"
+  fi
+  run_live_test "tests/e2e/$suite.test.ts"
+done
 
 docker logs "$NAME" > "$WORK/api.log" 2>&1
 docker logs "$SYNC_NAME" > "$WORK/sync.log" 2>&1
@@ -144,6 +136,25 @@ LOG_CANARIES=(
   'downgrade mid-edit rejects the late edit, rescues it, and reconnects read-only'
   "removal closes the friend's shared-vault connections within five seconds and trashes shared files"
   "the friend's own vault keeps syncing throughout shared-vault kicks"
+  'downgrade mid-edit discards the late edit and reconnects read-only'
+  "removal closes the friend's shared-vault connections within five seconds and permanently removes shared files"
+  'downgrade mid-edit discards the late edit, announces once and reconnects read-only'
+  'removal closes shared connections within five seconds and permanently deletes tracked files'
+  'live sharing of part of an Akashic folder on four devices'
+  'failed relocation keeps the directly granted sub-folder until retry'
+  'removing C from a note removes the invited image with one notice'
+  'Leave waits for the last upload and stores relay-acknowledged note text before 204'
+  'offline recipient cleans up before sending on reconnect'
+  "Leave on one device discards another offline device's pending edit on reconnect"
+  'E2E Nesting Friend D'
+  'ARLeave-3d4e'
+  'AROffline-4e5f'
+  'AROtherDevice-5f60'
+  'ARPending-6071.md'
+  'ARPending-7182.bin'
+  'AR_PENDING_BASE_8293'
+  'AR_LEAVE_EDIT_93a4'
+  'AR_OFFLINE_EDIT_a4b5'
   'e2e-owner@example.com'
   'e2e-member@example.com'
   'sharing-unknown@example.com'
