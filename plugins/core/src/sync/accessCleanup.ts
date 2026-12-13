@@ -12,7 +12,7 @@ import type { LocalNode } from './store';
 export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: readonly RootRecord[],
   visible: ReadonlyMap<string, unknown>) {
   if (reason === 'stop') return { lead: trigger, roots: [trigger], reason };
-  const missing = records.filter((root) => !visible.has(root.rootId) &&
+  const missing = records.filter((root) => root.state !== 'setting-up' && !visible.has(root.rootId) &&
     (root.role === 'owner') === (trigger.role === 'owner'));
   const byId = new Map(missing.map((root) => [root.rootId, root]));
   const folders = missing.filter((root) => root.kind === 'folder' && root.path)
@@ -32,15 +32,17 @@ export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: r
   const roots = missing.filter((root) => leadOf(root).rootId === lead.rootId);
   if (lead.role === 'owner') reason = 'owner-trash';
   else if (lead.mount && visible.has(lead.mount.parentRootId)) reason = 'remote-delete';
-  else if (lead.state === 'leaving') reason = 'left';
   return { lead, roots, reason };
 }
 
 export interface SweepInput {
   adapter: RawVaultAdapter;
   signal?: AbortSignal;
+  /** A successful claim is good for this call only. On restart only absence can be checked. */
+  sealed?: boolean;
+  sealTop?: () => Promise<void>;
   /** Only the owner's files use Obsidian trash. Folders still require exact, empty removal. */
-  ownerTrash?: (path: string, verify: () => Promise<boolean>) => Promise<void>;
+  ownerTrash?: (path: string, verify: () => Promise<boolean>, beforeTrash: () => Promise<boolean>) => Promise<boolean>;
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
   protectedPaths: readonly string[];
@@ -100,6 +102,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   const missing = !initial && !record.pendingPlacement;
   const fallback = !top || !samePlacement(record, initial);
   let invalid = false;
+  let deferred = false;
   const report = () => input.hostError(new Error(`Unverified cleanup placement: ${record.rootId}`));
   const verify = async (): Promise<boolean> => {
     if (!invalid && (missing ? await current() === null : samePlacement(record, await current()))) return true;
@@ -111,9 +114,16 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (await verify() && !overlaps(protectedPaths, path)) {
       if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
+      const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check?.() !== false;
+      const beforeRemoval = async () => {
+        if (path === top) await input.sealTop?.();
+        return stillOwned();
+      };
       if (input.ownerTrash && kind === 'file') {
-        await input.ownerTrash(path, async () => await verify() && !overlaps(protectedPaths, path) && check?.() !== false);
-      } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
+        if (!await input.ownerTrash(path, stillOwned, beforeRemoval)) deferred = true;
+      } else if (path !== top || await beforeRemoval()) {
+        await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
+      }
     }
   };
   const walk = async (path: string, kind: RootRecord['kind']): Promise<void> => {
@@ -137,6 +147,12 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   };
 
   let gone = false;
+  if (input.sealed) {
+    // The removal may have failed, or a different occupant may have returned.
+    // In either case even a tracked fallback would have to enter an ambiguous path.
+    if (await exactKind(adapter, top)) return { gone, protectedPaths: [...protectedPaths, top] };
+    return { gone: !fallback && await verify() && !overlaps(protectedPaths, top), protectedPaths: [...protectedPaths] };
+  }
   if (fallback) {
     report();
     // Conflicting identities or outstanding moves give no authority over either location.
@@ -171,10 +187,12 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   } else if (!protectedPaths.some((other) => containsPath(other, top))) {
     const kind = await exactKind(adapter, top);
     if (kind && kind !== record.kind) throw new Error('Unexpected placement kind');
+    if (!kind && !overlaps(protectedPaths, top) && await verify()) await input.sealTop?.();
     if (kind && await verify()) await walk(top, kind);
     gone = !invalid && await exactKind(adapter, top) === null && await verify() && !overlaps(protectedPaths, top);
   }
-  return { gone, protectedPaths: [...protectedPaths] };
+  // Even a tracked-only sweep must wait for a deferred owner note.
+  return { gone, protectedPaths: deferred ? [...protectedPaths, top] : [...protectedPaths] };
 }
 
 export async function prunePlacementParents(adapter: VaultAdapter, registry: Registry, path: string,

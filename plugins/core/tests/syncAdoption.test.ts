@@ -465,6 +465,9 @@ describe('split adoption', () => {
 
   it.each(['folder', 'file'] as const)('a parent started from its registry record hands over with zero transfers (%s)', async (kind) => {
     const f = await fixture(kind, 'base', 'record');
+    expect(await f.parent.getBinding()).toMatchObject({ vaultId: R, role: 'owner', userId: USER });
+    // Still exercise adoption from a legacy registry-only parent.
+    await f.parent.setBinding(null);
     expect(await f.parent.getBinding()).toBeNull();
     expect(f.engine.runtime(R)!.canHandleChanges()).toBe(true);
     const before = await disk(f.vault);

@@ -82,10 +82,14 @@ export interface CleanupIntent {
   /** An existing binding must still belong to the original installation on retry. */
   boundAt?: Record<string, number>;
   moves: SurvivorMove[];
+  /** Written before removing a top. A retry can check absence, never enter it. */
+  sealed?: string[];
   /** Never traverse a swept path again. Store retirement still requires a fresh absence check. */
   swept?: string[];
   /** Lost the registry row before confirmation. Never grant a whole-placement sweep. */
   restricted?: true;
+  /** Resolved by a regrant. Only these original participants can become survivors. */
+  retained?: string[];
   cleared: string[];
   noticeClaimed: boolean;
 }
@@ -130,8 +134,8 @@ export function accountScopeKey(scope: AccountScope): string {
 
 export interface Registry {
   pendingCleanups(): Promise<CleanupIntent[]>;
-  /** Progress is idempotent. A caller about to move a root must claim its reservation once. */
-  putCleanup(intent: CleanupIntent, claimRootId?: string): Promise<void>;
+  /** Progress is idempotent. Move reservations and top removals each have a single claimant. */
+  putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
   /** The host supplies the physical creation time for every ownership check. */
@@ -231,11 +235,15 @@ class IndexedDbRegistry implements Registry {
     return cleanupRecords(await this.readMeta(CLEANUPS));
   }
 
-  async putCleanup(intent: CleanupIntent, claimRootId?: string): Promise<void> {
+  async putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void> {
     cleanupRecords([intent], true);
     await this.changeCleanup(intent.id, (previous) => {
       if (claimRootId && (!previous || previous.moves.some((m) => m.rootId === claimRootId))) {
         throw new Error('Survivor move already attempted');
+      }
+      if (sealRootId && (!previous || previous.sealed?.includes(sealRootId) || previous.swept?.includes(sealRootId)
+        || previous.cleared.includes(sealRootId) || !intent.sealed?.includes(sealRootId))) {
+        throw new Error('Placement removal already attempted');
       }
       if (!previous) return intent;
       // Recoveries may have seen different checkpoints. Keep the original snapshot
@@ -247,7 +255,9 @@ class IndexedDbRegistry implements Registry {
         if (!saved) moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
-      if (intent.swept) next.swept = [...new Set([...(previous.swept ?? []), ...intent.swept])];
+      for (const field of ['sealed', 'swept', 'retained'] as const) {
+        if (intent[field]) next[field] = [...new Set([...(previous[field] ?? []), ...intent[field]])];
+      }
       cleanupRecords([next], true);
       return next;
     });
@@ -1170,8 +1180,13 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
     if (row.restricted !== undefined && (row.restricted !== true || roots.length !== 1)) return false;
     if (row.boundAt !== undefined && (!isObject(row.boundAt) ||
       !Object.entries(row.boundAt).every(([id, time]) => ids.has(id) && isCursor(time)))) return false;
-    if (row.swept !== undefined && (!Array.isArray(row.swept) ||
-      !row.swept.every((id: unknown) => isId(id) && ids.has(id)))) return false;
+    for (const field of ['sealed', 'swept', 'retained'] as const) {
+      const entries = row[field];
+      if (entries !== undefined && (!Array.isArray(entries) ||
+        !entries.every((id: unknown) => isId(id) && ids.has(id)))) return false;
+    }
+    const retained = new Set<string>(Array.isArray(row.retained) ? row.retained : []);
+    for (const id of retained) if (!row.cleared.includes(id)) return false;
     if (ids.size !== roots.length || new Set(roots.map((root) => pathKey(root.path))).size !== roots.length ||
       new Set(row.cleared).size !== row.cleared.length ||
       !row.cleared.every((id: unknown) => isId(id) && ids.has(id))) return false;
@@ -1180,13 +1195,16 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
       if (root.pendingPlacement) assertPlacementPath(root.pendingPlacement.path, root.kind === 'folder');
     }
     const sources: string[] = [], destinations: string[] = [];
+    const moved = new Set<string>();
     return row.moves.every((move) => {
-      if (!isObject(move) || !isId(move.rootId) || ids.has(move.rootId) ||
+      if (!isObject(move) || !isId(move.rootId) || moved.has(move.rootId) ||
+        ids.has(move.rootId) && !retained.has(move.rootId) ||
         writing && move.phase !== undefined ||
         typeof move.from !== 'string' || typeof move.to !== 'string') return false;
       // IndexedDB reads are private copies. Discard any obsolete proof before returning one.
       if (!writing) delete move.phase;
       const { rootId, from, to } = move;
+      if (retained.has(rootId) && !roots.some((root) => root.rootId === rootId && root.path === from)) return false;
       assertPlacementPath(from);
       assertPlacementPath(to);
       // Accept an old destination-relative source only when reading a veto.
@@ -1199,8 +1217,8 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
           relativePath(root.path, from) && relativePath(source, root.path))) return false;
       }
       if (overlaps([...destinations, from], to) ||
-        roots.some((root) => pathKey(root.path) === pathKey(from) || overlaps([root.path], to))) return false;
-      ids.add(rootId);
+        roots.some((root) => root.rootId !== rootId && pathKey(root.path) === pathKey(from) || overlaps([root.path], to))) return false;
+      moved.add(rootId);
       sources.push(from);
       destinations.push(to);
       return true;

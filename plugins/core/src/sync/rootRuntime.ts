@@ -158,7 +158,7 @@ export class RootRuntime {
   private frozenSnapshot?: UploadSnapshot;
   private frozenFiles?: FilesStatus;
   private frozenChanges: LocalChange[] = [];
-  private ownerEdits?: ReadonlyMap<string, string>;
+  private readonly ownerEdits = new Map<string, { text: string; revision: number | null }>();
   private readonly thumbnailWrites = new Set<Promise<void>>();
   readonly deviceName: string;
   readonly deviceSessionId: string;
@@ -494,7 +494,12 @@ export class RootRuntime {
     this.roleGate?.freeze();
     this.frozenFiles = this.files?.status() ?? this.localFilesStatus ?? undefined;
     this.frozenChanges = this.arrivingChanges();
-    if (ownerTrash) this.ownerEdits = this.docs?.pendingAccessText();
+    if (ownerTrash && this.docs) {
+      for (const [id, text] of this.docs.pendingAccessText()) {
+        const path = this.trackedPath(id);
+        this.ownerEdits.set(id, { text, revision: path === null ? null : this.adapter.fileRevision(path) });
+      }
+    }
     this.editorBindingToken = {};
     this.abortLifecycle();
     this.pendingDownloads.clear();
@@ -503,7 +508,7 @@ export class RootRuntime {
 
   get cleanupFrozen(): boolean { return this.frozen; }
 
-  ownerEdit(nodeId: string): string | undefined { return this.ownerEdits?.get(nodeId); }
+  ownerEdit(nodeId: string) { return this.ownerEdits.get(nodeId); }
 
   freezeForCleanup(): Promise<UploadSnapshot> {
     this.closeForCleanup();
@@ -1726,10 +1731,15 @@ export class RootRuntime {
       });
       this.feed = feed;
       if (generation !== this.generation) return { committed, connected: false };
-      if (initial !== undefined) {
+      // Auto-added owners have no shared access monitor to persist their
+      // binding. Commit it only after successful initial reconciliation.
+      const newOwner = initial === undefined && binding.role === 'owner' &&
+        !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding());
+      if (generation !== this.generation) return { committed, connected: false };
+      if (initial !== undefined || newOwner) {
         // Persistence is the binding commit boundary. Everything that can still fail after
         // this point is owned by RootFeed, which keeps its catch-up backoff alive.
-        await this.startupStep(initial.beforeCommit?.() ?? Promise.resolve());
+        await this.startupStep(initial?.beforeCommit?.() ?? Promise.resolve());
         if (generation !== this.generation) return { committed, connected: false };
         await this.startupStep(this.store.setBinding(binding));
         committed = true;

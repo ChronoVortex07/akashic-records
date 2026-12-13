@@ -234,12 +234,14 @@ describe('sync registry', () => {
     const b = await openRegistry(INSTALL_ID, idb, scope);
     await a.putCleanup({ ...intent, moves: [] });
     const [stale] = await b.pendingCleanups();
-    await a.putCleanup(intent);
+    const sealed = { ...intent, sealed: [ROOT_ID] };
+    await a.putCleanup(sealed, undefined, ROOT_ID);
+    await expect(b.putCleanup(sealed, undefined, ROOT_ID)).rejects.toThrow('already attempted');
     await b.putCleanup({ ...stale!, reason: 'stop', count: 0, leadRootId: FILE_ID, noticeClaimed: true,
       roots: [{ ...root, path: 'Elsewhere', name: 'Changed', storeName: 'other-store' }], cleared: [ROOT_ID] });
-    expect(await a.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID] }]);
+    expect(await a.pendingCleanups()).toEqual([{ ...sealed, cleared: [ROOT_ID] }]);
     await a.putCleanup(intent);
-    expect(await b.pendingCleanups()).toEqual([{ ...intent, cleared: [ROOT_ID] }]);
+    expect(await b.pendingCleanups()).toEqual([{ ...sealed, cleared: [ROOT_ID] }]);
     await expect(b.completeCleanup(intent.id)).rejects.toThrow('notice');
     a.close(); b.close();
   });
@@ -336,6 +338,9 @@ describe('sync registry', () => {
       { id: 'bad' }, { reason: 'trash' }, { leadRootId: '' }, { count: -1 }, { count: 0.1 },
       { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
       { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
+      { sealed: [FILE_ID] }, { retained: [ROOT_ID] }, { retained: [FILE_ID], cleared: [ROOT_ID] },
+      { roots: [root, { ...root, rootId: FILE_ID, path: move.from }], cleared: [FILE_ID] },
+      { roots: [root, { ...root, rootId: FILE_ID, path: 'Projects/Other' }], retained: [FILE_ID], cleared: [FILE_ID] },
       ...['unknown', 'renamed', 'renaming', 'checking', 'contradicted', 'restore'].map((phase) => ({ moves: [{ ...move, phase }] })),
       ...[{ from: '' }, { from: 'Elsewhere' }, { to: '/bad' }, { to: move.from }, { to: 'Projects/Other' },
         { rootId: ROOT_ID }, { rootId: 'bad' }].map((patch) => ({ moves: [{ ...move, ...patch }] })),

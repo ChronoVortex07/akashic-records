@@ -1129,6 +1129,8 @@ describe('RootActions', () => {
   it.each([
     ['leave', 'Leave', async (fixture: ReturnType<typeof setup>) => {
       expect(fixture.api.leave).toHaveBeenCalledWith(ROOT);
+      expect(fixture.engine.setLeaving).toHaveBeenCalledExactlyOnceWith(ROOT, true);
+      expect(fixture.engine.setLeaving).toHaveBeenCalledBefore(fixture.api.leave);
       expect(fixture.engine.stopRoot).not.toHaveBeenCalled();
     }],
     ['move-back', 'Move back', async (fixture: ReturnType<typeof setup>) => {
@@ -1156,6 +1158,14 @@ describe('RootActions', () => {
 
     expect(fixture.engine.restoreRoot).toHaveBeenCalledExactlyOnceWith(ROOT);
     expect(fixture.api.leave).not.toHaveBeenCalled();
+  });
+
+  it('clears the pending Leave decision when the server refuses Leave', async () => {
+    const fixture = setup({ ...record(), role: 'editor' });
+    fixture.prompt.mockResolvedValue('leave');
+    fixture.api.leave.mockRejectedValueOnce(new Error('Leave refused'));
+    await expect(fixture.actions.onTopDeleted(ROOT)).rejects.toThrow('Leave refused');
+    expect(fixture.engine.setLeaving.mock.calls).toEqual([[ROOT, true], [ROOT, false]]);
   });
 
   it('a mounted top delete is a no-op even when the root is not in view', async () => {
@@ -1348,6 +1358,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
+    setLeaving: vi.fn(async (_rootId: string, _leaving: boolean) => undefined),
     mountRoot: vi.fn(async (_root: RootInfo) => undefined),
     stopRoot: vi.fn(async () => undefined),
     rollbackRootSetup: vi.fn(async (rootId: string) => {

@@ -31,6 +31,7 @@ export interface RootActionEngine extends CompanionEngine {
   /** Mounts a nested root of a held root at its mount node (C10). */
   mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
+  setLeaving(rootId: string, leaving: boolean): Promise<void>;
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
@@ -594,7 +595,12 @@ export class RootActions {
       ],
     });
     if (choice === 'leave') {
-      await this.api.leave(rootId);
+      await this.engine.setLeaving(rootId, true);
+      try { await this.api.leave(rootId); }
+      catch (error) {
+        await this.engine.setLeaving(rootId, false);
+        throw error;
+      }
       return 'left';
     } else {
       await this.engine.restoreRoot(rootId);

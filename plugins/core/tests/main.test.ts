@@ -647,6 +647,7 @@ describe('plugin account wiring', () => {
       bindRoot: vi.fn(),
       startRoot,
       stopRoot: vi.fn(),
+      setLeaving: vi.fn(),
       rollbackRootSetup: vi.fn(),
       placeholderCount: () => 0,
       refreshPlacements: vi.fn(),

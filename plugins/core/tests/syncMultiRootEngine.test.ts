@@ -1409,12 +1409,15 @@ describe('SyncEngine multi-root core', () => {
     const f = await nestedFixture(true, 'editor');
     const [parent] = await f.registry.roots();
     const image = { ...parent!, rootId: ROOT_OTHER, path: 'photo.png', name: 'photo.png', kind: 'file' as const,
-      storeName: 'image', leadRootId: ROOT_A, state: 'leaving' as const };
+      storeName: 'image', leadRootId: ROOT_A };
     const other = { ...parent!, rootId: ROOT_W, path: 'Other', name: 'Other', storeName: 'other', role: 'owner' as const };
-    await f.registry.putRoot(image);
     await f.registry.putRoot(other);
     await f.engine.startAll();
     await f.engine.rootsSettled();
+    await f.registry.putRoot(image);
+    const imageStore = await openLocalStore(image.storeName, f.idb);
+    await imageStore.setBinding(rootBinding(image.rootId, image.name, image.role, image.ownerName));
+    imageStore.close();
     await f.vault.writeText('photo.png', 'unsent');
     await f.vault.writeText('A/Note.md', 'unsent');
     await f.vault.writeText('A/Shared/Note.md', 'unsent');
@@ -1464,6 +1467,39 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
+  it('recovers the real Leave after a persisted kick and a crash before the first intent', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => 'leave');
+    f.engine.setRootActions(action.actions);
+    const start = Notice.messages.length;
+    const save = vi.spyOn(f.registry, 'putCleanup').mockRejectedValue(new Error('interrupted'));
+    action.api.leave.mockImplementationOnce(async () => {
+      expect((await f.registry.roots()).find((r) => r.rootId === ROOT_A)?.state).toBe('leaving');
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      await f.engine.runtime(ROOT_A)!.checkAccess('kick');
+      return undefined;
+    });
+    await f.vault.trash('A');
+    emitDeletes(f.vault, ['A']);
+    f.clock.advance(250);
+    await vi.waitFor(() => expect(save).toHaveBeenCalled());
+    await f.engine.stop();
+    expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    const store = await openLocalStore('store-a', f.idb);
+    expect((await store.getBinding())?.accessLost).toBe('removed');
+    store.close();
+    save.mockRestore();
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    await next.engine.accessSettled;
+    expect(Notice.messages.slice(start)).toEqual(['You left A']);
+    expect(next.engine.rootRecord(ROOT_A)).toBeNull();
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
   it('a pending Leave covers a cold note and both images even when an image removal arrives first', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const base = (await f.registry.roots())[0]!;
@@ -1476,6 +1512,9 @@ describe('SyncEngine multi-root core', () => {
     for (const [id, name] of [[ROOT_W, 'one.png'], [ROOT_OTHER, 'two.jpg']] as const) {
       await f.registry.putRoot({ ...lead, rootId: id, path: `${folder}/${name}`, name, storeName: id,
         leadRootId: ROOT_A, state: 'active' });
+      const imageStore = await openLocalStore(id, f.idb);
+      await imageStore.setBinding(rootBinding(id, name, lead.role, lead.ownerName));
+      imageStore.close();
       await f.vault.writeText(`${folder}/${name}`, 'unsent image');
     }
     f.visibleRoots = f.visibleRoots.filter(({ id }) => id === ROOT_B);
@@ -1488,6 +1527,33 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
     expect(await f.registry.localPaths()).toEqual([]);
     expect(await f.vault.readText('B/Note.md')).toBe('bravo');
+  });
+
+  it('protects provisional shared files on restart from both direct and grouped snapshot loss', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const setup: RootRecord = { ...(await f.registry.roots())[1]!, role: 'editor', state: 'setting-up', path: 'A/Local' };
+    await f.registry.putRoot(setup);
+    await f.registry.putRoot({ ...setup, rootId: ROOT_W, state: 'active', storeName: 'no-binding',
+      path: 'A/Unbound', mount: { parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER } });
+    await f.vault.writeText('A/Unbound/Keep.md', 'no binding');
+    const store = await openLocalStore(setup.storeName, f.idb);
+    await store.clear();
+    await store.setPendingBinding(rootBinding(ROOT_B, 'Local', 'editor', 'Owner'));
+    store.close();
+    await f.vault.rename('B', setup.path);
+    await f.vault.writeText('A/Local/Mine.md', 'pre-existing');
+    await f.engine.stop();
+    f.visibleRoots = [];
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    await next.engine.stopRoot(ROOT_B, 'removed');
+    await next.engine.stopRoot(ROOT_A, 'removed');
+    await next.engine.accessSettled;
+    expect(await f.vault.readText('A/Local/Mine.md')).toBe('pre-existing');
+    expect(await f.vault.readText('A/Local/Note.md')).toBe('bravo');
+    expect(await f.vault.readText('A/Unbound/Keep.md')).toBe('no binding');
+    expect((await f.registry.pendingCleanups()).flatMap((row) => row.roots.map((r) => r.rootId))).toEqual([ROOT_A]);
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
   });
 
   it('refusal before setup commits leaves local files for ordinary rollback', async () => {
@@ -1538,6 +1604,25 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('B/Note.md')).toBe('bravo');
   });
 
+  it('honours shared Stop queued during a stale removal listing', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    const listing = deferred<RootInfo[]>();
+    f.api.listRoots = vi.fn().mockReturnValueOnce(listing.promise).mockResolvedValue(f.visibleRoots);
+    const requests = vi.spyOn(f.engine, 'cleanupRoot');
+    const stale = f.engine.stopRoot(ROOT_A, 'removed');
+    await vi.waitFor(() => expect(f.api.listRoots).toHaveBeenCalled());
+    const stop = f.engine.stopRoot(ROOT_A, 'stop');
+    try { await vi.waitFor(() => expect(requests).toHaveBeenCalledWith(ROOT_A, 'stop')); }
+    finally { listing.resolve(f.visibleRoots); }
+    await Promise.all([stale, stop]);
+    expect(await f.registry.stopped(ROOT_A)).toBe(true);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+    expect(f.engine.rootRecord(ROOT_A)).toBeNull();
+  });
+
   it('a stale account removal cannot delete a regranted placement', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();
@@ -1565,6 +1650,46 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.engine.runtime(ROOT_A)!.store.getBinding()).not.toHaveProperty('accessLost');
     expect(await f.registry.pendingCleanups()).toEqual([]);
     expect(Notice.messages.slice(start)).toEqual([]);
+  });
+
+  it('relocates a child regranted after the group intent and finishes the lost ancestor', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    const start = Notice.messages.length;
+    f.api.listRoots = async () => [];
+    const put = f.registry.putCleanup.bind(f.registry);
+    vi.spyOn(f.registry, 'putCleanup').mockImplementationOnce(async (intent) => {
+      await put(intent);
+      expect(intent.roots.map((root) => root.rootId)).toEqual([ROOT_A, ROOT_B]);
+      f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    });
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText('Shared with me/Owner · Shared/Note.md')).toBe('bravo');
+    expect(f.engine.runtime(ROOT_B)?.canHandleChanges()).toBe(true);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you']);
+  });
+
+  it('retries every frozen participant after a failed group intent and trigger regrant', async () => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll();
+    await f.engine.rootsSettled();
+    f.api.listRoots = async () => [];
+    vi.spyOn(f.registry, 'putCleanup').mockRejectedValueOnce(new Error('storage full'));
+    await expect(f.engine.stopRoot(ROOT_B, 'removed')).rejects.toThrow('storage full');
+    expect(f.engine.runtime(ROOT_A)?.cleanupFrozen).toBe(true);
+    expect(f.engine.runtime(ROOT_B)?.cleanupFrozen).toBe(true);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    f.clock.advance(1_000);
+    await f.engine.accessSettled;
+    expect(f.engine.runtime(ROOT_A)).toBeNull();
+    expect(f.engine.runtime(ROOT_B)?.canHandleChanges()).toBe(true);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText('Shared with me/Owner · Shared/Note.md')).toBe('bravo');
+    expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
   it('a lost adoption counts its copied row once and retires both stores', async () => {
@@ -1624,6 +1749,77 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
     expect(await f.vault.pathExists('A')).toBe(false);
     expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
+  });
+
+  it('owner trash preserves a disk save after a live editor freezes', async () => {
+    const f = await twoRootFixture();
+    // A newly auto-added owner root has no prior binding or shared access monitor.
+    const store = await openLocalStore('store-b', f.idb);
+    await store.setBinding(null);
+    store.close();
+    const server = await startTestServer();
+    try {
+      const { b, owner } = await attachTwoRoots(f, server);
+      f.docSockets[0]!.webSocket!.send = vi.fn();
+      owner.getText('content').insert(5, ' older edit');
+      await vi.waitFor(async () => expect(await b.store.noteUploads()).toHaveLength(1));
+      const put = f.registry.putCleanup.bind(f.registry);
+      vi.spyOn(f.registry, 'putCleanup').mockImplementationOnce(async (intent) => {
+        expect(b.cleanupFrozen).toBe(true);
+        expect(b.ownerEdit(NOTE_B)?.text).toBe('bravo older edit');
+        await put(intent);
+        await f.vault.writeText('B/Note.md', 'newer disk save');
+      });
+      const trash = f.vault.trash.bind(f.vault);
+      const trashed: string[] = [];
+      vi.spyOn(f.vault, 'trash').mockImplementation(async (path) => {
+        trashed.push(await f.vault.readText(path));
+        await trash(path);
+      });
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_B);
+      await f.engine.stopRoot(ROOT_B, 'removed');
+      expect(trashed).toEqual(['newer disk save']);
+    } finally { await f.engine.stop(); await server.stop(); }
+  });
+
+  it.each(['A', ''])('owner comparison defers without reading until the shared byte budget is available (top "%s")', async (top) => {
+    const f = await twoRootFixture();
+    const path = top ? 'A/Note.md' : 'Note.md';
+    if (!top) {
+      await f.registry.putRoot({ ...(await f.registry.roots())[0]!, path: '' });
+      await f.vault.rename('A/Note.md', path);
+    }
+    const store = await openLocalStore('store-a', f.idb);
+    const doc = new Y.Doc();
+    doc.getText('content').insert(0, 'pending');
+    await store.appendUpdate(NOTE_A, Y.encodeStateAsUpdate(doc), OP_A);
+    doc.destroy();
+    store.close();
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    const budget = f.engine['byteBudget'];
+    const put = f.registry.putCleanup.bind(f.registry);
+    const original = f.vault.readBinary.bind(f.vault);
+    const read = vi.spyOn(f.vault, 'readBinary');
+    let release: (() => void) | undefined;
+    vi.spyOn(f.registry, 'putCleanup').mockImplementationOnce(async (intent) => {
+      await put(intent);
+      read.mockClear();
+      release = budget.tryRead(INTERLEAVED_READ_LIMIT)!;
+    });
+    try {
+      await f.engine.stopRoot(ROOT_A, 'removed');
+      expect(read).not.toHaveBeenCalled();
+      expect(await f.registry.pendingCleanups()).toHaveLength(1);
+      expect(await f.vault.readText(path)).toBe('alpha');
+    } finally { release?.(); }
+    read.mockImplementationOnce(async (path) => {
+      expect(budget.canRead(INTERLEAVED_READ_LIMIT)).toBe(false);
+      return original(path);
+    });
+    await f.engine.resumeCleanups();
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    expect(budget.canRead(INTERLEAVED_READ_LIMIT)).toBe(true);
+    expect(await f.vault.pathExists(path)).toBe(false);
   });
 
   it.each([true, false])('owner trash uses the newest unsent text and never announces (disk ahead %s)', async (ahead) => {
@@ -4741,9 +4937,10 @@ async function cleanupFixture(withLostChild = false, reason: CleanupIntent['reas
   const f = await twoRootFixture({ roleA: 'editor' });
   const [parent, nested] = await f.registry.roots();
   const lost: RootRecord = { ...parent!, state: 'leaving' };
-  const mount: RootRecord = { ...nested!, state: 'setting-up', name: 'Shared', path: 'A/Shared',
+  // Pause these committed survivors for the manual phase tests without making them provisional.
+  const mount: RootRecord = { ...nested!, state: 'leaving', name: 'Shared', path: 'A/Shared',
     mount: { parentRootId: ROOT_A, mountNodeId: REMOTE_FOLDER } };
-  const keep: RootRecord = { ...nested!, state: 'setting-up', rootId: ROOT_OTHER, path: 'A/Keep',
+  const keep: RootRecord = { ...nested!, state: 'leaving', rootId: ROOT_OTHER, path: 'A/Keep',
     name: 'Keep', ownerName: 'Me', storeName: 'independent' };
   const roots = [lost];
   if (withLostChild) {

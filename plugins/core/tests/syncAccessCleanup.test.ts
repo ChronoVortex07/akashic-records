@@ -330,7 +330,7 @@ describe('host cleanup recovery', () => {
     } finally { await engine.stop(); await next.stop(); store.close(); registry.close(); }
   });
 
-  it.each(['intent', 'file', 'prune', 'store', 'root', 'before claim', 'after claim', 'after display'])(
+  it.each(['intent', 'file', 'prune', 'prune with replacement', 'store', 'root', 'before claim', 'after claim', 'after display'])(
     'cleanup restarts after every durable boundary (%s)', async (point) => {
     const { engine, registry, record, vault, placement, store, create } = await coldHost();
     const start = Notice.messages.length;
@@ -342,9 +342,10 @@ describe('host cleanup recovery', () => {
     if (point === 'intent') vi.spyOn(registry, 'putCleanup').mockImplementationOnce(async (...args) => {
       await save(...args); crash();
     });
-    if (point === 'file' || point === 'prune') {
+    if (point === 'file' || point.startsWith('prune')) {
       let interrupted = false;
       vi.spyOn(vault, 'removePermanent').mockImplementation(async (...args) => {
+        if (args[0] === placement) expect((await registry.pendingCleanups())[0]?.sealed).toContain(record.rootId);
         await remove(...args);
         if (!interrupted && args[0] === (point === 'file' ? `${placement}/Note.md` : 'Shared with me')) {
           interrupted = true;
@@ -371,7 +372,15 @@ describe('host cleanup recovery', () => {
       expect(intent).toMatchObject({ count: 1, noticeClaimed: ['after claim', 'after display'].includes(point) });
       await engine.stop();
       complete.mockClear();
+      if (point === 'prune with replacement') await vault.writeText(`${placement}/Mine.md`, 'unrelated');
       await next.startAll();
+      if (point === 'prune with replacement') {
+        expect(await vault.readText(`${placement}/Mine.md`)).toBe('unrelated');
+        expect(await registry.pendingCleanups()).toHaveLength(1);
+        expect(complete).not.toHaveBeenCalled();
+        expect(Notice.messages.slice(start)).toEqual([]);
+        return;
+      }
       await next.resumeCleanups();
       expect(complete).toHaveBeenCalledExactlyOnceWith(intent!.id);
       expect(await registry.pendingCleanups()).toEqual([]);
