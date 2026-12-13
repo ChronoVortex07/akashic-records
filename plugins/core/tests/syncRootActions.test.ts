@@ -1413,6 +1413,9 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
   const localItems = new Map<string, string[]>();
   const order: string[] = [];
   const memoryRegistry: Registry = {
+    placementRevision: 0, foreignPlacementPaths: async () => [],
+    pendingStops: async () => [],
+    retireCleanupPublication: vi.fn(),
     setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),
     pendingCleanups: vi.fn(async () => []),
     putCleanup: vi.fn(async () => undefined),

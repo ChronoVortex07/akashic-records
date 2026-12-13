@@ -1,5 +1,6 @@
 import type { CheckAccess } from './access';
 import { exactKind } from './accessCleanup';
+import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { RootKind } from './rootsContract';
 import { SyncApiError, type ShareGuard } from './api';
 import { nameKey, newId } from '@akashic-records/sync-shared';
@@ -81,6 +82,7 @@ export interface TreeRefusal {
 }
 
 interface TreeSyncDeps {
+  byteBudget?: ByteBudget;
   host?: TreeSyncHost;
   onQueueChange?: (refusedId?: string) => void;
   topDeleted?: () => boolean;
@@ -131,6 +133,7 @@ export class TreeSync {
   private readonly vaultId: string;
   private readonly deviceName: string;
   private readonly docs: DocHooks;
+  private readonly byteBudget: ByteBudget;
   private readonly files: FileHooks;
   private readonly maxFileBytes: () => number;
   private readonly runChange: (task: () => Promise<void>) => Promise<void>;
@@ -165,6 +168,7 @@ export class TreeSync {
     this.vaultId = deps.vaultId;
     this.deviceName = deps.deviceName;
     this.docs = deps.docs;
+    this.byteBudget = deps.byteBudget ?? new ByteBudget();
     this.files = deps.files;
     this.maxFileBytes = deps.maxFileBytes;
     this.runChange = deps.runChange ?? ((task) => task());
@@ -541,9 +545,12 @@ export class TreeSync {
     }
     const blockedPaths = this.queuedPaths(queued);
     const snapshotById = new Map(snapshot.nodes.map((node) => [node.id, node]));
+    const claimed = new Set<string>();
     const deferred: DeferredRemote[] = [];
 
     for (const node of orderParentsFirst(snapshot.nodes)) {
+      const destination = this.pathForNode(node);
+      if (destination !== null) claimed.add(pathKey(destination));
       if (node.mount !== null) {
         await this.applyMount(node);
         continue;
@@ -585,7 +592,7 @@ export class TreeSync {
     }
     for (const local of [...this.localNodes.values()]) {
       if (!missingIds.has(local.id) || local.parentId !== null && missingIds.has(local.parentId)) continue;
-      const removalIds = await this.removeTrackedEntries(local.id);
+      const removalIds = await this.removeTrackedEntries(local.id, claimed);
       await this.commitRemoval(local.id, undefined, true, undefined, removalIds);
     }
   }
@@ -1936,7 +1943,7 @@ export class TreeSync {
     await this.adapter.rename(from, to);
   }
 
-  private async removeTrackedEntries(nodeId: string): Promise<Set<string>> {
+  private async removeTrackedEntries(nodeId: string, claimed?: ReadonlySet<string>): Promise<Set<string>> {
     const ids = this.subtreeIds(nodeId);
     // Unsent creates belong to local edits, not to the remotely removed tree.
     for (const operation of await this.store.queued()) {
@@ -1948,9 +1955,12 @@ export class TreeSync {
       .map((id) => this.localNodes.get(id))
       .filter((node): node is LocalNode => node !== undefined);
     const mode = (this.roleGate?.role() ?? 'owner') === 'owner' ? 'trash' : 'permanent';
+    // A displaced ID still needs metadata and hook retirement. Neither an
+    // old path string nor a fresh sample of its new occupant conveys ownership.
+    const owns = (node: LocalNode) => this.index.byPath(node.path) === node.id && !claimed?.has(pathKey(node.path));
     const checkpoint: RemovalCheckpoint = async (id, state) => {
       const marked = { ...this.localNodes.get(id)! };
-      if (marked.removalProtected || (state === 'attempt' && (this.disposed || marked.removalAttempted))) {
+      if (!owns(marked) || marked.removalProtected || (state === 'attempt' && (this.disposed || marked.removalAttempted))) {
         throw new Error('Unverified child removal');
       }
       delete marked.removalAttempted;
@@ -1962,14 +1972,14 @@ export class TreeSync {
         if (state !== 'protect') throw error;
         // A transient abort must not turn the replacement into the next baseline.
         // Keep the veto in memory even if the idempotent protection write fails again.
-        this.applyNode(marked);
+        this.localNodes.set(id, marked);
         await save();
         return;
       }
-      this.applyNode(marked);
+      this.localNodes.set(id, marked);
       if (state === 'attempt' && this.disposed) throw new Error('Tree synchronization was disposed');
     };
-    await removeSyncedEntries(this.adapter, ownedTreeNodes(nodes), mode, (id, initial) => {
+    await removeSyncedEntries(this.adapter, ownedTreeNodes(nodes).filter(owns), mode, (id, initial) => {
       const node = this.localNodes.get(id)!;
       if (node.kind !== 'file') return this.docs.beforeRemoteRemoval?.(id, mode) ?? Promise.resolve();
       return initial
@@ -1981,7 +1991,7 @@ export class TreeSync {
       if (id === nodeId) return;
       await this.commitRemoval(id, undefined, this.localNodes.get(id)?.kind !== 'folder', undefined, new Set([id]));
       ids.delete(id);
-    }, checkpoint);
+    }, checkpoint, this.byteBudget, owns);
     return ids;
   }
 
@@ -2503,19 +2513,32 @@ async function removalIdentity(adapter: VaultAdapter, path: string, expected?: E
   return { revision, stat };
 }
 
-/** A failed lookup cannot erase a revision change observed on either side of it. */
+/** Recovery needs positive proof of the previous identity. An unavailable
+ * physical stat cannot release the durable veto on a later occupant. */
 async function changedDuringRemoval(adapter: VaultAdapter, path: string, expected: ExpectedRemoval): Promise<boolean> {
   if (adapter.fileRevision(path) !== expected.revision) return true;
   try {
     const stat = await adapter.stat(path, true);
     return !sameRemoval(expected, adapter.fileRevision(path), stat);
   } catch {
-    return adapter.fileRevision(path) !== expected.revision;
+    return true;
   }
 }
 
+async function removalDigest(adapter: VaultAdapter, path: string, size: number, budget: ByteBudget): Promise<string> {
+  // The tree queue must never wait behind the transfer it is retiring.
+  const release = size <= INTERLEAVED_READ_LIMIT && budget.tryRead(size);
+  if (!release) throw new Error('Unverified file removal');
+  try {
+    const bytes = await adapter.readBinary(path);
+    if (bytes.length !== size) throw new RemovalIdentityChanged();
+    return await sha256Bytes(bytes);
+  } finally { release(); }
+}
+
 async function removeTrackedFile(
-  adapter: VaultAdapter, file: LocalNode, prepare?: PrepareRemoval, checkpoint?: RemovalCheckpoint,
+  adapter: VaultAdapter, file: LocalNode, budget: ByteBudget, owns: (node: LocalNode) => boolean,
+  prepare?: PrepareRemoval, checkpoint?: RemovalCheckpoint,
 ): Promise<void> {
   const { path, id } = file;
   if (file.removalAttempted || file.removalProtected) {
@@ -2527,15 +2550,31 @@ async function removeTrackedFile(
   let changed = false;
   let armed = false;
   let started = false;
+  let digest: string | undefined;
+  let contentChecked = false;
+  const verifyContent = async () => {
+    if (digest === undefined) return;
+    if (!expected?.stat || await removalDigest(adapter, path, expected.stat.size, budget) !== digest) {
+      throw new RemovalIdentityChanged();
+    }
+    contentChecked = true;
+  };
   try {
     const initial = await removalIdentity(adapter, path);
     expected = initial;
+    const indexed = initial.stat && adapter.loadedKind(path);
+    if (initial.stat && indexed === null) {
+      digest = await removalDigest(adapter, path, initial.stat.size, budget);
+    }
     const prepared = await prepare?.(id, initial);
     if (prepared === 'placeholder-removed') throw new RemovalIdentityChanged();
     // Only a verified write already in flight can supersede the initial sample.
     const write = prepared?.write;
     if (write === null || write && write.path !== path) throw new RemovalIdentityChanged();
-    if (write) expected = { revision: write.revision, stat: write };
+    if (write) {
+      expected = { revision: write.revision, stat: write };
+      digest = undefined;
+    }
     const final = await removalIdentity(adapter, path, expected);
     expected = final;
     if (final.revision === null) throw new Error('Unverified file removal');
@@ -2545,12 +2584,19 @@ async function removeTrackedFile(
       return;
     }
     const placeholder = final.stat.size === 0 ? prepared?.placeholder : undefined;
+    const loaded = adapter.loadedKind(path);
+    if (loaded === 'folder' || (loaded === null) !== (digest !== undefined) || !write && indexed !== loaded) {
+      throw new Error(`Vault index disagrees at: ${path}`);
+    }
     const guard: RemovalGuard = {
+      ...(digest !== undefined && { verifyContent }),
       verify(latest) {
+        if (!owns(file)) throw new Error('Unverified child removal');
         if (!sameRemoval(final, adapter.fileRevision(path), latest)) {
           changed = true;
           throw new RemovalIdentityChanged();
         }
+        if (adapter.loadedKind(path) !== loaded) throw new Error(`Vault index disagrees at: ${path}`);
         if (prepared && !prepared.current() || placeholder && (!placeholder.owned() || adapter.loadedKind(path) !== 'file')) {
           throw new Error('Unverified child removal');
         }
@@ -2558,7 +2604,10 @@ async function removeTrackedFile(
       async beforeDelete() {
         armed = true;
         await checkpoint?.(id, 'attempt');
-        return () => { started = true; };
+        return () => {
+          if (digest !== undefined && !contentChecked) throw new RemovalIdentityChanged();
+          started = true;
+        };
       },
     };
     guard.verify(final.stat);
@@ -2572,11 +2621,16 @@ async function removeTrackedFile(
     // The adapter signals the exact point of no return. Never infer it from
     // an exception type, or use matching metadata to clear earlier doubt.
     if (!started) {
-      if (changed || error instanceof RemovalIdentityChanged || expected && await changedDuringRemoval(adapter, path, expected)) {
+      const doubtful = async () => {
+        if (expected && await changedDuringRemoval(adapter, path, expected)) return true;
+        try { await verifyContent(); } catch { return true; }
+        return false;
+      };
+      if (changed || error instanceof RemovalIdentityChanged || await doubtful()) {
         await checkpoint?.(id, 'protect');
       } else if (armed) {
         await checkpoint?.(id, 'retry');
-        if (expected && await changedDuringRemoval(adapter, path, expected)) await checkpoint?.(id, 'protect');
+        if (await doubtful()) await checkpoint?.(id, 'protect');
       }
     }
     throw error;
@@ -2589,6 +2643,8 @@ export async function removeSyncedEntries(
   beforeRemoval?: PrepareRemoval,
   afterRemoval?: (id: string) => Promise<void>,
   checkpoint?: RemovalCheckpoint,
+  budget = new ByteBudget(),
+  owns: (node: LocalNode) => boolean = () => true,
 ): Promise<void> {
   const matches = async (path: string, kind: 'file' | 'folder') => {
     // Permanent removal rechecks the physical kind itself, even for entries
@@ -2602,11 +2658,11 @@ export async function removeSyncedEntries(
     .sort((left, right) => right.path.length - left.path.length);
   for (const file of files) {
     if (mode === 'permanent' || file.removalAttempted || file.removalProtected) {
-      await removeTrackedFile(adapter, file, beforeRemoval, checkpoint);
+      await removeTrackedFile(adapter, file, budget, owns, beforeRemoval, checkpoint);
     } else if (await beforeRemoval?.(file.id) === 'placeholder-removed') {
       const after = await removalIdentity(adapter, file.path);
       if (after.stat || after.revision === null) throw new Error('Unverified child removal');
-    } else if (await matches(file.path, 'file')) await adapter.trash(file.path);
+    } else if (await matches(file.path, 'file') && owns(file)) await adapter.trash(file.path);
     await afterRemoval?.(file.id);
   }
   const folders = nodes.filter((node) => node.kind === 'folder')
@@ -2617,7 +2673,10 @@ export async function removeSyncedEntries(
     if (await matches(folder.path, 'folder')) {
       const { files, folders } = await adapter.listPath(folder.path);
       if (files.length || folders.length || adapter.canRemoveFolder?.(folder.path) === false) continue;
-      if (mode === 'permanent') await adapter.removePermanent(folder.path, 'folder');
+      if (!owns(folder)) continue;
+      if (mode === 'permanent') await adapter.removePermanent(folder.path, 'folder', {
+        verify() { if (!owns(folder)) throw new Error('Unverified folder removal'); },
+      });
       else await adapter.trash(folder.path);
     }
     await afterRemoval?.(folder.id);

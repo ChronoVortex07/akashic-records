@@ -402,7 +402,14 @@ describe('host cleanup recovery', () => {
     if (point === 'file' || point.startsWith('prune')) {
       let interrupted = false;
       vi.spyOn(vault, 'removePermanent').mockImplementation(async (...args) => {
-        if (args[0] === placement) expect((await registry.pendingCleanups())[0]?.sealed).toContain(record.rootId);
+        if (args[0] === placement) {
+          const claim = args[2]!.beforeDelete!;
+          args[2]!.beforeDelete = async () => {
+            const start = await claim();
+            expect((await registry.pendingCleanups())[0]?.sealed).toContain(record.rootId);
+            return start;
+          };
+        }
         await remove(...args);
         if (!interrupted && args[0] === (point === 'file' ? `${placement}/Note.md` : 'Shared with me')) {
           interrupted = true;

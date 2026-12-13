@@ -1,6 +1,6 @@
 import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
-import { containsPath, overlaps } from './accessCleanup';
+import { containsPath, overlaps, placementRenames, samePlacement } from './accessCleanup';
 import { pathKey } from './paths';
 import type { LocalChange, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
@@ -15,6 +15,7 @@ const ROOT_ID = 'rootId';
 const ACCOUNT_CURSOR = 'accountCursor';
 const AUTO_ADD = 'autoAdd';
 const STOPPED_ROOTS = 'stoppedRoots';
+const STOP_REQUESTS = 'stopRequests';
 const LOCAL_PATHS = 'localPaths';
 const INCLUDE_PATHS = 'includePaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
@@ -60,6 +61,7 @@ export interface RootRecord {
 }
 
 export type CleanupReason = 'removed' | 'left' | 'stop' | 'remote-delete' | 'owner-trash';
+export interface StopRequest { rootId: string; storeName: string; boundAt: number }
 export interface SurvivorMove {
   rootId: string;
   from: string;
@@ -135,15 +137,18 @@ export function accountScopeKey(scope: AccountScope): string {
   return encodeURIComponent(JSON.stringify([serviceIdentity(scope.serviceUrl), scope.userId]));
 }
 
-/** Only the successful claimant can cancel, and only before calling the deletion adapter. */
+/** Only the successful claimant can cancel, and only before the destructive call. */
 export type CancelUnusedSeal = () => Promise<void>;
 
 export interface Registry {
+  readonly placementRevision: number;
+  foreignPlacementPaths(): Promise<string[]>;
   setLeavePending(rootId: string, pending: boolean): Promise<void>;
   leavePending(rootId: string): Promise<boolean>;
   pendingCleanups(): Promise<CleanupIntent[]>;
+  retireCleanupPublication(intentId: string, root: RootRecord): Promise<RootRecord>;
   /** Progress is idempotent. Move reservations and top removals each have a single claimant. */
-  putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void | CancelUnusedSeal>;
+  putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string, stop?: StopRequest): Promise<void | CancelUnusedSeal>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
   /** The host supplies the physical creation time for every ownership check. */
@@ -157,7 +162,8 @@ export interface Registry {
   adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void>;
   readonly scope?: AccountScope;
   stopped(rootId: string): Promise<boolean>;
-  setStopped(rootId: string, stopped: boolean): Promise<void>;
+  pendingStops(): Promise<StopRequest[]>;
+  setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void>;
   close(): void;
   roots(): Promise<RootRecord[]>;
   putRoot(record: RootRecord): Promise<void>;
@@ -223,6 +229,9 @@ interface MigrationRegistry extends Registry {
   [WRITE_MIGRATION_STATE](state: MigrationState): Promise<void>;
 }
 
+// Scoped connections can outlive sign-out. Share invalidation across them.
+const revisions = new WeakMap<IDBFactory, Map<string, number>>();
+
 class IndexedDbRegistry implements Registry {
   private boundaryTail: Promise<unknown> = Promise.resolve();
   folderCreatedAt?: Registry['folderCreatedAt'];
@@ -232,7 +241,56 @@ class IndexedDbRegistry implements Registry {
     private readonly vaultDatabase: IDBDatabase,
     readonly scope?: AccountScope,
     private readonly migrationVault?: MigrationVault,
+    private readonly factory?: IDBFactory,
   ) {}
+
+  get placementRevision(): number {
+    return (this.factory && revisions.get(this.factory)?.get(this.vaultDatabase.name)) ?? 0;
+  }
+
+  private invalidatePlacements(): void {
+    if (!this.factory) return;
+    const vaults = revisions.get(this.factory) ?? new Map<string, number>();
+    vaults.set(this.vaultDatabase.name, this.placementRevision + 1);
+    revisions.set(this.factory, vaults);
+  }
+
+  /** Query the authoritative rows, including unopened scopes. A copied list
+   * in the vault DB could lag a committed placement after a crash. */
+  async foreignPlacementPaths(): Promise<string[]> {
+    if (!this.factory) throw new Error('Missing vault registry');
+    const vault = this.vaultDatabase.name;
+    const paths = new Set<string>();
+    for (const { name } of await this.factory.databases()) {
+      if (!name || name === this.database.name || name !== vault && !name.startsWith(vault + ':')) continue;
+      const source = await openDatabase(name, this.factory);
+      try {
+        const tx = source.transaction([ROOTS, META], 'readonly');
+        const meta = tx.objectStore(META);
+        const [rows, journals, deferred] = await Promise.all([
+          requestResult(tx.objectStore(ROOTS).getAll()), requestResult(meta.get(CLEANUPS)),
+          requestResult(meta.get(DEFERRED_VAULT_CHANGES)),
+        ]);
+        await transactionDone(tx);
+        if (!Array.isArray(rows) || !rows.every(isRootRecord)) throw new Error('Invalid vault placements');
+        // importUnscoped leaves original rows behind. Only the very same
+        // local store in our scope can account for such a duplicate.
+        const imported = name === vault && rows.length ? await this.roots() : [];
+        const addresses: string[] = [];
+        for (const root of rows) {
+          if (imported.some((own) => own.storeName === root.storeName && own.rootId === root.rootId)) continue;
+          addresses.push(root.path);
+          if (root.pendingPlacement) addresses.push(root.pendingPlacement.path);
+        }
+        for (const journal of cleanupRecords((journals as MetaRecord | undefined)?.value)) {
+          for (const move of journal.moves) addresses.push(move.from, move.to);
+        }
+        const changes = ((deferred as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
+        for (const path of [...addresses, ...placementRenames(addresses, changes.map(({ change }) => change))]) paths.add(path);
+      } finally { source.close(); }
+    }
+    return [...paths];
+  }
 
   private queueBoundary<T>(task: () => Promise<T>): Promise<T> {
     const result = this.boundaryTail.then(task);
@@ -244,7 +302,33 @@ class IndexedDbRegistry implements Registry {
     return cleanupRecords(await this.readMeta(CLEANUPS));
   }
 
-  async putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void | CancelUnusedSeal> {
+  /** A staged publication follows a completed local move. Retire only the
+   * publication captured by this cleanup, atomically with its journal copy. */
+  async retireCleanupPublication(intentId: string, root: RootRecord): Promise<RootRecord> {
+    const tx = this.database.transaction([ROOTS, META], 'readwrite');
+    const roots = tx.objectStore(ROOTS), meta = tx.objectStore(META);
+    const [current, stored] = await Promise.all([requestResult(roots.get(root.rootId)), requestResult(meta.get(CLEANUPS))]);
+    const rows = cleanupRecords((stored as MetaRecord | undefined)?.value);
+    const intent = rows.find((row) => row.id === intentId);
+    const saved = intent?.roots.find((row) => row.rootId === root.rootId);
+    const pending = root.pendingPlacement;
+    const physical = { ...root };
+    delete physical.pendingPlacement;
+    if (!intent || intent.cleared.includes(root.rootId) || intent.restricted || !pending || pending.path !== root.path ||
+      !saved || saved.pendingPlacement?.path !== root.path || !samePlacement(root, saved, pending.intentId) ||
+      !isRootRecord(current) || current.state === 'setting-up' ||
+      !(samePlacement(physical, current) || current.pendingPlacement?.path === root.path &&
+        samePlacement(root, current, pending.intentId))) throw new Error('Cleanup placement changed');
+    delete saved.pendingPlacement;
+    delete current.pendingPlacement;
+    roots.put(current);
+    meta.put({ key: CLEANUPS, value: rows });
+    await transactionDone(tx);
+    this.invalidatePlacements();
+    return current;
+  }
+
+  async putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string, stop?: StopRequest): Promise<void | CancelUnusedSeal> {
     cleanupRecords([intent], true);
     await this.changeCleanup(intent.id, (previous) => {
       if (claimRootId && (!previous || previous.moves.some((m) => m.rootId === claimRootId))) {
@@ -272,7 +356,7 @@ class IndexedDbRegistry implements Registry {
       }
       cleanupRecords([next], true);
       return next;
-    });
+    }, stop);
     if (!sealRootId) return;
     const id = intent.id;
     let used = false;
@@ -305,10 +389,16 @@ class IndexedDbRegistry implements Registry {
     return claimed;
   }
 
-  private async changeCleanup(id: string, change: (intent?: CleanupIntent) => CleanupIntent | undefined): Promise<void> {
+  private async changeCleanup(id: string, change: (intent?: CleanupIntent) => CleanupIntent | undefined,
+    stop?: StopRequest): Promise<void> {
     assertRootId(id);
     const transaction = this.database.transaction(META, 'readwrite');
     const meta = transaction.objectStore(META);
+    if (stop) {
+      const saved = await requestResult(meta.get(STOP_REQUESTS)) as MetaRecord | undefined;
+      if (!stopRequests(saved?.value).some((r) => r.rootId === stop.rootId && r.storeName === stop.storeName &&
+        r.boundAt === stop.boundAt)) throw new Error('Stop binding changed');
+    }
     const current = await requestResult(meta.get(CLEANUPS)) as MetaRecord | undefined;
     const rows = cleanupRecords(current?.value);
     const index = rows.findIndex((row) => row.id === id);
@@ -324,6 +414,7 @@ class IndexedDbRegistry implements Registry {
       meta.put({ key: CLEANUPS, value: rows });
     }
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   async pendingAdoptions(): Promise<Adoption[]> {
@@ -349,6 +440,7 @@ class IndexedDbRegistry implements Registry {
     const previous = await requestResult(meta.get(ADOPTIONS)) as MetaRecord | undefined;
     meta.put({ key: ADOPTIONS, value: change(adoptionRecords(previous?.value)) });
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void> {
@@ -415,6 +507,7 @@ class IndexedDbRegistry implements Registry {
     const transaction = this.database.transaction(ROOTS, 'readwrite');
     transaction.objectStore(ROOTS).put(clean);
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   // Keep the decision on its placement. Retirement deletes it atomically and
@@ -457,9 +550,11 @@ class IndexedDbRegistry implements Registry {
       }
     }
     transaction.objectStore(ROOTS).delete(rootId);
+    await changeStopRequest(transaction.objectStore(META), rootId);
     deleteByRoot(transaction.objectStore(LOCAL_ITEMS), rootId);
     deleteByRoot(transaction.objectStore(DOWNLOAD_MODES), rootId);
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   async localItems(rootId: string): Promise<string[]> {
@@ -640,6 +735,7 @@ class IndexedDbRegistry implements Registry {
     }
     store.put({ key: DEFERRED_VAULT_CHANGES, value: pending });
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   async completeVaultChange(id: string): Promise<void> {
@@ -808,6 +904,7 @@ class IndexedDbRegistry implements Registry {
       meta.put({ key: INCLUDE_PATHS, value: [...new Set(includes.map(rebase))] });
     }
     await transactionDone(transaction);
+    this.invalidatePlacements();
     if (this.vaultDatabase !== this.database) {
       const finish = this.vaultDatabase.transaction(META, 'readwrite');
       const meta = finish.objectStore(META);
@@ -851,10 +948,25 @@ class IndexedDbRegistry implements Registry {
     return ((await this.readMeta(STOPPED_ROOTS) ?? []) as string[]).includes(rootId);
   }
 
-  async setStopped(rootId: string, stopped: boolean): Promise<void> {
+  async pendingStops(): Promise<StopRequest[]> {
+    return stopRequests(await this.readMeta(STOP_REQUESTS));
+  }
+
+  async setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void> {
     assertRootId(rootId);
-    const transaction = this.database.transaction(META, 'readwrite');
+    const transaction = this.database.transaction([ROOTS, META], 'readwrite');
     const store = transaction.objectStore(META);
+    if (request) {
+      const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
+      // An unregistered cold legacy binding can request a tracked-only sweep.
+      // This marker never supplies a path or substitutes for a registration.
+      if (!stopped || request.rootId !== rootId || root !== undefined && (!isRootRecord(root) ||
+        root.role === 'owner' || root.state === 'setting-up' || root.storeName !== request.storeName)) {
+        throw new Error('Stop binding changed');
+      }
+    }
+    // The preference outlives retirement. The request belongs to this binding only.
+    if (request || !stopped) await changeStopRequest(store, rootId, request);
     const current = await requestResult(store.get(STOPPED_ROOTS)) as MetaRecord | undefined;
     const ids = new Set((current?.value ?? []) as string[]);
     if (stopped) ids.add(rootId);
@@ -949,7 +1061,7 @@ export async function openRegistry(
     await migrateVaultReservations(vaultDatabase, name, idb, adapter);
     if (scope !== undefined) database = await openDatabase(`${name}:${accountScopeKey(scope)}`, idb);
     if (scope !== undefined) await importUnscoped(database, name, idb, scope);
-    return new IndexedDbRegistry(database, vaultDatabase, scope, adapter);
+    return new IndexedDbRegistry(database, vaultDatabase, scope, adapter, idb);
   } catch (error) { database.close(); vaultDatabase.close(); throw error; }
 }
 
@@ -1294,6 +1406,20 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
     (value.restorePending === undefined || value.restorePending === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
+}
+
+function stopRequests(value: unknown): StopRequest[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((row): row is StopRequest => isObject(row) && isId(row.rootId) &&
+    typeof row.storeName === 'string' && isCursor(row.boundAt))) throw new Error('Invalid Stop requests');
+  return value;
+}
+
+async function changeStopRequest(store: IDBObjectStore, rootId: string, request?: StopRequest): Promise<void> {
+  const current = await requestResult(store.get(STOP_REQUESTS)) as MetaRecord | undefined;
+  const requests = stopRequests(current?.value).filter((row) => row.rootId !== rootId);
+  if (request) requests.push(request);
+  store.put({ key: STOP_REQUESTS, value: stopRequests(requests) });
 }
 
 function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {

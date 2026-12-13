@@ -1598,6 +1598,7 @@ export class RootRuntime {
       // Every MarkdownView is owned by Obsidian, including preview and a source view still awaiting CM binding.
       docs.isOpenInEditor = (nodeId) => this.workspaceLive.has(nodeId) || this.explicitLive.has(nodeId);
       tree = new TreeSync({
+        byteBudget,
         host: this.treeHost,
         topDeleted: this.topDeleted,
         onQueueChange: (refusedId) => {

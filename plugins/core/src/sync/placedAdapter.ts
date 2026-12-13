@@ -23,6 +23,7 @@ export class PlacedRootAdapter implements VaultAdapter {
     private readonly deleteReceipts?: PluginDeleteReceipts,
     private readonly placementSettled?: () => Promise<void>,
     private readonly placementVersion: () => unknown = () => this.root(),
+    private readonly removalProof?: (path: string, emptyPlaceholder: boolean) => Promise<() => boolean>,
   ) {}
 
   get configDir(): string {
@@ -111,14 +112,20 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.adapter.createTextFile(this.requiredVaultPath(path), text);
   }
 
-  deleteFile(path: string, guard?: RemovalGuard): Promise<void> {
+  async deleteFile(path: string, guard?: RemovalGuard): Promise<void> {
     const vaultPath = this.requiredVaultPath(path);
     const version = this.placementVersion();
-    return this.pluginDelete(vaultPath, () => guard ? this.adapter.deleteFile(vaultPath, {
+    const revision = this.adapter.fileRevision(vaultPath);
+    // Eviction also uses deleteFile for verified downloaded bytes.
+    const before = !guard && this.removalProof ? await this.adapter.stat(vaultPath, true) : undefined;
+    const current = await this.removalProof?.(vaultPath, before?.size === 0);
+    return this.pluginDelete(vaultPath, () => guard || current ? this.adapter.deleteFile(vaultPath, {
       ...guard,
       verify: (stat) => {
-        guard.verify(stat);
-        if (this.placementVersion() !== version || this.requiredVaultPath(path) !== vaultPath) {
+        guard?.verify(stat);
+        if (revision === null || this.adapter.fileRevision(vaultPath) !== revision ||
+          before !== undefined && (!before || stat?.size !== before.size || stat.mtime !== before.mtime) ||
+          current?.() === false || this.placementVersion() !== version || this.requiredVaultPath(path) !== vaultPath) {
           throw new Error('Unverified root placement');
         }
       },
@@ -139,15 +146,16 @@ export class PlacedRootAdapter implements VaultAdapter {
     };
     const vaultPath = removalPath();
     if (vaultPath === null) throw new Error('Path is outside this root');
+    await this.placementSettled?.();
+    const current = await this.removalProof?.(vaultPath, false);
     const verify = () => {
       const root = this.root(), placements = this.placements();
       const indexed = placements.root(root.rootId);
-      if (indexed?.path !== root.path || indexed.kind !== root.kind || version !== this.placementVersion() ||
+      if (current?.() === false || indexed?.path !== root.path || indexed.kind !== root.kind || version !== this.placementVersion() ||
         removalPath() !== vaultPath) {
         throw new Error('Unverified root placement');
       }
     };
-    await this.placementSettled?.();
     verify();
     await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, {
       ...guard,
@@ -185,6 +193,8 @@ export class PlacedRootAdapter implements VaultAdapter {
     if (visible !== null && this.placements().mountAt(this.root().rootId, visible) !== null) return;
     const vaultPath = this.requiredVaultPath(path);
     if (!await this.physicallySafeToTrash(vaultPath)) return;
+    const current = await this.removalProof?.(vaultPath, false);
+    if (current?.() === false || this.requiredVaultPath(path) !== vaultPath) throw new Error('Unverified root placement');
     await this.pluginDelete(vaultPath, () => this.adapter.trash(vaultPath));
   }
 

@@ -1142,6 +1142,34 @@ describe('TreeSync remote reconciliation', () => {
     expect((await store.nodes()).map((stored) => stored.path)).toEqual(['Note.md']);
   });
 
+  it.each(['viewer', 'editor'] as const)('retiring a displaced id preserves the relist replacement for a %s', async (role) => {
+    const store = await makeStore();
+    const adapter = new MemoryVault({ 'Note.md': 'old work' });
+    await store.mutate({ putNodes: [localNode()] });
+    const gate = new RoleGate({ adapter, store, clock: { now: () => 0 }, notice: vi.fn(),
+      tree: { trackedNodes: () => new Map(), restore: vi.fn() } });
+    await gate.initialize({ serviceUrl: 'https://example.test', vaultId: VAULT_ID, userId: CHILD_ID,
+      vaultName: 'Shared', boundAt: 0, role });
+    const docs = new RecordingDocs();
+    const changed = docs.noteChangedRemotely.bind(docs);
+    docs.noteChangedRemotely = async (ids) => {
+      await changed(ids);
+      if (ids.includes(CHILD_ID)) await adapter.writeText('Note.md', 'new content');
+    };
+    const tree = new TreeSync({ store, adapter, roleGate: gate, docs, files: new RecordingFiles(),
+      api: { getTree: async () => ({ seq: 2, nodes: [view({ id: CHILD_ID, text_sha256: 'a'.repeat(64) })] }),
+        applyOps: vi.fn() }, vaultId: VAULT_ID, deviceName: 'Phone', maxFileBytes: () => 268_435_456 });
+    try {
+      await tree.start();
+      await tree.relist();
+      expect(await adapter.readText('Note.md')).toBe('new content');
+      expect(tree.shareableNodeId('Note.md', 'note')).toBe(CHILD_ID);
+      expect(docs.removed).toContain(NOTE_ID);
+      expect((await store.nodes()).map((n) => n.id)).not.toContain(NOTE_ID);
+      if (role === 'editor') expect(await adapter.readText('Note (from Phone).md')).toBe('old work');
+    } finally { tree.dispose(); gate.dispose(); store.close(); }
+  });
+
   it('keeps a newly queued conflict copy protected through the rest of a relist', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'Note.md': 'local-only text' });

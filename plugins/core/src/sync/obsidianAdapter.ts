@@ -1,4 +1,4 @@
-import { validateName } from '@akashic-records/sync-shared';
+import { nameKey, validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
 import { physicalKind, removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry,
@@ -64,6 +64,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
   }
 
   async pathExists(path: string): Promise<boolean> {
+    if (nameKey(path.split('/')[0]!) === '.trash') throw new Error('Invalid vault path');
     if (path && path.split('/').some((part) => validateName(part) !== null)) {
       return await physicalKind(this.app.vault.adapter, path, removalSegments(path, this.configDir)) !== null;
     }
@@ -198,12 +199,12 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
       const children = await raw.list(path);
       if (children.files.length || children.folders.length) throw new Error(`Folder is not empty: ${path}`);
     }
-    return this.verifiedDelete(path, loaded, stat, guard, () => this.removeEntry(path, kind, loaded));
+    return this.verifiedDelete(path, loaded, stat, guard, () => this.removeEntry(path, kind, loaded), kind);
   }
 
   private async verifiedDelete(
     path: string, loaded: TAbstractFile | null, stat: { size: number; mtime: number } | null,
-    guard: RemovalGuard | undefined, remove: () => Promise<void>,
+    guard: RemovalGuard | undefined, remove: () => Promise<void>, kind: LocalEntry['kind'] = 'file',
   ): Promise<void> {
     const verify = (current: typeof stat) => {
       guard?.verify(current);
@@ -217,7 +218,18 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
       // The file can acquire an alias or a new occupant during the IndexedDB write.
       const start = await guard.beforeDelete();
       const physical = await physicalKind(this.app.vault.adapter, path, removalSegments(path, this.configDir));
-      verify(physical === 'file' ? await this.stat(path, true) : null);
+      const raw = this.app.vault.adapter;
+      const info = physical === kind ? await raw.stat(path) : null;
+      const latest = info?.type === kind ? info : null;
+      if (latest && kind === 'folder') {
+        const children = await raw.list(path);
+        if (children.files.length || children.folders.length) throw new Error('Folder is not empty');
+      }
+      verify(latest);
+      if (guard.verifyContent) {
+        await guard.verifyContent();
+        verify(latest);
+      }
       start();
     }
     return remove();

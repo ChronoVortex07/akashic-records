@@ -1,6 +1,6 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 
-import { physicalKind, removalSegments, type RawVaultAdapter, type VaultAdapter } from './adapter';
+import { physicalKind, removalSegments, type LocalChange, type RawVaultAdapter, type VaultAdapter } from './adapter';
 import type { ByteBudget } from './byteBudget';
 import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
@@ -50,6 +50,8 @@ export interface SweepInput {
   };
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
+  /** Synchronous veto for changes during adapter verification. */
+  stillCurrent?: (path: string) => boolean;
   protectedPaths: readonly string[];
   /** Never enter a returned source. Its absence still permits removing an empty parent. */
   vacated?: readonly string[];
@@ -80,14 +82,35 @@ export function overlaps(paths: readonly string[], path: string): boolean {
   return paths.some((other) => containsPath(other, path) || containsPath(path, other));
 }
 
+/** A rename is evidence of a possible location, never authority to sweep it.
+ * Carry every possible address forward through subsequent ancestor moves. */
+export function placementRenames(placements: readonly string[], changes: Iterable<LocalChange>): string[] {
+  const addresses = new Set(placements);
+  const protectedPaths = new Set<string>();
+  for (const change of changes) {
+    if (change.type !== 'rename' || change.oldPath === change.path) continue;
+    for (const path of [...addresses]) {
+      if (!containsPath(change.oldPath, path)) continue;
+      protectedPaths.add(change.oldPath).add(change.path);
+      const suffix = path.split('/').slice(change.oldPath.split('/').length);
+      const destination = [change.path, ...suffix].join('/');
+      addresses.add(destination);
+      protectedPaths.add(destination);
+    }
+  }
+  return [...protectedPaths];
+}
+
 async function empty(adapter: VaultAdapter, path: string): Promise<boolean> {
   const { files, folders } = await adapter.listPath(path);
   return !files.length && !folders.length;
 }
 
 async function removeEntry(adapter: Pick<RawVaultAdapter, 'removePermanent'>, receipts: PluginDeleteReceipts,
-  protectedPaths: readonly string[], path: string, kind: RootRecord['kind'], check?: () => boolean, signal?: AbortSignal): Promise<void> {
+  protectedPaths: readonly string[], path: string, kind: RootRecord['kind'], check?: () => boolean, signal?: AbortSignal,
+  beforeDelete?: () => Promise<() => void>): Promise<void> {
   await receipts.perform(path, () => adapter.removePermanent(path, kind, {
+    beforeDelete,
     verify() {
       signal?.throwIfAborted();
       if (overlaps(protectedPaths, path) || check?.() === false) throw new Error('Cleanup boundary changed');
@@ -121,7 +144,8 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (!await verify() || overlaps(protectedPaths, path)) return;
     if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
-    const check = () => revision === undefined || adapter.fileRevision(path) === revision;
+    const check = () => input.stillCurrent?.(path) !== false &&
+      (revision === undefined || adapter.fileRevision(path) === revision);
     const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check();
     const trash = kind === 'file' && input.ownerTrash;
     const placeholder = kind === 'file' && input.placeholders?.has(path);
@@ -149,25 +173,42 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
       }
     }
     input.signal?.throwIfAborted();
-    if (path === top) {
-      const cancel = await input.sealTop?.();
-      let ready = false;
-      try {
-        // A save can reach disk during the journal write, before its vault
-        // event. A veto here is still provably before any removal attempt.
-        if (!await verified() || (trash || placeholder) && !loadedFile()) {
-          deferred = true;
-          return;
-        }
-        input.signal?.throwIfAborted();
-        ready = true;
-      } finally {
-        if (!ready) await cancel?.();
+    const seal = path === top ? input.sealTop : undefined;
+    let cancel: void | CancelUnusedSeal = undefined;
+    let attempted = false;
+    const start = () => { attempted = true; };
+    const claim = async () => {
+      cancel = await seal?.();
+      if (!await verified() || placeholder && !loadedFile()) throw new Error('Cleanup boundary changed');
+      input.signal?.throwIfAborted();
+      return start;
+    };
+    try {
+      if (!emptyPlaceholder && !trash) {
+        await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal, seal && claim);
+        return;
       }
+      // Owner trash and placeholder retirement require a loaded file. A
+      // write may have reached disk during the seal, ahead of its vault event.
+      if (seal) {
+        cancel = await seal();
+        if (!await verified() || !loadedFile()) { deferred = true; return; }
+      }
+      input.signal?.throwIfAborted();
+      await receipts.perform(path, () => {
+        if (emptyPlaceholder) return adapter.deleteFile(path, {
+          verify(stat) {
+            input.signal?.throwIfAborted();
+            if (stat?.size !== 0 || !loadedFile()) throw new Error('Cleanup boundary changed');
+          },
+          beforeDelete: async () => start,
+        });
+        start();
+        return adapter.trash(path);
+      }, true);
+    } finally {
+      if (!attempted) await cancel?.();
     }
-    if (emptyPlaceholder || trash) {
-      await receipts.perform(path, () => emptyPlaceholder ? adapter.deleteFile(path) : adapter.trash(path), true);
-    } else await removeEntry(adapter, receipts, protectedPaths, path, kind, check, input.signal);
   };
   // Owner trash has authority over tracked content only. Do not even
   // descend into unrelated folders that happen to share the placement.
@@ -257,7 +298,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
 
 export async function prunePlacementParents(adapter: VaultAdapter, registry: Registry, path: string,
   protectedPaths: readonly string[], receipts: PluginDeleteReceipts, verify?: () => Promise<boolean>,
-  signal?: AbortSignal): Promise<void> {
+  signal?: AbortSignal, stillCurrent?: (path: string) => boolean): Promise<void> {
   if (!path) return;
   const parts = removalSegments(path, adapter.configDir);
   while (parts.length > 1) {
@@ -269,7 +310,7 @@ export async function prunePlacementParents(adapter: VaultAdapter, registry: Reg
     if (kind !== 'folder' || !(await registry.createdFolders()).includes(parent) ||
       !await empty(adapter, parent) || await verify?.() === false ||
       overlaps(protectedPaths, parent) || !(await registry.createdFolders()).includes(parent)) return;
-    await removeEntry(adapter, receipts, protectedPaths, parent, 'folder', undefined, signal);
+    await removeEntry(adapter, receipts, protectedPaths, parent, 'folder', () => stillCurrent?.(parent) !== false, signal);
     await registry.setCreatedFolder(parent, false);
   }
 }

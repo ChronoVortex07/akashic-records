@@ -2122,6 +2122,61 @@ describe('FileManager', () => {
       } finally { finish.resolve(); f.close(); }
     });
 
+  it('retains the veto if checkpoint verification and recovery both lack a physical stat', async () => {
+    const f = await sharedFolderRemoval();
+    f.vault.addHiddenFile(f.path, 'shared');
+    let outage = false;
+    const stat = f.vault.stat.bind(f.vault);
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (...args) => {
+      if (outage) throw new Error('stat outage');
+      return stat(...args);
+    });
+    const mutate = f.store.mutate.bind(f.store);
+    vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+      await mutate(mutation);
+      if (mutation.putTreeNodes?.some((node) => node.id === FILE && node.removalAttempted)) outage = true;
+    });
+    try {
+      await expect(f.remove()).rejects.toThrow('stat outage');
+      expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id: FILE, removalProtected: true }));
+      f.vault.addHiddenFile(f.path, 'secret');
+      outage = false;
+      await expect(f.restart()).rejects.toThrow('Unverified');
+      expect(await f.vault.readText(f.path)).toBe('secret');
+    } finally { f.close(); }
+  });
+
+  it.each(['same stat', 'stat unavailable'])('keeps an unindexed checkpoint replacement through restart (%s)', async (fault) => {
+    const f = await sharedFolderRemoval();
+    f.vault.addHiddenFile(f.path, 'shared');
+    const original = await f.vault.stat(f.path, true);
+    const stat = f.vault.stat.bind(f.vault);
+    let replaced = false, unavailable = false;
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (path, physical) => {
+      if (path !== f.path || !physical || !replaced) return stat(path, physical);
+      if (unavailable) throw new Error('stat unavailable');
+      return stat(path, physical);
+    });
+    const mutate = f.store.mutate.bind(f.store);
+    vi.spyOn(f.store, 'mutate').mockImplementation(async (mutation) => {
+      await mutate(mutation);
+      if (!replaced && mutation.putTreeNodes?.some((node) => node.id === FILE && node.removalAttempted)) {
+        replaced = true;
+        unavailable = fault === 'stat unavailable';
+        f.vault.addHiddenFile(f.path, 'secret');
+        if (!unavailable) f.vault['hiddenEntries'].get(f.path)!.mtime = original!.mtime;
+      }
+    });
+    try {
+      await expect.soft(f.remove()).rejects.toThrow();
+      expect(replaced).toBe(true);
+      unavailable = false;
+      await expect.soft(f.restart()).rejects.toThrow('Unverified');
+      expect(await f.vault.readBinary(f.path)).toEqual(bytes('secret'));
+      expect(await f.store.deferred()).toMatchObject([{ event: f.event }]);
+    } finally { f.close(); }
+  });
+
   it('protects a private replacement reaching disk during the removal checkpoint before its vault event', async () => {
     const f = await sharedFolderRemoval();
     f.vault.addHiddenFile(f.path, 'shared');

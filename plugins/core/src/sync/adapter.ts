@@ -15,6 +15,8 @@ export interface LocalDirectoryListing {
 export interface RemovalGuard {
   /** Synchronous veto, including after any wait for the durable checkpoint. */
   verify(stat: { size: number; mtime: number } | null): void;
+  /** Unindexed files have no stable vault object to compare after checkpointing. */
+  verifyContent?(): Promise<void>;
   /** Only the verified adapter may arm an attempt. After rechecking, call the
    * returned function synchronously with issuing the actual deletion. */
   beforeDelete?(): Promise<() => void>;
@@ -53,7 +55,7 @@ export interface VaultAdapter {
   createTextFile(path: string, text: string): Promise<boolean>;
   /** Creates a zero-byte file only when the exact path is unoccupied. */
   createEmptyFile(path: string): Promise<boolean>;
-  /** Permanently deletes a file. Reserved for plugin-created empty placeholders. */
+  /** Retires an empty placeholder or a verified download being evicted. */
   deleteFile(path: string, verify?: RemovalGuard): Promise<void>;
   /** False when a filtered listing hides a protected placement or local boundary. */
   canRemoveFolder?(path: string): boolean;

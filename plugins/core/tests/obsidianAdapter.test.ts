@@ -288,6 +288,28 @@ describe('ObsidianVaultAdapter', () => {
       } finally { tree.dispose(); roleGate.dispose(); store.close(); }
     });
 
+  it('checks the unindexed digest after the final physical lookup and before raw removal', async () => {
+    const { adapter, vault, raw, hidden } = deletionFixture();
+    const path = 'Note.md';
+    hidden.set(path, 'file');
+    let text = 'shared', armed = false;
+    raw.stat.mockImplementation(async () => {
+      if (armed) text = 'secret';
+      return { type: 'file', size: 6, mtime: 1 };
+    });
+    Object.assign(vault.adapter, { readBinary: async () => new TextEncoder().encode(text).buffer });
+    const node = { id: '1'.repeat(32), parentId: null, name: path, path, kind: 'note' as const,
+      revision: 1, mtime: 1, size: 6, syncedSha256: null };
+    const states: string[] = [];
+    await expect(removeSyncedEntries(adapter, [node], 'permanent', undefined, undefined, async (_, state) => {
+      states.push(state);
+      if (state === 'attempt') armed = true;
+    })).rejects.toThrow('Unverified');
+    expect(states).toEqual(['attempt', 'protect']);
+    expect(raw.remove).not.toHaveBeenCalled();
+    expect(text).toBe('secret');
+  });
+
   it('rechecks exact physical names after the verified removal checkpoint', async () => {
     const { adapter, vault, raw, hidden } = deletionFixture();
     const file = await vault.create('Note.md', 'shared');
@@ -408,6 +430,13 @@ describe('ObsidianVaultAdapter', () => {
     await adapter.removePermanent('A', 'folder');
     expect([...hidden.keys()]).toEqual(['AB', 'AB/.item*']);
     expect(vault.trash).not.toHaveBeenCalled();
+  });
+
+  it('refuses a raw trash existence probe before any filesystem call', async () => {
+    const { adapter, raw } = deletionFixture();
+    for (const path of ['.trash', '.TRasH/Note.md']) await expect(adapter.pathExists(path)).rejects.toThrow();
+    expect(raw.exists).not.toHaveBeenCalled();
+    expect(raw.list).not.toHaveBeenCalled();
   });
 
   it('rejects ambiguous, traversing and protected paths before accessing them', async () => {

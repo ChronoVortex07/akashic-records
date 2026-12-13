@@ -533,6 +533,9 @@ function setup(
   let accountListener: ((seq: number) => void) | null = null;
   let accountError: string | null = null;
   const registry: Registry = {
+    placementRevision: 0, foreignPlacementPaths: async () => [],
+    pendingStops: async () => [],
+    retireCleanupPublication: vi.fn(),
     setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),
     pendingCleanups: vi.fn(async () => []),
     putCleanup: vi.fn(async () => undefined),
