@@ -152,11 +152,17 @@ export class AccountSync {
 
   private async apply(event: AccountFeedEvent, generation: number): Promise<void> {
     this.checkpoint(generation);
+    const pending = this.coordinator.wait(event.rootId);
+    if (pending) {
+      const held = this.engine.rootRecord(event.rootId);
+      const result = await pending;
+      this.checkpoint(generation);
+      // A held root may have just been left or retained with a different role.
+      // Do not replay pre-decision metadata over the authenticated outcome.
+      if (event.kind !== 'root.removed' && (held || result === 'cancelled')) return;
+    }
     if (event.kind === 'root.added') {
       if (event.root === null) return;
-      const pending = this.coordinator.wait(event.rootId);
-      if (pending !== null && await pending === 'cancelled') return;
-      this.checkpoint(generation);
       if (event.root.parent !== null && this.engine.rootRecord(event.root.parent.rootId) !== null) {
         await this.engine.mountRoot(event.root);
         return;
@@ -181,11 +187,6 @@ export class AccountSync {
       return;
     }
     if (event.kind === 'root.removed') {
-      const pending = this.coordinator.wait(event.rootId);
-      if (pending) {
-        await pending;
-        this.checkpoint(generation);
-      }
       // A cold registry entry (including a mount) has no runtime yet. The host
       // checks the current listing for both this hint and snapshot gaps.
       await this.engine.stopRoot(event.rootId, 'removed');
@@ -208,10 +209,12 @@ export class AccountSync {
     const visible = new Map(roots.map((root) => [root.id, root]));
     const paths = new Map(placements.map(({ rootId, path }) => [rootId, path]));
     const heldRoots = await this.registry.roots();
+    const coordinated = new Set<string>();
     this.checkpoint(generation);
     for (const held of heldRoots) {
       const pending = this.coordinator.wait(held.rootId);
       if (pending !== null) {
+        coordinated.add(held.rootId);
         await pending;
         this.checkpoint(generation);
         continue; // The snapshot's placement predates the coordinated action.
@@ -233,6 +236,7 @@ export class AccountSync {
     const autoAdd = await this.registry.autoAdd();
     this.checkpoint(generation);
     for (const root of roots) {
+      if (coordinated.has(root.id)) continue;
       const pending = this.coordinator.wait(root.id);
       if (pending !== null && await pending === 'cancelled') continue;
       this.checkpoint(generation);

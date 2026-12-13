@@ -1100,32 +1100,13 @@ export default class AkashicRecordsPlugin extends Plugin {
 
   async leaveSharedVault(): Promise<void> {
     const binding = this.syncBinding;
-    const engine = this.syncEngine;
-    const monitor = engine?.accessMonitor;
-    if (
-      this.disposed || binding === null || !isSharedBinding(binding)
-      || engine === null || monitor === null || monitor === undefined
-    ) return;
-    const confirmed = await confirmAction(
-      this.app,
-      `Leave ${binding.vaultName}? Synced files on this device will be moved to Obsidian's trash.`,
-    );
-    if (!confirmed || this.disposed || this.syncBinding !== binding || this.syncEngine !== engine) return;
+    const actions = this.currentRootActions();
+    if (this.disposed || !binding || !isSharedBinding(binding) || !actions) return;
     try {
-      await this.createSyncApi().leave(binding.vaultId);
-    } catch {
-      if (!this.disposed) new Notice(`Could not leave ${binding.vaultName}. Try again.`);
-      return;
-    }
-    this.closeSyncModals();
-    try {
-      await monitor.check('left');
-      await engine.accessSettled;
-    } catch {
-      if (!this.disposed) {
-        new Notice(
-          `You left ${binding.vaultName}, but cleanup on this device did not finish. Restart Obsidian to try again.`,
-        );
+      await actions.leave(binding.vaultId);
+    } catch (error) {
+      if (!this.disposed && this.currentRootActions() === actions) {
+        new Notice(error instanceof Error ? error.message : `Could not leave ${binding.vaultName}. Try again.`);
       }
     }
   }

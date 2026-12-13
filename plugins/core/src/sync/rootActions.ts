@@ -17,6 +17,7 @@ import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordin
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
 export type LeaveReadiness = { state: 'ready' | 'blocked' | 'offline'; count: number };
+export type LeaveOutcome = 'left' | 'kept';
 
 export interface RootActionEngine extends CompanionEngine {
   pendingMount(rootId: string): Promise<void> | undefined;
@@ -35,7 +36,8 @@ export interface RootActionEngine extends CompanionEngine {
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   prepareLeave(rootId: string, progress: (count: number) => void, signal: AbortSignal): Promise<LeaveReadiness>;
   finishLeave(rootId: string, committed: boolean): Promise<void>;
-  setLeaving(rootId: string, leaving: boolean): Promise<void>;
+  leaveOnline(rootId: string): boolean;
+  postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome>;
   rollbackRootSetup(rootId: string): Promise<void>;
   placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
@@ -173,6 +175,8 @@ export interface RootActionPromptRequest {
   message: string;
   paths?: readonly string[];
   actions: RootActionChoice[];
+  signal?: AbortSignal;
+  onProgress?: (setMessage: (message: string) => void) => () => void;
 }
 
 export type RootActionPrompt = (request: RootActionPromptRequest) => Promise<string | null>;
@@ -212,6 +216,7 @@ export class RootActions {
   private retryDelay = 1_000;
   private retryPromise: Promise<void> | null = null;
   private readonly placementJobs = new Map<string, PlacementSyncJob>();
+  private readonly lifecycle = new AbortController();
   private readonly localJobs = new Map<string, Promise<void>>();
   /** In-memory claims so every retry of one dialog's split replays the same intent. */
   private readonly splitIntents = new Map<string, SplitIntent>();
@@ -234,6 +239,7 @@ export class RootActions {
 
   stop(): void {
     this.retired = true;
+    this.lifecycle.abort();
     this.running = false;
     this.coordinator.dispose();
     if (this.retryTimer !== null) this.clock.clearTimeout(this.retryTimer);
@@ -591,25 +597,101 @@ export class RootActions {
       await this.api.trashRoot(rootId);
       return 'kept';
     }
-    const choice = await this.prompt({
-      message: `Leave ‘${root.name}’?`,
-      actions: [
-        { id: 'leave', label: 'Leave', warning: true },
-        { id: 'move-back', label: 'Move back' },
-      ],
-    });
-    if (choice === 'leave') {
-      await this.engine.setLeaving(rootId, true);
-      try { await this.api.leave(rootId); }
-      catch (error) {
-        await this.engine.setLeaving(rootId, false);
-        throw error;
-      }
-      return 'left';
-    } else {
-      await this.engine.restoreRoot(rootId);
-      return 'kept';
+    return this.leave(rootId, true);
+  }
+
+  async leave(rootId: string, topDeleted = false): Promise<'left' | 'kept'> {
+    this.checkActive();
+    const root = this.requiredRoot(rootId);
+    if (root.role === 'owner') return 'kept';
+    const signal = this.lifecycle.signal;
+    const message = `Leave ‘${root.name}’?`;
+    const back = { id: 'move-back', label: 'Move back' };
+    const online = this.engine.leaveOnline(rootId);
+    const choice = await this.prompt({ message, signal, actions: online
+      ? [{ id: 'leave', label: 'Leave', warning: true }, back] : [back] });
+    let proceed = online && choice === 'leave';
+    while (proceed && !signal.aborted) {
+      const result = await this.tryLeave(root, message, back);
+      if (result === 'left' || result === 'kept') return result;
+      if (result === 'cancelled' || signal.aborted) break;
+      // Retry may have resolved a lost reply before a new drain was needed.
+      if (!this.engine.rootRecord(rootId)) return 'left';
+      const retry = result === 'failed' && this.engine.leaveOnline(rootId);
+      const next = await this.prompt({ signal, message: result === 'offline' ? message : `Could not leave ${root.name}. Try again.`,
+        actions: retry ? [back, { id: 'retry', label: 'Retry' }] : [back] });
+      proceed = retry && next === 'retry';
     }
+    if (topDeleted && !signal.aborted && this.engine.rootRecord(rootId)?.state === 'active') {
+      await this.engine.restoreRoot(rootId);
+    }
+    return 'kept';
+  }
+
+  private async waitForLeave(rootId: string, message: string, back: RootActionChoice): Promise<LeaveReadiness | null> {
+    const signal = this.lifecycle.signal;
+    const wait = new AbortController();
+    const abort = () => wait.abort();
+    signal.addEventListener('abort', abort);
+    // The decision modal closes on click. This one stays cancellable even for
+    // folder-only work, which has no file count to display.
+    const progress = new AbortController();
+    let update: ((message: string) => void) | undefined;
+    const closed = this.prompt({ message, signal: progress.signal, actions: [back],
+      onProgress: (setMessage) => {
+        update = setMessage;
+        return () => { update = undefined; };
+      },
+    }).then(() => { if (!progress.signal.aborted) abort(); });
+    let readiness: LeaveReadiness;
+    try {
+      readiness = await this.engine.prepareLeave(rootId, (count) => {
+        if (count > 0) update?.(`Uploading ${count} changes…`);
+      }, wait.signal);
+    } catch (error) {
+      if (wait.signal.aborted) return null;
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', abort);
+      progress.abort();
+      await closed;
+    }
+    return wait.signal.aborted ? null : readiness;
+  }
+
+  private async tryLeave({ rootId, name }: RootRecord, message: string, back: RootActionChoice):
+    Promise<LeaveOutcome | 'cancelled' | 'offline' | 'failed'> {
+    const signal = this.lifecycle.signal;
+    let readiness: LeaveReadiness | null;
+    try { readiness = await this.waitForLeave(rootId, message, back); }
+    catch { return 'failed'; }
+    if (!readiness) return 'cancelled';
+    if (readiness.state === 'offline') return 'offline';
+    let committed = false;
+    try {
+      if (readiness.state === 'blocked') {
+        const discard = await this.prompt({ message, signal,
+          actions: [{ id: 'leave-anyway', label: 'Leave anyway', warning: true }, back] });
+        if (discard !== 'leave-anyway') return 'cancelled';
+      }
+      if (signal.aborted) return 'cancelled';
+      const claim = this.coordinator.claim(rootId);
+      let acknowledged = false;
+      try {
+        const outcome = await this.engine.postLeave(rootId, async () => {
+          claim.checkActive();
+          await this.api.leave(rootId);
+          acknowledged = true;
+        });
+        committed = outcome === 'left';
+        return committed || acknowledged ? outcome : 'failed';
+      } catch (error) {
+        if (!acknowledged) return 'failed';
+        committed = true;
+        throw new Error(`You left ${name}, but cleanup on this device did not finish. Restart Obsidian to try again.`,
+          { cause: error });
+      } finally { claim.complete(); }
+    } finally { await this.engine.finishLeave(rootId, committed); }
   }
 
   async placementMoved(rootId: string, to: string): Promise<void> {
@@ -929,6 +1011,8 @@ export function createRootActionPrompt(app: App): RootActionPrompt {
 
 export class RootActionModal extends Modal {
   private settled = false;
+  private unsubscribe?: () => void;
+  private readonly abort = () => this.finish(null);
 
   constructor(
     app: App,
@@ -939,7 +1023,10 @@ export class RootActionModal extends Modal {
   }
 
   override onOpen(): void {
+    if (this.request.signal?.aborted) return this.abort();
+    this.request.signal?.addEventListener('abort', this.abort);
     this.setTitle(this.request.message);
+    this.unsubscribe = this.request.onProgress?.((message) => this.setTitle(message));
     this.contentEl.empty();
     if (this.request.paths?.length) {
       const list = this.contentEl.createEl('ol', { cls: 'akashic-linked-paths' });
@@ -965,6 +1052,8 @@ export class RootActionModal extends Modal {
   private finish(choice: string | null, close = true): void {
     if (this.settled) return;
     this.settled = true;
+    this.request.signal?.removeEventListener('abort', this.abort);
+    this.unsubscribe?.();
     this.settle(choice);
     if (close) this.close();
   }

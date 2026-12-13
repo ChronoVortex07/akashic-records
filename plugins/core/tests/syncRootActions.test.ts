@@ -1147,11 +1147,119 @@ describe('RootActions', () => {
     expect(fixture.prompt).not.toHaveBeenCalled();
   });
 
+  function leaveFixture() {
+    const f = setup({ ...record(), role: 'editor', ownerName: 'Alex' });
+    const messages: string[] = [];
+    const close = deferred<string | null>();
+    f.prompt.mockImplementation(async (request) => {
+      if (request.onProgress) {
+        const off = request.onProgress((message) => messages.push(message));
+        request.signal!.addEventListener('abort', () => close.resolve(null));
+        return close.promise.finally(off);
+      }
+      return request.actions[0]!.id;
+    });
+    return { ...f, messages, close };
+  }
+
+  it('standalone top Leave has exact copy, waits and proceeds automatically', async () => {
+    const f = leaveFixture();
+    const ack = deferred<void>(), reply = deferred<undefined>();
+    f.engine.prepareLeave.mockImplementation(async (_, progress) => {
+      progress(3); progress(1); progress(0);
+      await ack.promise;
+      return { state: 'ready', count: 0 };
+    });
+    f.api.leave.mockReturnValueOnce(reply.promise);
+    const action = f.actions.onTopDeleted(ROOT);
+    await flush();
+    const first = f.prompt.mock.calls[0]![0];
+    expect(first.message).toBe('Leave ‘Projects’?');
+    expect(first.actions.map((a) => a.label)).toEqual(['Leave', 'Move back']);
+    expect(f.messages).toEqual(['Uploading 3 changes…', 'Uploading 1 changes…']);
+    expect(f.api.leave).not.toHaveBeenCalled();
+    ack.resolve();
+    await flush();
+    expect(f.prompt).toHaveBeenCalledTimes(2);
+    expect(f.prompt.mock.calls[1]![0].signal?.aborted).toBe(true);
+    expect(f.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT);
+    expect(f.engine.finishLeave).not.toHaveBeenCalled();
+    expect(f.coordinator.wait(ROOT)).not.toBeNull();
+    reply.resolve(undefined);
+    await expect(action).resolves.toBe('left');
+    expect(f.engine.finishLeave).toHaveBeenCalledExactlyOnceWith(ROOT, true);
+    expect(f.coordinator.wait(ROOT)).toBeNull();
+  });
+
+  it.each([null, 'move-back'])('closing progress (%s) aborts the wait and moves the top back', async (choice) => {
+    const f = leaveFixture();
+    f.engine.prepareLeave.mockImplementation(async (_, progress, signal) => {
+      progress(1);
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve()));
+      signal.throwIfAborted();
+      return { state: 'ready', count: 0 };
+    });
+    const action = f.actions.onTopDeleted(ROOT);
+    await flush();
+    f.close.resolve(choice);
+    await expect(action).resolves.toBe('kept');
+    expect(f.engine.prepareLeave.mock.calls[0]![2].aborted).toBe(true);
+    expect(f.api.leave).not.toHaveBeenCalled();
+    expect(f.engine.restoreRoot).toHaveBeenCalledExactlyOnceWith(ROOT);
+    expect(f.engine.rootRecord(ROOT)).toMatchObject({ state: 'active' });
+  });
+
+  it.each(['move-back', null, 'leave', 'leave-anyway'])('blocked Leave needs explicit Leave anyway (%s)', async (choice) => {
+    const f = leaveFixture();
+    f.engine.prepareLeave.mockResolvedValue({ state: 'blocked', count: 2 });
+    f.prompt.mockResolvedValueOnce('leave').mockImplementationOnce(async ({ signal }) =>
+      new Promise((resolve) => signal!.addEventListener('abort', () => resolve(null))))
+      .mockResolvedValueOnce(choice);
+    const leaving = choice === 'leave-anyway';
+    await expect(f.actions.onTopDeleted(ROOT)).resolves.toBe(leaving ? 'left' : 'kept');
+    const blocked = f.prompt.mock.calls.at(-1)![0];
+    expect(blocked.actions.map((a) => a.label)).toEqual(['Leave anyway', 'Move back']);
+    expect(blocked.actions[0]?.warning).toBe(true);
+    expect(f.api.leave).toHaveBeenCalledTimes(leaving ? 1 : 0);
+    expect(f.engine.finishLeave).toHaveBeenCalledExactlyOnceWith(ROOT, leaving);
+    expect(f.engine.restoreRoot).toHaveBeenCalledTimes(leaving ? 0 : 1);
+  });
+
+  it('offline has only Move back', async () => {
+    const f = leaveFixture();
+    f.engine.leaveOnline.mockReturnValue(false);
+    await expect(f.actions.onTopDeleted(ROOT)).resolves.toBe('kept');
+    expect(f.prompt.mock.calls.map(([r]) => r.actions.map((a) => a.label))).toEqual([['Move back']]);
+    expect(f.api.leave).not.toHaveBeenCalled();
+    expect(f.engine.restoreRoot).toHaveBeenCalledExactlyOnceWith(ROOT);
+  });
+
+  it('store failure holds membership and offers retry with fresh readiness and consent', async () => {
+    const f = leaveFixture();
+    f.engine.prepareLeave.mockResolvedValueOnce({ state: 'ready', count: 0 })
+      .mockResolvedValueOnce({ state: 'blocked', count: 2 });
+    f.api.leave.mockRejectedValueOnce(new SyncApiError('unavailable', '503'));
+    f.prompt.mockImplementation(async (request) => {
+      if (request.onProgress) return new Promise((resolve) => request.signal!.addEventListener('abort', () => resolve(null)));
+      if (request.actions.some((a) => a.id === 'retry')) {
+        expect(request.message).toBe('Could not leave Projects. Try again.');
+        expect(request.actions.map((a) => a.label)).toEqual(['Move back', 'Retry']);
+        expect(f.engine.finishLeave).toHaveBeenCalledExactlyOnceWith(ROOT, false);
+        return 'retry';
+      }
+      return request.actions[0]!.id === 'leave' ? 'leave' : 'move-back';
+    });
+    await expect(f.actions.onTopDeleted(ROOT)).resolves.toBe('kept');
+    expect(f.engine.prepareLeave).toHaveBeenCalledTimes(2);
+    expect(f.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT);
+    expect(f.engine.restoreRoot).toHaveBeenCalledExactlyOnceWith(ROOT);
+    expect(f.engine.stopRoot).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['leave', 'Leave', async (fixture: ReturnType<typeof setup>) => {
       expect(fixture.api.leave).toHaveBeenCalledWith(ROOT);
-      expect(fixture.engine.setLeaving).toHaveBeenCalledExactlyOnceWith(ROOT, true);
-      expect(fixture.engine.setLeaving).toHaveBeenCalledBefore(fixture.api.leave);
+      expect(fixture.engine.prepareLeave).toHaveBeenCalledBefore(fixture.api.leave);
       expect(fixture.engine.stopRoot).not.toHaveBeenCalled();
     }],
     ['move-back', 'Move back', async (fixture: ReturnType<typeof setup>) => {
@@ -1160,14 +1268,15 @@ describe('RootActions', () => {
     }],
   ] as const)('grantee deleting a top asks Leave or Move back (%s)', async (choice, _label, assertion) => {
     const fixture = setup({ ...record(), role: 'editor', ownerName: 'Alex' });
-    fixture.prompt.mockResolvedValue(choice);
+    fixture.prompt.mockResolvedValueOnce(choice).mockImplementation(async ({ signal }) =>
+      new Promise((resolve) => signal!.addEventListener('abort', () => resolve(null))));
 
     await fixture.actions.onTopDeleted(ROOT);
 
-    expect(fixture.prompt).toHaveBeenCalledWith({
+    expect(fixture.prompt).toHaveBeenCalledWith(expect.objectContaining({
       message: "Leave ‘Projects’?",
       actions: [{ id: 'leave', label: 'Leave', warning: true }, { id: 'move-back', label: 'Move back' }],
-    });
+    }));
     await assertion(fixture);
   });
 
@@ -1179,14 +1288,6 @@ describe('RootActions', () => {
 
     expect(fixture.engine.restoreRoot).toHaveBeenCalledExactlyOnceWith(ROOT);
     expect(fixture.api.leave).not.toHaveBeenCalled();
-  });
-
-  it('clears the pending Leave decision when the server refuses Leave', async () => {
-    const fixture = setup({ ...record(), role: 'editor' });
-    fixture.prompt.mockResolvedValue('leave');
-    fixture.api.leave.mockRejectedValueOnce(new Error('Leave refused'));
-    await expect(fixture.actions.onTopDeleted(ROOT)).rejects.toThrow('Leave refused');
-    expect(fixture.engine.setLeaving.mock.calls).toEqual([[ROOT, true], [ROOT, false]]);
   });
 
   it('a mounted top delete is a no-op even when the root is not in view', async () => {
@@ -1311,6 +1412,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
   const localItems = new Map<string, string[]>();
   const order: string[] = [];
   const memoryRegistry: Registry = {
+    setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),
     pendingCleanups: vi.fn(async () => []),
     putCleanup: vi.fn(async () => undefined),
     completeCleanup: vi.fn(async () => undefined),
@@ -1379,7 +1481,11 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
-    setLeaving: vi.fn(async (_rootId: string, _leaving: boolean) => undefined),
+    leaveOnline: vi.fn(() => true),
+    postLeave: vi.fn<RootActionEngine['postLeave']>(async (_, send) => {
+      try { await send(); return 'left'; }
+      catch { return 'kept'; }
+    }),
     prepareLeave: vi.fn<RootActionEngine['prepareLeave']>(async () => ({ state: 'ready', count: 0 })),
     finishLeave: vi.fn<RootActionEngine['finishLeave']>(),
     mountRoot: vi.fn(async (_root: RootInfo) => undefined),

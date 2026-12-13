@@ -136,6 +136,8 @@ export function accountScopeKey(scope: AccountScope): string {
 export type CancelUnusedSeal = () => Promise<void>;
 
 export interface Registry {
+  setLeavePending(rootId: string, pending: boolean): Promise<void>;
+  leavePending(rootId: string): Promise<boolean>;
   pendingCleanups(): Promise<CleanupIntent[]>;
   /** Progress is idempotent. Move reservations and top removals each have a single claimant. */
   putCleanup(intent: CleanupIntent, claimRootId?: string, sealRootId?: string): Promise<void | CancelUnusedSeal>;
@@ -387,6 +389,26 @@ class IndexedDbRegistry implements Registry {
     const transaction = this.database.transaction(ROOTS, 'readwrite');
     transaction.objectStore(ROOTS).put(record);
     await transactionDone(transaction);
+  }
+
+  // Keep the decision on its placement. Retirement deletes it atomically and
+  // retaining a grant replaces it with the active record (including restorePending).
+  async setLeavePending(rootId: string, pending: boolean): Promise<void> {
+    assertRootId(rootId);
+    const transaction = this.database.transaction(ROOTS, 'readwrite');
+    const roots = transaction.objectStore(ROOTS);
+    const record = await requestResult(roots.get(rootId));
+    if (!isRootRecord(record) || record.state === 'setting-up') throw new Error('Missing Leave placement');
+    roots.put({ ...record, state: pending ? 'leaving' : 'active' });
+    await transactionDone(transaction);
+  }
+
+  async leavePending(rootId: string): Promise<boolean> {
+    assertRootId(rootId);
+    const transaction = this.database.transaction(ROOTS, 'readonly');
+    const record = await requestResult(transaction.objectStore(ROOTS).get(rootId));
+    await transactionDone(transaction);
+    return isRootRecord(record) && record.state === 'leaving';
   }
 
   deleteRoot(rootId: string, options?: { placementGone?: boolean }): Promise<void> {

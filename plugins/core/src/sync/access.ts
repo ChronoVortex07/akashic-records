@@ -134,6 +134,8 @@ export class AccessMonitor {
     // establish loss, and no superseded response can reopen the write gate.
     if (epoch !== this.epoch && !(this.left && root && root.role !== binding.role)) return 'unchanged';
     if (root === undefined) return this.lose();
+    // A retained grant ends this Leave decision. A later removal is independent.
+    if (epoch === this.epoch) this.left = false;
     if (root.role === binding.role) {
       this.admit(epoch);
       return 'unchanged';

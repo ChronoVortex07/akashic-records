@@ -11,6 +11,28 @@ const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
 
 describe('AccountSync', () => {
+  it.each(['root.updated', 'root.added', 'snapshot'] as const)(
+    'a stale %s cannot overwrite or re-add a root during Leave', async (kind) => {
+      const coordinator = new RootActionCoordinator();
+      const claim = coordinator.claim(FIRST);
+      const shared = root('Shared', FIRST, 'editor');
+      const f = setup([record(shared, 'Shared', 'leaving')], [], [], undefined, coordinator);
+      f.api.listRoots.mockResolvedValue([shared]);
+      f.api.getAccountFeed.mockResolvedValueOnce({ cursor: 1, reset: kind === 'snapshot',
+        events: kind === 'snapshot' ? [] : [{ seq: 1, kind, rootId: FIRST, root: shared, placement: null }] })
+        .mockResolvedValue({ cursor: 1, reset: false, events: [] });
+      const waiting = vi.spyOn(coordinator, 'wait');
+      const catchingUp = f.sync.catchUp();
+      try {
+        await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
+        expect(f.engine.updateRootFromAccount).not.toHaveBeenCalled();
+        await f.registry.deleteRoot(FIRST);
+      } finally { claim.complete(); await catchingUp; }
+      expect(f.engine.startRoot).not.toHaveBeenCalled();
+      expect(await f.registry.accountCursor()).toBe(1);
+    },
+  );
+
   it.each(['event', 'snapshot'])('hands a registry-only removal to the host before advancing the %s cursor', async (kind) => {
     const f = setup([record(root('Cold', FIRST, 'editor'), 'Cold')], []);
     f.engine.rootRecord = () => null;
@@ -349,6 +371,7 @@ function setup(
   let accountListener: ((seq: number) => void) | null = null;
   let accountError: string | null = null;
   const registry: Registry = {
+    setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),
     pendingCleanups: vi.fn(async () => []),
     putCleanup: vi.fn(async () => undefined),
     completeCleanup: vi.fn(async () => undefined),

@@ -6,7 +6,8 @@ import type { SyncApi } from '../src/sync/api';
 import type { Invitation } from '../src/sync/contract';
 import type { SyncEngine } from '../src/sync/engine';
 import type { Binding } from '../src/sync/store';
-import { SplitBusyError } from '../src/sync/rootActions';
+import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
+import { createRootActionPrompt, RootActions, SplitBusyError, type RootActionEngine, type RootActionsApi } from '../src/sync/rootActions';
 import { ShareModal } from '../src/ui/ShareModal';
 import { FakeEl } from './stubs/obsidian';
 import { BASE, deferred, flush } from './helpers';
@@ -863,106 +864,70 @@ describe('share modal', () => {
     plugin.onunload();
   });
 
-  it('leave confirms, calls the API, then runs the access-lost path with left wording', async () => {
+  function legacyLeave() {
     const { plugin } = setupPlugin();
     const binding: Binding = {
       serviceUrl: BASE, vaultId: VAULT_ID, vaultName: 'Research', userId: USER_ID, boundAt: 1,
       role: 'viewer', ownerName: 'Owner',
     };
-    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
     const leave = vi.fn(async () => undefined);
-    const apiHost = plugin as unknown as { createSyncApi(): { leave(vaultId: string): Promise<void> } };
-    vi.spyOn(apiHost, 'createSyncApi').mockReturnValue({ leave });
-    const check = vi.fn(async () => 'lost' as const);
-    plugin.syncEngine = {
-      accessMonitor: { check },
-      accessSettled: Promise.resolve(),
-    } as unknown as SyncEngine;
-    const originalOpen = Modal.prototype.open;
-    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
-      originalOpen.call(this);
-      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as { handler: () => void };
-      confirm.handler();
+    const postLeave = vi.fn<RootActionEngine['postLeave']>(async (_, send) => {
+      try { await send(); return 'left'; }
+      catch { return 'kept'; }
     });
+    const engine = {
+      rootRecord: () => ({ rootId: binding.vaultId, name: binding.vaultName, role: binding.role }),
+      leaveOnline: () => true, prepareLeave: vi.fn(async () => ({ state: 'ready', count: 0 })),
+      finishLeave: vi.fn(), postLeave,
+    };
+    const actions = new RootActions({
+      engine: engine as unknown as RootActionEngine, registry: plugin.syncRegistry,
+      api: { leave } as unknown as RootActionsApi, coordinator: new RootActionCoordinator(),
+      prompt: createRootActionPrompt(plugin.app),
+    });
+    Object.assign(plugin, { syncBinding: binding, rootActions: actions, rootActionsGeneration: 0 });
+    const dialogs: Array<[string, string[]]> = [];
+    const open = Modal.prototype.open;
+    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
+      open.call(this);
+      const buttons = (this.contentEl as unknown as FakeEl).settings[0]!.controls as unknown as
+        Array<{ label: string; handler(): void }>;
+      dialogs.push([this.titleEl.textContent!, buttons.map((button) => button.label)]);
+      if (buttons.length > 1) buttons[0]!.handler();
+    });
+    return { plugin, leave, engine, dialogs };
+  }
 
+  it('leave confirms, drains and calls the API through the common completion path', async () => {
+    const { plugin, leave, engine, dialogs } = legacyLeave();
     await plugin.leaveSharedVault();
-
-    expect(leave).toHaveBeenCalledExactlyOnceWith(binding.vaultId);
-    expect(check).toHaveBeenCalledExactlyOnceWith('left');
+    expect(dialogs[0]).toEqual(['Leave ‘Research’?', ['Leave', 'Move back']]);
+    expect(engine.prepareLeave).toHaveBeenCalledBefore(leave);
+    expect(leave).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+    expect(engine.finishLeave).toHaveBeenCalledExactlyOnceWith(VAULT_ID, true);
   });
 
   it('reports local Leave cleanup separately after the server mutation succeeds', async () => {
-    const { plugin } = setupPlugin();
-    const binding: Binding = {
-      serviceUrl: BASE, vaultId: VAULT_ID, vaultName: 'Research', userId: USER_ID, boundAt: 1,
-      role: 'viewer', ownerName: 'Owner',
-    };
-    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
-    const leave = vi.fn(async () => undefined);
-    const apiHost = plugin as unknown as { createSyncApi(): { leave(vaultId: string): Promise<void> } };
-    vi.spyOn(apiHost, 'createSyncApi').mockReturnValue({ leave });
-    const cleanup = deferred<void>();
-    const engine = {
-      accessMonitor: { check: vi.fn() },
-      accessSettled: Promise.resolve(),
-    } as unknown as SyncEngine;
-    vi.mocked(engine.accessMonitor!.check).mockImplementation(async () => {
-      engine.accessSettled = cleanup.promise;
-      return 'lost';
+    const { plugin, leave, engine, dialogs } = legacyLeave();
+    engine.postLeave.mockImplementationOnce(async (_, send) => {
+      await send();
+      throw new Error('cleanup interrupted');
     });
-    plugin.syncEngine = engine;
-    const originalOpen = Modal.prototype.open;
-    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
-      originalOpen.call(this);
-      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as {
-        handler: () => void;
-      };
-      confirm.handler();
-    });
-
-    const leaving = plugin.leaveSharedVault();
-    await flush();
-    cleanup.reject(new Error('trash unavailable'));
-    await leaving;
-
-    expect(leave).toHaveBeenCalledExactlyOnceWith(binding.vaultId);
-    expect((Notice as unknown as { messages: string[] }).messages.at(-1)).toBe(
+    await plugin.leaveSharedVault();
+    expect(leave).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+    expect(noticeMessages().at(-1)).toBe(
       'You left Research, but cleanup on this device did not finish. Restart Obsidian to try again.',
     );
-    expect((Notice as unknown as { messages: string[] }).messages).not.toContain(
-      'Could not leave Research. Try again.',
-    );
+    expect(dialogs.flatMap(([, buttons]) => buttons)).not.toContain('Retry');
   });
 
   it('reports a server Leave failure without starting local cleanup', async () => {
-    const { plugin } = setupPlugin();
-    const binding: Binding = {
-      serviceUrl: BASE, vaultId: VAULT_ID, vaultName: 'Research', userId: USER_ID, boundAt: 1,
-      role: 'viewer', ownerName: 'Owner',
-    };
-    Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
-    const leave = vi.fn(async () => { throw new Error('offline'); });
-    const apiHost = plugin as unknown as { createSyncApi(): { leave(vaultId: string): Promise<void> } };
-    vi.spyOn(apiHost, 'createSyncApi').mockReturnValue({ leave });
-    const check = vi.fn(async () => 'lost' as const);
-    plugin.syncEngine = {
-      accessMonitor: { check },
-      accessSettled: Promise.resolve(),
-    } as unknown as SyncEngine;
-    const originalOpen = Modal.prototype.open;
-    vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) {
-      originalOpen.call(this);
-      const confirm = (this.contentEl as unknown as FakeEl).settings[0]?.controls[1] as unknown as {
-        handler: () => void;
-      };
-      confirm.handler();
-    });
-
+    const { plugin, leave, engine, dialogs } = legacyLeave();
+    leave.mockRejectedValueOnce(new Error('store failed'));
     await plugin.leaveSharedVault();
-
-    expect(leave).toHaveBeenCalledExactlyOnceWith(binding.vaultId);
-    expect(check).not.toHaveBeenCalled();
-    expect((Notice as unknown as { messages: string[] }).messages.at(-1))
-      .toBe('Could not leave Research. Try again.');
+    expect(leave).toHaveBeenCalledExactlyOnceWith(VAULT_ID);
+    expect(engine.finishLeave).toHaveBeenCalledExactlyOnceWith(VAULT_ID, false);
+    expect(dialogs.at(-1)).toEqual(['Could not leave Research. Try again.', ['Move back', 'Retry']]);
+    expect(noticeMessages()).toEqual([]);
   });
 });

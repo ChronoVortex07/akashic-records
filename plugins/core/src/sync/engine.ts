@@ -31,7 +31,7 @@ import {
   type CleanupIntent, type CleanupReason, type CleanupRebase, type DownloadMode, type PendingPlacement, type Registry, type RootRecord,
   type RootState,
 } from './registry';
-import type { LeaveReadiness } from './rootActions';
+import type { LeaveOutcome, LeaveReadiness } from './rootActions';
 import type { RootInfo, RootKind } from './rootsContract';
 import {
   RootRuntime,
@@ -202,7 +202,7 @@ export class SyncEngine {
   private readonly mountDiscoveries = new Map<string, Promise<void>>();
   private readonly adoptingRoots = new Set<string>();
   private readonly pendingTopDeletes = new Set<string>();
-  private readonly topDecisions = new Map<string, Promise<'left' | 'kept'>>();
+  private readonly topDecisions = new Set<string>();
   private readonly leaves = new Map<string, { participants: HeldRoot[]; notify(): void; finish(committed: boolean): void }>();
   private readonly cleanupRequests = new Set<CleanupRequest>();
   private cleanupTail: Promise<void> = Promise.resolve();
@@ -502,7 +502,7 @@ export class SyncEngine {
       }
       // A crash may have lost the HTTP result before the first cleanup intent.
       for (const { rootId, state } of this.records.values()) {
-        if (state === 'leaving' && !this.topDecisions.has(rootId) &&
+        if (state === 'leaving' &&
           !pending.some((row) => row.roots.some((r) => r.rootId === rootId)) &&
           ![...this.cleanupRequests].some((request) => request.rootId === rootId)) {
           this.cleanupRequests.add({ rootId, reason: 'removed' });
@@ -558,7 +558,6 @@ export class SyncEngine {
     const target = registered ?? this.held.get(rootId)?.record;
     if (!target || target.state === 'setting-up') return;
     if (target.role === 'owner' && reason === 'stop') return;
-    if (target.state === 'leaving') await this.topDecisions.get(rootId)?.catch(() => undefined);
     const visible = await this.visibleRoots(reason);
     const retained = visible.get(rootId);
     if (retained) {
@@ -623,17 +622,12 @@ export class SyncEngine {
       }
     }
     const leadBinding = participants.find(({ record }) => record.rootId === lead.rootId)!.binding;
-    if (group.reason === 'removed') {
-      // The server kick may arrive before Leave returns. Join just that result,
-      // never the routing work which waits for this cleanup to finish.
-      const decision = this.topDecisions.get(lead.rootId);
-      const outcome = await decision?.catch(() => undefined);
-      const interruptedLeave = !decision && lead.state === 'leaving' &&
-        (await this.registry.roots()).some((r) => r.rootId === lead.rootId && r.state === 'leaving');
-      if (outcome === 'left' || interruptedLeave || leadBinding.accessLost === 'left' ||
-        [...this.cleanupRequests].some((r) => r.rootId === lead.rootId && r.reason === 'left')) {
-        group.reason = 'left';
-      }
+    // A companion may be the first loss reported. Only the missing lead's
+    // durable decision changes the wording, never the order of the callbacks.
+    if (group.reason === 'removed' && (await this.registry.leavePending(lead.rootId) ||
+      leadBinding.accessLost === 'left' ||
+      [...this.cleanupRequests].some((r) => r.rootId === lead.rootId && r.reason === 'left'))) {
+      group.reason = 'left';
     }
     const intent: CleanupIntent = {
       id: newId(), leadRootId: lead.rootId, roots, boundAt, reason: group.reason, count: files.size,
@@ -683,8 +677,15 @@ export class SyncEngine {
       await this.registry.putCleanup(intent);
     }
     if (!this.recovering && !this.stopQueued(root.id) && retained.state === 'active' && !retained.adoptionNeeded) {
-      await this.startRoot(retained);
-      if (record.role !== root.role) await this.runtime(root.id)?.checkAccess('feed');
+      const runtime = this.runtime(root.id);
+      if (runtime && (record.role !== root.role || record.state === 'leaving' &&
+        (runtime.accessMonitor?.ready === false || runtime.roleGate?.role() !== root.role))) {
+        if (await runtime.checkAccess('kick') === 'lost') return;
+        await runtime.accessSettled;
+      }
+      if (record.state === 'leaving' && retained.restorePending && runtime?.canHandleChanges()) {
+        await this.restoreRoot(root.id);
+      } else await this.startRoot(retained);
     }
   }
 
@@ -1316,6 +1317,12 @@ export class SyncEngine {
     lifecycle.addEventListener('abort', abort);
 
     const drain = async (): Promise<LeaveReadiness> => {
+      // A timed-out request may have committed while confirmation was offline.
+      // Resolve it before collecting new work or authorizing a second POST.
+      if (this.records.get(rootId)?.state === 'leaving') {
+        await this.resumeCleanups();
+        if (finished || this.records.get(rootId)?.state !== 'active') return offline;
+      }
       const roots = await listAccessRoots(this.api);
       if (finished) return offline;
       const scope = this.leaveScope(rootId, roots);
@@ -1416,15 +1423,39 @@ export class SyncEngine {
     this.leaves.get(rootId)?.finish(committed);
   }
 
-  setLeaving(rootId: string, leaving: boolean): Promise<void> {
-    return this.queuePlacement(async () => {
-      const record = this.records.get(rootId);
-      const current = (await this.registry.roots()).find((r) => r.rootId === rootId);
+  leaveOnline(rootId: string): boolean {
+    return (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+      this.runtime(rootId)?.uploadOffline === false;
+  }
+
+  async postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome> {
+    let outcome: LeaveOutcome = 'left';
+    // Kicks close admission synchronously. Their host cleanup and any companion
+    // losses queue behind the POST, without joining the top-delete changeTail.
+    await this.queueCleanup(async () => {
+      await this.queuePlacement(async () => {
+        const record = this.records.get(rootId);
+        const current = (await this.registry.roots()).find((r) => r.rootId === rootId);
+        this.checkActive();
+        if (!record || !samePlacement(record, current, record.pendingPlacement?.intentId) ||
+          current?.state !== 'active' || !this.leaves.has(rootId) || !this.leaveOnline(rootId)) {
+          throw new Error('Leave placement changed');
+        }
+        await this.registry.setLeavePending(rootId, true);
+        const pending = { ...current, state: 'leaving' as const };
+        this.records.set(rootId, pending);
+        this.held.get(rootId)!.record = pending;
+      });
       this.checkActive();
-      if (!record || !samePlacement(record, current, record.pendingPlacement?.intentId) ||
-        current?.state !== (leaving ? 'active' : 'leaving')) throw new Error('Leave placement changed');
-      await this.updateRootRecord({ ...current, state: leaving ? 'leaving' : 'active' });
+      const request: CleanupRequest = { rootId, reason: 'removed' };
+      this.cleanupRequests.add(request);
+      try { await send(); }
+      catch { /* A lost reply and a failed flush require the same authenticated check. */ }
+      this.checkActive();
+      await this.processCleanupRequest(request);
+      if (this.records.get(rootId)?.state === 'active') outcome = 'kept';
     });
+    return outcome;
   }
 
   /** Removes provisional metadata/runtime without changing any vault files. */
@@ -2868,10 +2899,9 @@ export class SyncEngine {
   private async handleTopDeleted(rootId: string, mounted: boolean): Promise<void> {
     const decision = this.rootActions?.onTopDeleted(rootId, mounted);
     if (!decision) return;
-    this.topDecisions.set(rootId, decision);
-    try {
-      if (await decision === 'left') await this.cleanupRoot(rootId, 'left');
-    } finally { this.topDecisions.delete(rootId); }
+    this.topDecisions.add(rootId);
+    try { await decision; }
+    finally { this.topDecisions.delete(rootId); }
   }
 
   /** Keep a deferred delete in uncertainDeletes through classification and

@@ -27,7 +27,7 @@ import { sha256Bytes } from '../src/sync/hash';
 import { MemoryVault } from './memoryVault';
 import { migrateLegacyBinding, type RootRecord } from '../src/sync/registry';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
-import { RootActions, type RootActionEngine } from '../src/sync/rootActions';
+import { RootActionModal, RootActions, type RootActionEngine } from '../src/sync/rootActions';
 import { MUX_FEED_SUBPROTOCOL, type RootInfo } from '../src/sync/rootsContract';
 import * as syncStore from '../src/sync/store';
 import type { Binding, LocalNode } from '../src/sync/store';
@@ -128,6 +128,41 @@ function setup() {
 }
 
 describe('plugin account wiring', () => {
+  it('the legacy Leave entry uses the same action', async () => {
+    const { plugin } = setup();
+    const leave = vi.fn(async () => 'kept');
+    const post = vi.spyOn(SyncApi.prototype, 'leave');
+    Object.assign(plugin, {
+      syncBinding: { vaultId: USER.id, vaultName: 'Projects', role: 'editor', ownerName: 'Alex' },
+      rootActions: { leave }, rootActionsGeneration: 0,
+    });
+    await plugin.leaveSharedVault();
+    expect(leave).toHaveBeenCalledExactlyOnceWith(USER.id);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['close', 'abort', 'move-back'])('Leave progress updates one modal and unsubscribes once on %s', (exit) => {
+    const { app } = setup();
+    const controller = new AbortController(), off = vi.fn(), settle = vi.fn();
+    let update!: (message: string) => void;
+    const modal = new RootActionModal(app as unknown as App, {
+      message: 'Leave ‘Projects’?', actions: [{ id: 'move-back', label: 'Move back' }],
+      signal: controller.signal, onProgress: (setMessage) => { update = setMessage; return off; },
+    }, settle);
+    modal.open();
+    const controls = (modal.contentEl as unknown as FakeEl).settings[0]!.controls;
+    for (const message of ['Uploading 3 changes…', 'Uploading 1 changes…']) {
+      update(message);
+      expect(modal.titleEl.textContent).toBe(message);
+      expect((modal.contentEl as unknown as FakeEl).settings[0]!.controls).toBe(controls);
+    }
+    if (exit === 'close') modal.close();
+    if (exit === 'move-back') (controls[0] as unknown as { handler(): void }).handler();
+    controller.abort();
+    expect(settle).toHaveBeenCalledExactlyOnceWith(exit === 'move-back' ? exit : null);
+    expect(off).toHaveBeenCalledTimes(1);
+  });
+
   function captureEvents(plugin: AkashicRecordsPlugin) {
     const events = new Map<string, (event: Event) => unknown>();
     vi.spyOn(plugin, 'registerDomEvent').mockImplementation((
@@ -646,7 +681,7 @@ describe('plugin account wiring', () => {
       bindRoot: vi.fn(),
       startRoot,
       stopRoot: vi.fn(),
-      setLeaving: vi.fn(),
+      leaveOnline: vi.fn(), postLeave: vi.fn(),
       prepareLeave: vi.fn(), finishLeave: vi.fn(),
       rollbackRootSetup: vi.fn(),
       placeholderCount: () => 0,

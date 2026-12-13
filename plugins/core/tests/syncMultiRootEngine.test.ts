@@ -2156,7 +2156,7 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
-  it('a kick during the Leave request waits for the result and announces Leave once', async () => {
+  it.each(['top', 'panel'])('a membership kick before the HTTP reply still announces You left once (%s)', async (entry) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();
     await f.engine.rootsSettled();
@@ -2165,19 +2165,159 @@ describe('SyncEngine multi-root core', () => {
     const reply = deferred<undefined>();
     action.api.leave.mockReturnValueOnce(reply.promise);
     const start = Notice.messages.length;
-    await f.vault.trash('A');
-    emitDeletes(f.vault, ['A']);
-    f.clock.advance(250);
-    await vi.waitFor(() => expect(action.api.leave).toHaveBeenCalled());
-    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    const leaving = entry === 'panel' ? action.actions.leave(ROOT_A) : null;
+    if (entry === 'top') {
+      await f.vault.trash('A');
+      emitDeletes(f.vault, ['A/Note.md', 'A']);
+      f.clock.advance(250);
+    }
     try {
+      await vi.waitFor(() => expect(action.api.leave).toHaveBeenCalled());
+      expect(f.engine.isReadOnly('A/Note.md')).toBe(true);
+      expect(await f.registry.leavePending(ROOT_A)).toBe(true);
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
       await f.engine.runtime(ROOT_A)!.checkAccess('kick');
       await delay(40);
       expect(Notice.messages.slice(start)).toEqual([]);
+      expect(f.deleted).toEqual([]);
     } finally { reply.resolve(undefined); }
+    if (leaving) await expect(leaving).resolves.toBe('left');
     await f.engine.accessSettled;
     await vi.waitFor(() => expect(Notice.messages.slice(start)).toEqual(['You left A']));
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    expect(f.deleted).toEqual(['store-a']);
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+    expect(Notice.messages.slice(start)).toEqual(['You left A']);
     expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
+  it.each(['clean', 'discard', 'lost response'])('Leave resolves by listing and counts discarded files once (%s)', async (kind) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.registry.putRoot({ ...(await f.registry.roots())[0]!, name: 'Projects' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    if (kind !== 'clean') await f.engine.runtime(ROOT_A)!.store.mutate({ putUnsyncable: [
+      { nodeId: FILE_A, kind: 'file', path: 'Large.bin', reason: 'too-large' },
+      { nodeId: PLACEHOLDER_A, kind: 'file', path: 'Second.bin', reason: 'too-large' },
+    ] });
+    const action = actionFixture(f, async (request) => request.actions[0]!.id);
+    const start = Notice.messages.length;
+    action.api.leave.mockImplementationOnce(async () => {
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      if (kind === 'lost response') throw new SyncApiError('network', 'reply lost');
+      return undefined;
+    });
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('left');
+    expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A);
+    expect(f.deleted).toEqual(['store-a']);
+    expect(Notice.messages.slice(start)).toEqual(kind === 'clean' ? ['You left Projects']
+      : ['You left Projects · 2 unsent changes discarded']);
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+  });
+
+  it('a failed Leave with membership still visible clears the pending marker without cleanup', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const start = Notice.messages.length;
+    const action = actionFixture(f, async (request) => request.actions[0]!.id);
+    action.api.leave.mockRejectedValueOnce(new SyncApiError('unavailable', '503'));
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('kept');
+    expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A);
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+    expect(f.engine.isReadOnly('A/Note.md')).toBe(false);
+    expect(f.deleted).toEqual([]);
+    expect(Notice.messages.slice(start)).toEqual([]);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await f.engine.runtime(ROOT_A)!.checkAccess('kick');
+    await f.engine.accessSettled;
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you']);
+  });
+
+  it.each([true, false])('a timeout with no listing keeps the Leave durable until retry (applied=%s)', async (applied) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const start = Notice.messages.length;
+    const retry = vi.fn();
+    const action = actionFixture(f, async (request) => {
+      if (request.actions[0]?.id === 'leave') return 'leave';
+      retry(request.actions.map((a) => a.label));
+      expect(await f.registry.leavePending(ROOT_A)).toBe(true);
+      expect(f.deleted).toEqual([]);
+      return retry.mock.calls.length === 1 ? 'retry' : 'move-back';
+    });
+    action.api.leave.mockImplementationOnce(async () => {
+      if (applied) f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      vi.spyOn(f.api, 'listRoots').mockRejectedValueOnce(new SyncApiError('network', 'no listing'));
+      throw new SyncApiError('network', 'timeout');
+    }).mockImplementationOnce(async () => {
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      return undefined;
+    });
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('left');
+    expect(retry).toHaveBeenCalledExactlyOnceWith(['Move back', 'Retry']);
+    expect(action.api.leave).toHaveBeenCalledTimes(applied ? 1 : 2);
+    expect(Notice.messages.slice(start)).toEqual(['You left A']);
+  });
+
+  it('a visible grant after a Leave check never labels a later independent removal as Leave', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const start = Notice.messages.length;
+    const runtime = f.engine.runtime(ROOT_A)!;
+    await runtime.checkAccess('left');
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    await runtime.checkAccess('kick');
+    await f.engine.accessSettled;
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you']);
+  });
+
+  it('a surviving grant restores the deleted top and reconciles the effective role', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const server = await startTestServer();
+    try {
+      configureRelay(f, server);
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      const action = actionFixture(f, async () => 'leave');
+      f.engine.setRootActions(action.actions);
+      const start = Notice.messages.length;
+      action.api.leave.mockImplementationOnce(async () => {
+        f.visibleRoots[0]!.role = 'viewer';
+        return undefined;
+      });
+      await f.vault.trash('A');
+      emitDeletes(f.vault, ['A/Note.md', 'A']);
+      f.clock.advance(250);
+      await vi.waitFor(() => expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+      await vi.waitFor(async () => expect(await f.vault.readText('A/Note.md')).toBe('alpha'));
+      await f.engine.accessSettled;
+      expect(f.engine.rootRecord(ROOT_A)).toMatchObject({ path: 'A', state: 'active', role: 'viewer' });
+      expect(f.engine.runtime(ROOT_A)?.roleGate?.role()).toBe('viewer');
+      expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+      expect(f.deleted).toEqual([]);
+      expect(Notice.messages.slice(start)).toEqual(['A is now view-only for you']);
+    } finally { await f.engine.stop(); await server.stop(); }
+  });
+
+  it('restart keeps an uncertain Leave pending offline and restores the retained placement on resume', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const server = await startTestServer();
+    try {
+      configureRelay(f, server);
+      await f.registry.setLeavePending(ROOT_A, true);
+      await f.vault.trash('A');
+      const list = vi.spyOn(f.api, 'listRoots').mockRejectedValue(new SyncApiError('network', 'offline'));
+      const next = engineFixture(f);
+      const start = Notice.messages.length;
+      await next.engine.startAll();
+      expect(await f.registry.leavePending(ROOT_A)).toBe(true);
+      expect(next.deleted).toEqual([]);
+      expect(next.engine.runtime(ROOT_A)).toBeNull();
+      list.mockRestore();
+      await next.engine.onResume();
+      await vi.waitFor(async () => expect(await f.vault.readText('A/Note.md')).toBe('alpha'));
+      expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+      expect(Notice.messages.slice(start)).toEqual([]);
+    } finally { await server.stop(); }
   });
 
   it('recovers the real Leave after a persisted kick and a crash before the first intent', async () => {
@@ -2997,7 +3137,10 @@ describe('SyncEngine multi-root core', () => {
     const action = actionFixture(f, async () => 'leave');
     f.engine.setRootActions(action.actions);
     // After the Leave the nested root is reached only through its direct grant.
-    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    action.api.leave.mockImplementationOnce(async () => {
+      f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+      return undefined;
+    });
 
     await f.vault.trash('A');
     emitDeletes(f.vault, ['A', 'A/Note.md', 'A/Shared', 'A/Shared/Note.md']);
@@ -3852,9 +3995,12 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.startAll(); await f.engine.rootsSettled();
     expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ path: 'B' });
     expect(f.engine.rootRecord(ROOT_B)!.mount).toBeUndefined();
-    f.api.listRoots = async () => [];
     const prompt = vi.fn(async () => 'leave');
     const action = actionFixture(f, prompt);
+    action.api.leave.mockImplementationOnce(async () => {
+      f.api.listRoots = async () => [];
+      return undefined;
+    });
     f.engine.setRootActions(action.actions);
 
     await f.vault.trash('B');
@@ -3862,7 +4008,7 @@ describe('SyncEngine multi-root core', () => {
     f.clock.advance(250);
     await vi.waitFor(() => expect(f.engine.runtime(ROOT_B)).toBeNull());
 
-    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
       actions: [{ id: 'leave', label: 'Leave', warning: true }, { id: 'move-back', label: 'Move back' }],
     }));
     expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_B);
@@ -5437,8 +5583,11 @@ describe('SyncEngine multi-root core', () => {
   it('grantee top deletion Leave stops the root without blocking later vault routing', async () => {
     const fixture = await twoRootFixture({ roleA: 'editor' });
     await fixture.engine.startAll();
-    fixture.visibleRoots = fixture.visibleRoots.filter(({ id }) => id !== ROOT_A);
     const { actions, api } = actionFixture(fixture, async () => 'leave');
+    api.leave.mockImplementationOnce(async () => {
+      fixture.visibleRoots = fixture.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      return undefined;
+    });
     fixture.engine.setRootActions(actions);
 
     fixture.vault.emit({ type: 'delete', path: 'A', kind: 'folder' });
@@ -5496,7 +5645,10 @@ describe('SyncEngine multi-root core', () => {
     const leaked = vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
       rootId === ROOT_A && operations.some(({ type }) => type === 'delete'));
 
-    if (choice === 'leave') fixture.visibleRoots = fixture.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    action.api.leave.mockImplementationOnce(async () => {
+      fixture.visibleRoots = fixture.visibleRoots.filter(({ id }) => id !== ROOT_A);
+      return undefined;
+    });
     decision.resolve(choice);
     await delay(40);
     if (choice === 'leave' && fixture.engine.runtime(ROOT_A) !== null) removeCleanupEngine(fixture.engine);
@@ -6243,7 +6395,10 @@ function actionFixture(
 ) {
   const api = existingApi ?? actionApiFixture(fixture.api);
   const actions = new RootActions({
-    engine: fixture.engine, registry: fixture.registry, api, prompt,
+    engine: fixture.engine, registry: fixture.registry, api,
+    prompt: async (request) => request.onProgress
+      ? new Promise((resolve) => request.signal!.addEventListener('abort', () => resolve(null)))
+      : prompt(request),
     coordinator: new RootActionCoordinator(),
   });
   return { actions, api };
