@@ -17,6 +17,7 @@ The earlier runs below remain historical evidence. §14 tracks the separate roll
 | Task 20 full constrained live gate | `ch run "E2E_CPUS=0.5 scripts/e2e.sh"` passed all 69 cases across six suites in 137.9 s. Both service log checks passed. |
 | Task 19 full live gates | First unrestricted run failed owner trash in `roots.test.ts` (closed IndexedDB handle). Use fresh non-legacy test handles as in production. Restored roots 12/12, then unrestricted 69/69 and three full `E2E_CPUS=0.5` runs 69/69 each. |
 | Task 19 load regression | Under 0.5 CPU, sharing + nesting failed at run 29 of 30, then 2/10 more. Both downgrade and removal missed the 5 s kick bound. Sharing alone had 0/8 failures. Pristine `a7a2a4f` had 0/10 combined failures at the same limit with the same bound. |
+| Task 19 diagnostic runs before the fix | At `c6b2a8d`, **2/48** completed sharing + nesting runs at 0.5 CPU missed the 5 s bound (one clean pass plus 45 passes and two failures with tracing). Sharing failed once on removal alone and once on both downgrade and removal. Nesting passed throughout. Excluded one further attempt (exit 2). Both suites passed, but editing the runner during execution caused a Bash syntax error before the log checks. |
 | Fix `2ebebef` | Synchronous invalidation detached the last provider before the relay matched its kick. The per-document Close released the route but left the empty transport open. Close the empty socket immediately and preserve other sessions. Unrestricted 69/69, **35 consecutive** `E2E_CPUS=0.5` sharing + nesting passes (20 + 15 = 35/35, exceeding T19-L's 30/30 target for these two suites). |
 | Notice capture `a872b46` | Count caller notices too. Three further 0.5 CPU sharing + nesting runs passed 19/19 each and the full unrestricted run passed 69/69. |
 | Timing triage | Invite revalidation in `main.test.ts` failed about one in three isolated runs on both base `a7a2a4f` and head. Zero-root storage refresh failed 1/6 constrained on head and 0/6 on base. Awaiting the second storage call fixed the new test timing issue in Task 15. |
@@ -245,27 +246,112 @@ Both focused tests passed with the guard in place.
 
 #### Additional safety regressions
 
-These are test-first failures against earlier implementations. The last column records the corresponding
-passing selection or expanded suites at that step. Later exceptions are listed under **Known limits** in ADR-020.
+The first two result columns preserve the original test-first runs. The last column connects each regression
+to a deliberate mutation below or to an earlier control in **Mutation evidence**. Report references use
+the local `.superpowers/sdd/2026-12-13-no-trace-access/` directory. See ADR-020 for remaining limits.
 
-| Task and regression | Observed RED before fix | GREEN after fix |
-|---|---|---|
-| 1 Private flush validation and store failures | Authenticated bad body fell through to 404, missing dirty flush, 9 failures across internal and server tests | 80 passed after the preceding-store fix |
-| 2 `test_migration_0010_from_schema_9` and invitation suites | Schema stayed at 9, 26 failures across five suites | 153 passed initially. Final migration checks preserve feed and share values, backfill only proven active and waiting edges and verify both share foreign keys |
-| 3 Companion audit rollback, inheritance and recipient projection | 14 failures after correcting the setup kick baseline, including no exception on injected audit failure and companion rows still active | 127 passed, then 132 with reachability and regrant coverage |
-| 4 Leave deadlines, regrant and 1,025-note scope | Pre-commit expiry returned 204. Competing writer raised a database lock error | 20 API cases and writer case passed, 243 across covering suites including the final full-scope recheck |
-| 5 Unmarked invalid ids and append failure | 4 failed, detached buffer or scheduling failure left writes and two invalid ids succeeded | 47 store tests passed |
-| 7 Revert after acknowledgement, quota, receipt, refusal and unstable reads | 11 failed across five suites. Stale evidence masked edits, quota appeared runnable and one bad read could stop other files | 704 passed in expanded run. Deferred rename/delete and coalesced refresh then went from empty snapshots to 2 and 1 passing cases in round 2 |
-| 10 Cleanup restart, occupied restoration and trash rebase | 7 failed, stale writer revived cleanup, changed saved evidence and occupied or forbidden paths were accepted | 288 passed |
-| 12 Protected child and delayed upgrade | 3 failed, protected child lost or late file admitted. 6 more failed on writable recreation, editor attachment, notice and opposite-kind restore | 3 and 6 passed |
-| 13 Kick during startup, omitted grant and backoff | 6 failed including stale frames and duplicate handshake. Superseded refusal, sibling recovery and open-note backoff then failed separately | 8 and 3 passed |
-| 14 Restart after prune, provisional setup, group retry, Stop, regrant, Leave and owner trash | 8 failed including deletion of replacements and older content in trash. Expanded vault-top case completed without a byte lease | 9 passed |
-| 15 Owner acknowledged text and Y3, unindexed placeholder, missing source and listing error | 7 failed, stale owner content, private destination deleted or incomplete removal treated as success | 8 passed |
-| 16 `projection_reaches_reciprocal_companions_from_their_only_support` | Projected a cycle instead of the supporting note | 97 backend cases passed |
-| 16 Companion cycle, mount operation, batched tops, child-only delete, rename, captured bytes, second edit, Move back and listing errors | All 9 failed, including ready with zero for blocked companions and losing the second top's transfer | 9 passed |
-| 16 Missing mount row, unrelated owner, transient ancestor stat and newer delete | 4 failed, premature or blocked Leave, dropped delete or stale restoration | 4 passed |
-| 16 Nested recovery, recreated occupant and concurrent Move back | 3 failed, stale restore, remote delete or reservation collision | 3 passed |
-| 18 Legacy protection, vault-top trash avoidance, reset and preference failure | 11 failed including missing cross-account reservations and unsafe case-only rename | 782 passed |
+| Task and regression | Observed RED before fix | GREEN after fix | Mutation evidence |
+|---|---|---|---|
+| 1 Private flush validation and store failures | Authenticated bad body fell through to 404, missing dirty flush, 9 failures across internal and server tests | 80 passed after the preceding-store fix | M08, M09, M28–M30 |
+| 2 `test_migration_0010_from_schema_9` and invitation suites | Schema stayed at 9, 26 failures across five suites | 153 passed initially. Final migration checks preserve feed and share values, backfill only proven active and waiting edges and verify both share foreign keys | M02. Already-held image in `task-2-report.md:74–103`. |
+| 3 Companion audit rollback, inheritance and recipient projection | 14 failures after correcting the setup kick baseline, including no exception on injected audit failure and companion rows still active | 127 passed, then 132 with reachability and regrant coverage | M02. Inherited access in `task-3-report.md:559–597`. |
+| 4 Leave deadlines, regrant and 1,025-note scope | Pre-commit expiry returned 204. Competing writer raised a database lock error | 20 API cases and writer case passed, 243 across covering suites including the final full-scope recheck | M03 |
+| 5 Unmarked invalid ids and append failure | 4 failed, detached buffer or scheduling failure left writes and two invalid ids succeeded | 47 store tests passed | M10, M33 |
+| 7 Revert after acknowledgement, quota, receipt, refusal and unstable reads | 11 failed across five suites. Stale evidence masked edits, quota appeared runnable and one bad read could stop other files | 704 passed in expanded run. Deferred rename/delete and coalesced refresh then went from empty snapshots to 2 and 1 passing cases in round 2 | M13–M16, M32 |
+| 10 Cleanup restart, occupied restoration and trash rebase | 7 failed, stale writer revived cleanup, changed saved evidence and occupied or forbidden paths were accepted | 288 passed | M11 |
+| 12 Protected child and delayed upgrade | 3 failed, protected child lost or late file admitted. 6 more failed on writable recreation, editor attachment, notice and opposite-kind restore | 3 and 6 passed | M17, M18, M25 |
+| 13 Kick during startup, omitted grant and backoff | 6 failed including stale frames and duplicate handshake. Superseded refusal, sibling recovery and open-note backoff then failed separately | 8 and 3 passed | M19, M20. Retired frames in `task-13-report.md:275–306` and open-note retry in `task-13-report.md:394–421`. |
+| 14 Restart after prune, provisional setup, group retry, Stop, regrant, Leave and owner trash | 8 failed including deletion of replacements and older content in trash. Expanded vault-top case completed without a byte lease | 9 passed | M21, M22, M24 |
+| 15 Owner acknowledged text and Y3, unindexed placeholder, missing source and listing error | 7 failed, stale owner content, private destination deleted or incomplete removal treated as success | 8 passed | M23, M31. Missing source in `task-15-report.md:366–390`. |
+| 16 `projection_reaches_reciprocal_companions_from_their_only_support` | Projected a cycle instead of the supporting note | 97 backend cases passed | M02 |
+| 16 Companion cycle, mount operation, batched tops, child-only delete, rename, captured bytes, second edit, Move back and listing errors | All 9 failed, including ready with zero for blocked companions and losing the second top's transfer | 9 passed | M04, M05 |
+| 16 Missing mount row, unrelated owner, transient ancestor stat and newer delete | 4 failed, premature or blocked Leave, dropped delete or stale restoration | 4 passed | M06, M26 |
+| 16 Nested recovery, recreated occupant and concurrent Move back | 3 failed, stale restore, remote delete or reservation collision | 3 passed | M01, M06, M07, M27 |
+| 18 Legacy protection, vault-top trash avoidance, reset and preference failure | 11 failed including missing cross-account reservations and unsafe case-only rename | 782 passed | M12. Renames, reservations and reset in `task-18-report.md:283–318`. |
+
+##### Focused mutation results
+
+M01–M33 identify the Docker runs in `task-20-report.md`, Fix round 1, on `6ec2dcb`. Each run used the
+same test selection with the indicated changes and again after restoring the source. Repeated run IDs
+denote changes tested together. RED describes the named test or selector. GREEN counts the entire
+restored selection once per run, including any controls. Selections overlap.
+
+**Private flush, companion grants, Leave and local storage**
+
+| Task, run and mutation | Failing test or selector | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 1 · M08 Unregister the private flush route with the same store changes as M09 | `flush-dirty authenticates and accepts only document ids` | 404 for the authenticated malformed body (expected 422). The four store cases could not reach the handler. | 5 passed |
+| 1 · M09 Accept malformed IDs, tolerate rejected preceding stores, ignore shutdown and swallow drain errors | `flush-dirty authenticates`, `preceding single-note store`, `retries a failed store`, `fails if shutdown` | 200 instead of 422. The three failure paths resolved. The preceding success case passed. | 5 passed |
+| 1 · M28 Wait for preceding stores with `allSettled` alone | `preceding single-note store that fails` | Flush resolved after a rejected store. The success control passed. | 2 passed |
+| 1 · M29 Return success on a drain exception | `retries a failed store after the last provider disconnects` | Flush resolved instead of rejecting with 503. | 1 passed |
+| 1 · M30 Ignore shutdown in the deadline check | `fails if shutdown begins during a store` | Flush resolved during shutdown. | 1 passed |
+| 2 · M02 Omit the active recipient match in migration 0010 | `test_migration_0010_from_schema_9` | Backfilled the extra edge `('accepted', 'other-user')`. | 5 passed |
+| 3 · M02 Audit only the lead | `companion_audit_failure_rolls_back_the_whole_group` | The injected second audit never raised `RuntimeError`. | 5 passed |
+| 3 · M02 Project the global first lead | `recipient_projection_uses_a_visible_covering_lead`, `feed_reprojects_a_companion` | Both list and feed returned the wrong supplier for the recipient. | 5 passed |
+| 4 · M03 Skip the final scope and share identity comparison | `leave_rechecks_membership_after_the_store_callback` | Lead regrant, companion regrant, nested note and nested root changes all returned 204 instead of 503. | 12 passed |
+| 4 · M03 Skip the full-scope flush after the two batches | `leave_rechecks_earlier_batches_with_one_total_deadline` | Note 1 stayed dirty out of 1,025. Final failure and late reply returned 204. | 12 passed |
+| 4 · M03 Omit the pre-commit deadline check and propagate SQLite busy errors | `leave_rolls_back_if_the_deadline_expires_before_commit`, `leave_limits_the_final_writer_wait` | 204 on expiry. Writer contention leaked `OperationalError: database is locked`. | 12 passed |
+| 5 · M10 Skip unmarked ID validation, defer buffer copying until scheduling and omit transaction abort | `unmarked append`, `later update buffer is detached`, `later request throws synchronously` | Both invalid calls resolved. The detached buffer changed state and the clone error left a node. | 4 passed |
+| 5 · M33 Defer copying and omit abort, retaining ID validation | `later update buffer is detached` | Revision advanced from 1 to 2, update `[2]` persisted and the upload ID changed. | 1 passed |
+
+**Upload status and cleanup recovery**
+
+| Task, run and mutation | Failing test or selector | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 7 · M13 Accept old receipts regardless of sequence and trust matching file stats without the hash | `revert to the previous receipt`, `pending same-stat edit` | Revert had zero pending and discarded files. No upload with the edited hash, with or without a queued rename. | 4 passed |
+| 7 · M13 Treat other content as runnable during a quota pause | `a sustained quota park` | One blocked and one progressing instead of two blocked. | 4 passed |
+| 7 · M14 Count unsyncable warnings as refusals and drop operations with unknown parents, with both changes in M32 | `unsyncable record is no refusal`, `parent cannot be resolved` | A clean file gained an entry. The unresolved operation had no blocked entry. | 6 passed |
+| 7 · M14 Always approve the size and revision checks around hashing | `re-stats growth`, `retries a changed revision` | Read the oversized file. A change during the read yielded zero pending files. | 6 passed |
+| 7 · M32 Ignore tracked received text and omit refusal outcomes | `tracked received text`, `a restored nested delete` | Discard count rose from 1 to 2. The restored delete lost its consent barrier (blocked 0). | 2 passed |
+| 7 · M15 Ignore the observed paths of pending changes | `a cold offline deletion`, `a failed delete enqueue`, `trailing refresh retains`, `a pending adoption attributes`, `only a queued delete` | Seven failures. Pending deletes vanished or lost their original identity, including the child’s deferred rename then delete. | 7 passed |
+| 7 · M16 Drop the failure snapshot and queued refresh, and rethrow per-file read errors | `trailing refresh retains`, `queued trailing refresh`, `an unreadable attachment blocks Leave` | Empty inventory after failed enqueue, one listing instead of two and startup rejected with `permission denied`. | 3 passed |
+| 10 · M11 Ignore completed cleanup IDs and replace the saved snapshot with incoming progress | `stale progress cannot resurrect`, `original cleanup snapshot` | Completed row returned after reopen. Changed progress caused `Invalid cleanup journal`. | 7 passed |
+| 10 · M11 Skip destination validation and accept any existing placement kind | `rebase into .trash`, `empty deferred restore`, `empty mounted folder` | Both forbidden rebases and both collisions resolved. The mounted root reported live over a file. | 7 passed |
+
+**Role changes and reconnect**
+
+| Task, run and mutation | Failing test or selector | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 12 · M17 Move folders without carrying local exclusions | `downgrade keeps preserved-local children` | The moved child `Shared/local.bin` disappeared and destination protection was missing. | 9 passed |
+| 12 · M17 Skip the final drain of viewer changes | `final upgrade binding save` (routed and quiet window) | In both cases the binding save showed `late: true` when writing resumed. | 9 passed |
+| 12 · M17 Ignore the occupied path’s kind on viewer upsert | `viewer startup replaces a file occupying the opposite shared kind` | File remained where a folder was required. The reverse direction still passed. | 9 passed |
+| 12 · M25 Remove only the top occupant without walking its children | `viewer startup replaces a folder occupying the opposite shared kind` | `Shared path is occupied` blocked restoration of the note. | 2 passed |
+| 12 · M18 Skip merging a writable save during restore and unlock the editor before alignment | `writable recreation`, `delayed upgrade attach` | Lost the suffix ` edited`. Early typing changed `shared` to `early shared`. | 4 passed |
+| 12 · M18 Skip the downgrade announcement after discard | `interrupted downgrade retries`, `announces the discard count` | The claim failure never surfaced and the expected notice list was empty. | 4 passed |
+| 13 · M19 Rethrow a superseded listing error and revoke omitted notes without rechecking access | `a kick during the startup listing`, `an omitted resume grant` | Startup rejected for both newer decisions. Both omitted grants made one listing call instead of two. | 7 passed |
+| 13 · M19 Reconnect immediately on failed handshakes | `backs off repeated failed document handshakes` | Two listings for editor or two pass calls for owner before the retry deadline, expected one. | 7 passed |
+| 13 · M20 Return normally after a superseded refusal and retain revocation on granted notes | `a superseded refusal`, `a previously revoked sibling` | Viewer restore resolved and called `createTextFile`. The sibling got two pass calls instead of three. | 2 passed |
+
+**Cleanup, Stop and owner trash**
+
+| Task, run and mutation | Failing test or selector | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 14 · M21 Re-enter a sealed placement after restart | `prune with replacement` | The replacement `Shared with me/Test vault/Mine.md` disappeared. | 6 passed |
+| 14 · M24 Exclude provisional roots from both survivor discovery and sweep protection | `protects provisional shared files` | `A/Local/Mine.md` disappeared. Removing only the two explicit setup checks in M21 left this test green. | 1 passed |
+| 14 · M21 Forget other frozen participants and consume every request for the same root together | `every frozen participant`, `honours shared Stop queued during` | The lost root’s runtime survived retry and the stopped placement remained. | 6 passed |
+| 14 · M21 Ignore retained moves during the sweep and drop the pending Leave reason | `child regranted after`, `real Leave after` | The lost ancestor remained. Restart announced removal instead of `You left A`. | 6 passed |
+| 14 · M22 Ignore disk text that differs from the exact baseline and bypass the owner read lease | `after a live editor freezes`, `owner comparison defers` | Trash received `bravo older edit` instead of `newer disk save`. Two unleased reads at each top, including vault top. | 3 passed |
+| 15 · M23 Require a pending upload before preparing owner text | `acknowledged live edit`, `restarted Y3 note` | Individual, whole-root and restart cases trashed `alpha` instead of `alpha typed`. | 7 passed |
+| 15 · M31 Ignore `fileBehind` when checking whether the owner cache is ahead | `restarted Y3 note` | Trash again lacked ` typed` despite the acknowledged baseline. | 1 passed |
+| 15 · M23 Skip the loaded-file check for placeholders and treat index lag as absence for owner trash | `file-root placeholder without sealing` (unindexed), `tracked disk entries missing` (trash) | Tried to delete unindexed `cold.bin`. Owner removal resolved without waiting for the index. | 7 passed |
+| 15 · M23 Treat a failed folder listing as empty | `transient listing failure` | Remote removal resolved despite the read error. | 7 passed |
+
+**Leave scope, deletion, Move back and legacy migration**
+
+| Task, run and mutation | Failing test or selector | Observed RED | Restored GREEN |
+|---|---|---|---|
+| 16 · M02 Project the historical first lead instead of following active coverage | `projection_reaches_reciprocal_companions_from_their_only_support` | Image pointed to Brief instead of Note, closing the cycle. | 5 passed |
+| 16 · M04 Exclude unresolved companions and ignore mount work, with the two deletion changes in M05 | `Leave protects separately placed companions`, `Leave waits for the parent` | Ready with 0 instead of blocked with 2. No parent rename request. | 9 passed |
+| 16 · M05 Ignore mount work, protect only the first deleted top and skip standalone ancestor discovery | `Leave waits for the parent`, `Leave protects a sibling upload`, `Leave handles exclusively mounted descendants` | No parent request. The sibling lost its transfer. A child-only event sent a remote mount delete. | 3 passed |
+| 16 · M04 Let a blocked file hide its runnable rename and delay progress until after announcement | `Leave drains a rename`, `Leave waits for captured bytes` | No rename call. Captured bytes returned blocked with 1 before transmission. | 9 passed |
+| 16 · M04 Allow only one retry per runtime, skip online recovery and treat every listing error as offline | `Leave admits a second disk-only edit`, `online Move back`, `Leave propagates unexpected listing errors` | No ready callback for the second edit, no recovery listing and an unexpected failure resolved as offline. | 9 passed |
+| 16 · M06 Ignore the origin path of a missing mount row and remove the owner match | `Leave waits for a queued mount delete`, `Leave ignores a separately placed file` | Readiness completed before acknowledgement. Another owner’s file blocked Leave with 1. | 5 passed |
+| 16 · M06 Drop the uncertain arrival and keep old restorations valid on delete | `reclassifies a mounted note`, `a newer top deletion`, `a sibling callback invalidates` | The ancestor error vanished. Both stale recoveries recreated `A`. | 5 passed |
+| 16 · M26 Do not requeue uncertain deletes on retry | `reclassifies a mounted note delete after a transient ancestor stat failure` | No child delete reached the server after recovery. | 1 passed |
+| 16 · M27 Skip missing parents when invalidating a restoration | `a sibling callback invalidates nested Move back` | `A` returned before the delete quiet window closed. | 1 passed |
+| 16 · M01 In `routeVaultChange`, retain arrival ordering but omit the final `pathExists` check | `syncMultiRootEngine.test.ts` → `a deferred delete cannot remove a recreated mounted note on retry` | `deleteOps` contained one remote `delete` at revision 1 for the recreated note instead of `[]`. | 1 passed |
+| 16 · M07 Reject a stale reservation without waiting for its download to settle | `a second Move back restores the file while the first download is held` | `File restoration already in progress`. | 1 passed |
+| 18 · M12 Remove the vault-top trash exclusion and suppress the preference retirement warning | `vault-top trash destinations`, `failed preference removal` | Two adapter probes instead of zero. No diagnostic on failure. | 2 passed |
 
 ### Earlier automated evidence
 
