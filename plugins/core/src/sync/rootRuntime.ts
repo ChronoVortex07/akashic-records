@@ -11,12 +11,11 @@ import type { RemovalGuard, VaultAdapter } from './adapter';
 import type { LocalChange, LocalDirectoryListing, LocalEntry } from './adapter';
 import { AccessMonitor, listAccessRoots } from './access';
 import { exactKind } from './accessCleanup';
-import { sha256Bytes } from './hash';
 import { SyncApiError, type ShareGuard, type SyncApi } from './api';
 import { applyBinding, type BindingPlan, type BindingProgress } from './binding';
 import { ByteBudget } from './byteBudget';
 import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
-import { cachedText, DocManager, type DocManagerDeps } from './docs';
+import { cachedText, DocManager, DocumentTransportReset, type DocManagerDeps } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
 import { FileManager, ownedPlaceholderPath, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
@@ -576,7 +575,13 @@ export class RootRuntime {
   watchUploads(changed: (refusedId?: string) => void): () => void {
     this.leaveChanged = changed;
     const off = this.subscribe(changed);
-    return () => { off(); this.leaveChanged = undefined; };
+    let paused = this.transferLane.isPaused;
+    const offLane = this.transferLane.subscribe(() => {
+      if (paused === this.transferLane.isPaused) return;
+      paused = this.transferLane.isPaused;
+      changed();
+    });
+    return () => { offLane(); off(); this.leaveChanged = undefined; };
   }
 
   setLeaveBarrier(closed: boolean): void {
@@ -630,7 +635,7 @@ export class RootRuntime {
         if (nodeId && kind === 'note' && docs.pendingNoteIds().has(nodeId)) continue;
         attempted.set(key, diskGeneration);
         // An oversized local creation has a status identity but no tracked node yet.
-        if (!nodeId || !tree.trackedNodes().has(nodeId)) await tree.onLocalChange({ type: 'create', path, kind: 'file' });
+        if (!nodeId || !tree.trackedNodes().has(nodeId)) await tree.retryDiskCreate(path);
         else if (kind === 'note') await docs.ingestDisk(nodeId);
         else if (kind === 'file') await files.retryUpload(nodeId);
       }
@@ -641,17 +646,17 @@ export class RootRuntime {
   /** Leave and access loss need a fresh inventory even after the producers have stopped. */
   uploadSnapshot(verifyDisk = false): Promise<UploadSnapshot> {
     return this.collectCurrentUploads(this.localFilesStatus ?? this.files?.status() ?? emptyFilesStatus(),
-      undefined, this.arrivingChanges(), verifyDisk);
+      undefined, this.arrivingChanges(), verifyDisk, this.transferLane.isPaused);
   }
 
   private async collectCurrentUploads(files: FilesStatus, rows?: Awaited<ReturnType<typeof uploadRows>>,
-    arrivals = this.arrivingChanges(), verifyDisk = false): Promise<UploadSnapshot> {
+    arrivals = this.arrivingChanges(), verifyDisk = false, transfersPaused = false): Promise<UploadSnapshot> {
     const [deferred, adoptingMounts] = await Promise.all([
       this.treeHost?.pendingLocalChanges?.() ?? [], this.adoptingMounts(),
     ]);
     return collectUploads({
       store: this.store, adapter: this.adapter, files, changes: [...deferred, ...arrivals],
-      topDeleted: this.topDeleted(),
+      topDeleted: this.topDeleted(), transfersPaused,
       blockedNotes: this.docs?.blockedNoteIds(),
       adoptingMounts, isMount: this.isMount, observedPaths: this.observedPaths,
       owns: this.owns,
@@ -1098,7 +1103,7 @@ export class RootRuntime {
     for (const node of tree.trackedNodes().values()) {
       if (generation !== this.generation) return;
       if (node.kind === 'note' && !gate.retainedNodeIds.has(node.id) && (reset || !await this.adapter.pathExists(node.path)
-        || !await this.noteFileUnchanged(node.path, node))) {
+        || !await this.noteFileUnchanged(gate, node))) {
         await this.startupStep(this.docs!.restoreSynced(node.id));
       }
     }
@@ -1109,8 +1114,10 @@ export class RootRuntime {
   }
 
   /** A note file matching its last synced text, or a text the plugin knows the file is behind on, holds no own edit. */
-  private async noteFileUnchanged(path: string, node: LocalNode): Promise<boolean> {
-    const hash = await sha256Bytes(await this.adapter.readBinary(path));
+  private async noteFileUnchanged(gate: RoleGate, node: LocalNode): Promise<boolean> {
+    const stat = await this.adapter.stat(node.path, true);
+    if (!stat) return false;
+    const hash = await gate.admissionHash(node.path, stat);
     return hash === node.syncedSha256 || node.fileBehind?.includes(hash) === true;
   }
 
@@ -1197,8 +1204,9 @@ export class RootRuntime {
       this.lifecycleSignal?.throwIfAborted();
       // A newly held share needs a durable role before its first access check.
       // The monitor only persists changes. A provisional setup retains its own commit boundary.
-      if (initial === undefined && isSharedBinding(binding) &&
-          !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding())) {
+      const existingBinding = initial === undefined && await this.startupStep(this.store.getBinding()) !== null;
+      if (initial === undefined && !existingBinding && isSharedBinding(binding) &&
+          !await this.startupStep(this.store.getPendingBinding())) {
         if (generation !== this.generation) return { committed, connected: false };
         await this.startupStep(this.store.setBinding(binding));
       }
@@ -1213,13 +1221,15 @@ export class RootRuntime {
         },
         failed: () => {
           listingFailed = true;
-          this.scheduleAccessRetry();
+          if (this.docs) this.scheduleAccessRetry();
         },
         admitted: () => {
           listingFailed = false;
+          // A successful listing cannot repair a failed startup. Keep its
+          // timer and backoff until the replacement managers are running.
+          if (!accessReady || !this.docs) return;
           this.clearAccessRetry();
           this.accessRetryMs = INITIAL_STORAGE_RETRY_MS;
-          if (!accessReady || !this.docs) return;
           // A refused pass can belong to one moved note. Back off instead
           // of immediately requesting the same missing pass in a loop.
           if (retryPass) {
@@ -1677,8 +1687,17 @@ export class RootRuntime {
         for (;;) {
           if (generation !== this.generation) return { committed, connected: false };
           for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
-          if (!roleGate.pendingRestore) break;
-          await roleGate.drainRestore();
+          if (roleGate.pendingRestore) {
+            await roleGate.drainRestore();
+            continue;
+          }
+          if (binding.upgradeEpoch === undefined) break;
+          const verify = await this.startupStep(roleGate.verifyHandover(limits.maxFileBytes));
+          if (generation !== this.generation) return { committed, connected: false };
+          for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
+          if (roleGate.pendingRestore) continue;
+          verify();
+          break;
         }
       }
       // No await between the last empty check and installing normal admission.
@@ -1700,13 +1719,13 @@ export class RootRuntime {
             if (nodeId !== null) await docs.ingestDisk(nodeId);
             else if (trackedFile !== undefined) await files.localChanged(trackedFile.id);
             else {
-              await tree.onLocalChange(change);
+              await tree.onLocalChange(change, true);
               treeChanged = true;
             }
           } else if (change.type === 'create' && trackedFile !== undefined) {
             await files.localChanged(trackedFile.id);
           } else {
-            await tree.onLocalChange(change);
+            await tree.onLocalChange(change, true);
             treeChanged = true;
           }
           if (treeChanged) this.notifyNodes();
@@ -1791,7 +1810,7 @@ export class RootRuntime {
               if (!filesStartActive()) return;
               this.notifyNodes();
             }
-            const adopted = await tree.adoptUntrackedFiles();
+            const adopted = await tree.adoptUntrackedFiles(existingBinding && !restoring);
             if (!filesStartActive()) return;
             if (latestStorage !== null) await files.refreshStorage(latestStorage);
             if (!filesStartActive()) return;
@@ -1873,6 +1892,7 @@ export class RootRuntime {
       });
       this.feed = feed;
       if (generation !== this.generation) return { committed, connected: false };
+      this.accessRetryMs = INITIAL_STORAGE_RETRY_MS;
       // Commit auto-added owners only after successful initial reconciliation.
       const newOwner = initial === undefined && binding.role === 'owner' &&
         !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding());
@@ -1924,7 +1944,9 @@ export class RootRuntime {
         if (retryReset && generation === this.generation) Object.assign(binding, retryReset);
       }
       await this.startupStep(this.refreshStatus(state, message));
-      if (listingFailed && initial === undefined && generation === this.generation) this.scheduleAccessRetry();
+      const interrupted = error instanceof DocumentTransportReset || isSharedBinding(binding) &&
+        error instanceof SyncApiError && ['network', 'unavailable', 'rate_limited'].includes(error.kind);
+      if ((listingFailed || interrupted) && initial === undefined && generation === this.generation) this.scheduleAccessRetry();
       throw error;
     }
   }

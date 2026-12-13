@@ -2003,6 +2003,60 @@ describe('SyncEngine lifecycle', () => {
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello local');
   });
 
+  it('restarts an open note after a disconnect supersedes its startup refusal', async () => {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock, openPaths: ['Note.md'] });
+    const refused = deferred<void>(), resume = deferred<void>();
+    const list = f.api.listRoots!;
+    const passes = vi.spyOn(f.api, 'issuePasses').mockImplementationOnce(async () => {
+      vi.spyOn(f.api, 'listRoots').mockImplementationOnce(async () => {
+        refused.resolve();
+        await resume.promise;
+        return list();
+      });
+      return { passes: [] };
+    });
+    const start = f.start({ ...binding(f.server), role: 'editor' });
+    await refused.promise;
+    const runtime = runtimeOf(f.engine);
+    runtime.documentDisconnected(1006);
+    resume.resolve();
+    await expect(start).rejects.toThrow('Document transport was reset');
+    // A successful transport recheck cannot recover a torn-down manager.
+    await runtime.checkAccess('reconnect');
+    expect(runtime.canHandleChanges()).toBe(false);
+    clock.advance(1_000);
+    await vi.waitFor(() => expect(runtime.canHandleChanges()).toBe(true));
+    expect(passes).toHaveBeenCalledTimes(2);
+    expect(runtime.awareness(NOTE_ID)).not.toBeNull();
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+  });
+
+  it.each([false, true])('retries viewer startup through the clock after a tree outage (reset %s)', async (reset) => {
+    const clock = new FakeClock();
+    const f = await makeFixture({ clock });
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    const tree = vi.spyOn(f.api, 'getTree')
+      .mockRejectedValueOnce(new SyncApiError('unavailable', 'temporary 503'))
+      .mockRejectedValueOnce(new SyncApiError('unavailable', 'second 503'));
+    if (reset) await f.vault.writeText('Note.md', 'private');
+    await expect(f.start({ ...binding(f.server), role: 'viewer', ...(reset && { accessReset: true }) }))
+      .rejects.toThrow('temporary 503');
+    const runtime = runtimeOf(f.engine);
+    expect(runtime.canHandleChanges()).toBe(false);
+    clock.advance(1_000);
+    await vi.waitFor(() => expect(runtime.getStatus().lastError).toBe('second 503'));
+    clock.advance(1_999);
+    expect(tree).toHaveBeenCalledTimes(2);
+    clock.advance(1);
+    await vi.waitFor(() => expect(runtime.canHandleChanges()).toBe(true));
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    expect((await f.store.getBinding())?.accessReset).toBeUndefined();
+    expect(messages.slice(before).filter((message) => message.includes('now view-only'))).toHaveLength(reset ? 1 : 0);
+    expect(runtime.isReadOnly()).toBe(true);
+  });
+
   it('a startup tree refusal rechecks a removal that raced the initial listing', async () => {
     const f = await makeFixture();
     f.api.getTree = async () => {
@@ -2042,6 +2096,25 @@ describe('SyncEngine lifecycle', () => {
     expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
     expect(await f.store.getBinding()).toBeNull();
     expect(f.server.liveText(NOTE_ID) ?? f.server.kapi.text(NOTE_ID)).toBe('hello');
+  });
+
+  it('exposes the paused download until a viewer reset can complete', async () => {
+    const data = new TextEncoder().encode('server');
+    const content = { seq: 1, version_id: THUMBNAIL_VERSION, size: data.length, sha256: await sha256Bytes(data) };
+    const f = await makeFixture({ getTree: async () => ({ seq: 1, nodes: [nodeView(), { ...fileNodeView(), content }] }) });
+    f.api.downloadRange = vi.fn(async () => data);
+    f.engine.pauseTransfers();
+    const starting = f.start({ ...binding(f.server), role: 'viewer', accessReset: true });
+    try {
+      await vi.waitFor(() => expect(f.engine.transfers()).toMatchObject([{ direction: 'down', state: 'paused' }]));
+      expect(runtimeOf(f.engine).getStatus().state).toBe('starting');
+      expect((await f.store.getBinding())?.accessReset).toBe(true);
+    } finally {
+      f.engine.resumeTransfers();
+      await starting;
+    }
+    expect(f.vault.binary('scan.pdf')).toEqual(data);
+    expect((await f.store.getBinding())?.accessReset).toBeUndefined();
   });
 
   it('viewer writes restore the shared bytes and delete new files and folders permanently', async () => {
@@ -2517,6 +2590,55 @@ describe('SyncEngine lifecycle', () => {
     return { f, path, original, apply, upgrade };
   }
 
+  it.each(['bad', 'different size'])('keeps oversized admission bound to its digest through the last viewer removal (%s)', async (replacement) => {
+    const { f, path, apply, upgrade } = await tooLargeRetry();
+    const read = vi.spyOn(f.vault, 'readBinary');
+    await f.vault.writeText('z.bin', 'viewer');
+    const remove = f.vault.removePermanent.bind(f.vault);
+    let replaced = false;
+    vi.spyOn(f.vault, 'removePermanent').mockImplementation(async (...args) => {
+      if (args[0] === 'z.bin') {
+        expect(f.engine.isReadOnly(path)).toBe(true);
+        vi.spyOn(f.vault, 'emit').mockImplementationOnce(() => undefined);
+        f.vault.replacePreservingMtime(path, replacement);
+        read.mockClear();
+        replaced = true;
+      }
+      await remove(...args);
+    });
+    await expect(f.start(upgrade)).rejects.toThrow('attachment changed during recovery');
+    expect(replaced).toBe(true);
+    if (replacement !== 'bad') expect(read).not.toHaveBeenCalledWith(path);
+    expect((await f.store.getBinding())?.accessReset).toBe(true);
+    f.api.storage = async () => ({ used_bytes: 0, quota_bytes: 100, max_file_bytes: 4,
+      piece_bytes: 4_194_304, mobile_download_bytes: 20_971_520 });
+    await f.start((await f.store.getBinding())!);
+    await runtimeOf(f.engine).attachmentsReady();
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(await f.vault.pathExists(path)).toBe(false);
+  });
+
+  it('checks the recovered digest at upload after a larger limit allows the create', async () => {
+    const { f, path, apply, upgrade, original } = await tooLargeRetry([], false, 4);
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    apply.mockImplementationOnce(async (_root, ops) => {
+      vi.spyOn(f.vault, 'emit').mockImplementationOnce(() => undefined);
+      f.vault.replacePreservingMtime(path, 'bad');
+      return { results: ops.map((op) => ({
+        op_id: op.op_id, status: 'ok' as const, node: { ...fileNodeView(), id: op.node_id, name: op.name! },
+      })) };
+    });
+    await f.start(upgrade);
+    const runtime = runtimeOf(f.engine);
+    await vi.waitFor(() => expect(vi.mocked(f.api.startUpload).mock.calls.length > 0 ||
+      runtime.getStatus().lastError?.includes('changed during recovery')).toBe(true));
+    expect(apply).toHaveBeenCalledOnce();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect((await f.store.nodes()).find((row) => row.path === path)?.recoverySha256).toBe(await sha256Bytes(original));
+    expect(f.api.putPiece).not.toHaveBeenCalled();
+  });
+
   it('leaves an interrupted oversized admission read-only if only metadata survived', async () => {
     const { f, path, original, apply, upgrade } = await tooLargeRetry();
     const [receipt] = await f.store.unsyncable();
@@ -2673,7 +2795,7 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.isReadOnly(path)).toBe(false);
   });
 
-  it.each(['node', 'transfer', 'replaced copy'])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
+  it.each(['node', 'transfer', 'replaced copy', 'checkpoint copy'])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
     const server = { ...fileNodeView(), id: 'b'.repeat(32),
       content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 } };
     const copy = 'scan (from Laptop).pdf';
@@ -2700,7 +2822,7 @@ describe('SyncEngine lifecycle', () => {
     if (stamp !== 'transfer') await f.store.mutate({ admitNode: { nodeId: FILE_ID } });
     else await f.store.putTransfer({ nodeId: FILE_ID, sha256: content.sha256, uploadId: null, queuedAt: 1,
       size: editor.length, baseVersionId: null, intentId: '7'.repeat(32) });
-    if (stamp === 'replaced copy') {
+    if (stamp === 'replaced copy' || stamp === 'checkpoint copy') {
       const rename = f.vault.rename.bind(f.vault);
       vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, to) => {
         await rename(from, to);
@@ -2709,7 +2831,22 @@ describe('SyncEngine lifecycle', () => {
       await expect(f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true }))
         .rejects.toThrow('interrupted tracked rename');
       expect(f.vault.binary(copy)).toEqual(editor);
-      f.vault.replacePreservingMtime(copy, 'x'.repeat(editor.length));
+      const replace = () => f.vault.replacePreservingMtime(copy, 'x'.repeat(editor.length));
+      if (stamp === 'replaced copy') replace();
+      else {
+        const save = f.store.setBinding.bind(f.store);
+        vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+          if (next?.accessReset && f.vault.binary(server.name)) {
+            expect(f.engine.isReadOnly(copy)).toBe(true);
+            expect(await f.store.bindingJournal()).toEqual([]);
+            vi.spyOn(f.vault, 'emit').mockImplementationOnce(() => undefined);
+            replace();
+          }
+          await save(next);
+        });
+      }
+      await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('Conflict-copy attachment changed');
+      if (stamp === 'checkpoint copy') vi.mocked(f.store.setBinding).mockRestore();
       await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('Conflict-copy attachment changed');
       expect((await f.store.getBinding())?.accessReset).toBe(true);
       expect(f.api.startUpload).not.toHaveBeenCalled();
@@ -4588,7 +4725,7 @@ describe('SyncEngine lifecycle', () => {
     await expect(fixture.engine.attach(NOTE_ID, 'live')).rejects.toThrow('not running');
   });
 
-  it('uploads text for a note created by another plugin without ever opening it', async () => {
+  it.each(['callback', 'startup', 'cold recovery'])('uploads a new closed note without opening it (%s)', async (source) => {
     const fixture = await makeFixture({
       applyOps: async (server, _vaultId, operations) => ({
         results: operations.map((operation) => {
@@ -4614,9 +4751,22 @@ describe('SyncEngine lifecycle', () => {
         }),
       }),
     });
-    await fixture.start(binding(fixture.server));
-    await fixture.vault.writeText('Closed.md', 'created while closed');
-    fixture.vault.emit({ type: 'create', path: 'Closed.md', kind: 'file' });
+    if (source !== 'callback') {
+      await fixture.vault.writeText('Closed.md', 'created while closed');
+      await fixture.vault.writeText('Private/Keep.md', 'local only');
+      await fixture.registry.reserveLocalPath('Private');
+      if (source === 'cold recovery') {
+        vi.spyOn(fixture.api, 'listRoots').mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+        await expect(fixture.start({ ...binding(fixture.server), role: 'editor' })).rejects.toThrow('offline');
+        await fixture.engine.onResume();
+      } else await fixture.start({ ...binding(fixture.server), role: 'editor' });
+      await fixture.engine.rootsSettled();
+      expect((await fixture.store.nodes()).map((row) => row.path).sort()).toEqual(['Closed.md', 'Note.md']);
+    } else {
+      await fixture.start(binding(fixture.server));
+      await fixture.vault.writeText('Closed.md', 'created while closed');
+      fixture.vault.emit({ type: 'create', path: 'Closed.md', kind: 'file' });
+    }
 
     let closedId: string | undefined;
     await waitForAsync(async () => {

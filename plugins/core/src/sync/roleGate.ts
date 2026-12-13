@@ -47,6 +47,7 @@ export class RoleGate {
   /** Writable admissions held aside during the read-only retry of an interrupted upgrade. */
   retainedNodeIds: ReadonlySet<string> = new Set();
   private readonly duringRestore: LocalChange[] = [];
+  private readonly retainedOversized = new Map<string, { sha256: string; size: number }>();
   private lastNoticeAt: number | null = null;
 
   constructor(private readonly deps: RoleGateDeps) {
@@ -190,6 +191,7 @@ export class RoleGate {
       // otherwise reach a retired manager before an upload or append exists.
       if (source && source.kind !== 'folder' && (change.type === 'modify' || change.type === 'create')) {
         await this.deps.store.mutate({ admitNode: { nodeId: source.id } });
+        delete source.recoverySha256;
       }
       return 'pass';
     }
@@ -279,6 +281,9 @@ export class RoleGate {
       }
     }
     const sha256 = await this.admissionHash(row.path, stat);
+    if ('id' in row && row.recoverySha256 && sha256 !== row.recoverySha256) {
+      throw new Error('Conflict-copy attachment changed during recovery');
+    }
     if (!('id' in row) && sha256 !== row.disk?.sha256) return undefined;
     return { admission: row.admission, sha256 };
   }
@@ -291,10 +296,43 @@ export class RoleGate {
     for (const entry of await this.adapter.list()) {
       if (tracked.has(nameKey(entry.path))) continue;
       const row = receipts.get(entry.path);
-      if (row && entry.kind === 'file' && await this.retainedFileAdmission(row, entry)) continue;
+      if (row && entry.kind === 'file') {
+        const retained = await this.retainedFileAdmission(row, entry);
+        if (retained) {
+          this.retainedOversized.set(entry.path, { sha256: retained.sha256, size: entry.size });
+          continue;
+        }
+      }
       entries.push(entry);
     }
     await this.removeEntries(entries.sort((a, b) => b.path.length - a.path.length));
+  }
+
+  /** Recheck the complete retained set after the sweep and viewer event drain.
+   * The caller checks revisions synchronously when switching to writable admission.
+   * Disk-only replacements still have to match the durable digest at upload. */
+  async verifyHandover(maxFileBytes: number): Promise<() => void> {
+    const expected = new Map<string, { sha256: string; size?: number }>(this.retainedOversized);
+    for (const node of this.deps.tree.trackedNodes().values()) {
+      if (node.recoverySha256) expected.set(node.path, { sha256: node.recoverySha256 });
+    }
+    const revisions = new Map<string, number>();
+    for (const [path, { sha256, size }] of expected) {
+      const revision = this.adapter.fileRevision(path);
+      const stat = await this.adapter.stat(path, true);
+      if (revision === null || !stat || (size === undefined ? stat.size > maxFileBytes : stat.size !== size) ||
+        await this.admissionHash(path, stat) !== sha256) {
+        throw new Error(size === undefined ? 'Conflict-copy attachment changed during recovery' :
+          'Oversized attachment changed during recovery');
+      }
+      revisions.set(path, revision);
+    }
+    return () => {
+      for (const [path, revision] of revisions) {
+        if (this.adapter.fileRevision(path) !== revision) throw new Error('Attachment changed during recovery');
+      }
+      this.retainedOversized.clear();
+    };
   }
 
   private async removeEntries(entries: { path: string; kind: 'file' | 'folder' }[]): Promise<void> {

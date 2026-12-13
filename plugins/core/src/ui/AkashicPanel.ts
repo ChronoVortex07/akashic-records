@@ -462,7 +462,8 @@ export class AkashicPanel extends ItemView {
       progress.value = transfer.done;
     }
     if (this.host.uiState.transfers.length === 0) return;
-    const paused = this.host.uiState.overall.state === 'paused';
+    // Root startup can itself be waiting on one of these paused downloads.
+    const paused = this.host.uiState.transfers.some((transfer) => transfer.state === 'paused');
     const pause = keyed(section.createEl('button', { text: paused ? 'Resume all' : 'Pause all' }), 'transfers:pause');
     pause.addEventListener('click', () => {
       if (paused) this.host.resumeTransfers();

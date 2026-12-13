@@ -44,6 +44,7 @@ export interface UploadInventory {
   files: FilesStatus;
   changes: readonly LocalChange[];
   topDeleted?: boolean;
+  transfersPaused?: boolean;
   blockedNotes?: ReadonlySet<string>;
   adoptingMounts?: ReadonlySet<string>;
   isMount?: (path: string) => boolean;
@@ -314,7 +315,9 @@ export async function collectUploads(
     if (item?.nodeId && unsyncableIds.has(item.nodeId)) add(item, 'blocked');
     else if (input.topDeleted && item?.kind === 'file' && !present.has(pathKey(item.path)) &&
       !(files.transfer?.direction === 'up' && files.transfer.path === item.path)) add(item, 'blocked');
-    else add(item, item?.kind === 'file' && parkedUploads ? 'quota' : 'pending');
+    else if (item?.kind === 'file' && parkedUploads) add(item, 'quota');
+    else if (item?.kind === 'file' && input.transfersPaused) add(item, 'blocked');
+    else add(item, 'pending');
   };
   for (const transfer of transfers) {
     if (transfer.acknowledgedSeq !== undefined) acknowledged.set(transfer.nodeId, transfer);

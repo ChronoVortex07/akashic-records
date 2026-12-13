@@ -156,6 +156,10 @@ export interface DocManagerDeps {
 /** Older file states a marker remembers; Obsidian saves an open note every few seconds. */
 const FILE_BEHIND_LIMIT = 32;
 
+export class DocumentTransportReset extends Error {
+  constructor() { super('Document transport was reset'); }
+}
+
 export class DocManager implements DocHooks {
   private readonly topDeleted?: () => boolean;
   private readonly onNoteDocument: DocManagerDeps['onNoteDocument'];
@@ -530,7 +534,7 @@ export class DocManager implements DocHooks {
     this.networkPaused = true;
     this.cancelRetries();
     this.passes.clear();
-    const error = new Error('Document transport was reset');
+    const error = new DocumentTransportReset();
     for (const state of this.states.values()) {
       this.cancelRenewal(state);
       this.rejectSyncWaiters(state, error);
@@ -1382,7 +1386,7 @@ export class DocManager implements DocHooks {
       // while the listing is pending supersedes this per-note decision.
       const epoch = this.networkEpoch;
       if (await decision !== 'unchanged' || epoch !== this.networkEpoch || this.accessReady?.() === false) {
-        throw new Error('Document transport was reset');
+        throw new DocumentTransportReset();
       }
     }
     this.ensureActive();
@@ -1396,7 +1400,7 @@ export class DocManager implements DocHooks {
   private ensureTransport(state: ManagedDoc): void {
     this.ensureActive();
     if (this.networkPaused || state.work.retired || this.accessReady?.() === false) {
-      throw new Error('Document transport was reset');
+      throw new DocumentTransportReset();
     }
   }
 
@@ -1409,7 +1413,7 @@ export class DocManager implements DocHooks {
       return;
     }
     if (await this.queuedCreate(state.nodeId)) throw new Error('Document creation is still queued');
-    if (epoch !== this.networkEpoch) throw new Error('Document transport was reset');
+    if (epoch !== this.networkEpoch) throw new DocumentTransportReset();
     this.ensureTransport(state);
     // The pass request can outlive this manager. Retiring a closed-note replay
     // must free its lifecycle even if the transport never answers.
@@ -1417,7 +1421,7 @@ export class DocManager implements DocHooks {
     const grants = await Promise.race([this.passes.get([state.nodeId]), cancelled])
       .finally(() => { state.cancelPassWait = undefined; });
     this.ensureTransport(state);
-    if (epoch !== this.networkEpoch) throw new Error('Document transport was reset');
+    if (epoch !== this.networkEpoch) throw new DocumentTransportReset();
     if (!grants.has(state.nodeId)) {
       return this.revokeMissingGrants([state.nodeId]);
     }

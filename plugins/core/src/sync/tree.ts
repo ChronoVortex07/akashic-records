@@ -65,6 +65,7 @@ export interface TreeApi {
 }
 
 export interface TreeSyncHost {
+  diskAdoption?(): Promise<(path: string, kind: 'note' | 'file') => boolean>;
   pendingLocalChanges?(): Promise<LocalChange[]>;
   discardLocalChanges?(): Promise<void>;
   onMounted(mountNodeId: string, rootId: string, kind: RootKind): Promise<void>;
@@ -101,6 +102,8 @@ interface TreeSyncDeps {
 }
 
 interface LocalCreateOptions {
+  writableEvent?: boolean;
+  current?: () => boolean;
   nodeId?: string;
   admission?: Admission;
   bindingConflict?: BindingConflictRetry;
@@ -231,8 +234,10 @@ export class TreeSync {
       contentThumbnail: content.thumbnail,
       incoming: null,
     };
+    if (updated.recoverySha256 === content.sha256) delete updated.recoverySha256;
     await this.store.mutate({ putTreeNodes: [updated] });
     const current = this.localNodes.get(nodeId);
+    if (current?.recoverySha256 === content.sha256) delete current.recoverySha256;
     if (current) this.applyNode(withNewestFileContent({ ...current,
       syncedSha256: content.sha256, contentVersionId: content.version_id,
       contentSize: content.size, contentSeq: content.seq, contentThumbnail: content.thumbnail,
@@ -240,14 +245,16 @@ export class TreeSync {
     }, current));
   }
 
-  async adoptUntrackedFiles(): Promise<{ created: number; linked: number; copies: number }> {
+  async adoptUntrackedFiles(includeNotes = false): Promise<{ created: number; linked: number; copies: number }> {
     await this.ensureReady();
     const pending = await this.host?.pendingLocalChanges?.() ?? [];
     let created = 0;
     // A viewer sweep or a remote upsert can retire an untracked file without
     // going through onLocalChange. Retire its badge and lookup together.
-    const entries = (await this.adapter.list()).filter((entry) =>
-      this.classifyLocal(entry.path, entry.kind) === 'file' && this.index.byPath(entry.path) === null);
+    const entries = (await this.adapter.list()).filter((entry) => {
+      const kind = this.classifyLocal(entry.path, entry.kind);
+      return (kind === 'file' || includeNotes && kind === 'note') && this.index.byPath(entry.path) === null;
+    });
     const stale = new Set([...this.unsyncableByPath.values()]
       .filter((row) => row.reason === 'too-large' && !this.belowMount(row.path, row.nodeId)).map((row) => row.path));
     if (stale.size) for (const entry of entries) stale.delete(entry.path);
@@ -255,15 +262,39 @@ export class TreeSync {
       await this.store.mutate({ deleteUnsyncablePaths: [...stale] });
       for (const path of stale) this.unsyncableByPath.delete(path);
     }
+    let allows: ((path: string, kind: 'note' | 'file') => boolean) | undefined;
     for (const entry of entries) {
       // Deferred renames still own their destination, including folder descendants.
       if (pending.some((change) => nameKey(entry.path) === nameKey(change.path) ||
         nameKey(entry.path).startsWith(`${nameKey(change.path)}/`))) continue;
-      if (this.unsyncableAt(entry.path) !== null) continue;
-      if (await this.createLocal(entry.path, 'file') !== null) created++;
+      const kind = this.classifyLocal(entry.path, entry.kind);
+      if (kind !== 'file' && !(includeNotes && kind === 'note')) continue;
+      allows ??= await this.host?.diskAdoption?.();
+      const current = () => this.canAdopt(entry.path, kind, allows);
+      if (current() && await this.createLocal(entry.path, kind, { current }) !== null && kind === 'file') created++;
     }
     await this.flush();
     return { created, linked: this.linkedFiles, copies: this.copiedFiles };
+  }
+
+  /** Leave must not turn a discovery skipped at startup into a synthetic vault event. */
+  async retryDiskCreate(path: string): Promise<void> {
+    await this.ensureReady();
+    const kind = this.classifyLocal(path, 'file');
+    if (kind !== 'note' && kind !== 'file') throw new Error('Cannot verify file placement');
+    const allows = await this.host?.diskAdoption?.();
+    const current = () => this.canAdopt(path, kind, allows);
+    if (!current()) throw new Error('Cannot verify file placement');
+    await this.createLocal(path, kind, { current });
+    if (!current()) throw new Error('Cannot verify file placement');
+    await this.flush();
+  }
+
+  private canAdopt(path: string, kind: 'note' | 'file',
+    allows?: (path: string, kind: 'note' | 'file') => boolean): boolean {
+    return !this.disposed && this.roleGate?.role() !== 'viewer' && (allows?.(path, kind) ?? kind === 'file') &&
+      this.unsyncableAt(path) === null && ![...this.unsyncableByPath.values()].some((row) =>
+        row.reason === 'preserved-local' && nameKey(path).startsWith(`${nameKey(row.path)}/`));
   }
 
   /** Preserves disk bytes without changing the tracked server node's placement. */
@@ -303,7 +334,7 @@ export class TreeSync {
     this.clearRetry();
   }
 
-  async onLocalChange(change: LocalChange): Promise<void> {
+  async onLocalChange(change: LocalChange, writableEvent = false): Promise<void> {
     // Consume before ensureReady: vault.rename may deliver its event while journal recovery is loading.
     if (change.type === 'rename' && await this.consumeExpectedFileRename(change.oldPath, change.path)) return;
     const classification = this.classifyLocal(change.path, change.kind);
@@ -337,7 +368,7 @@ export class TreeSync {
 
     if (change.type === 'modify') {
       if (this.index.byPath(change.path) === null) {
-        await this.createLocal(change.path, 'file');
+        await this.createLocal(change.path, 'file', { writableEvent });
         await this.flush();
       }
       return;
@@ -351,7 +382,7 @@ export class TreeSync {
 
     if (change.type === 'create') {
       const kind = this.classifyLocal(change.path, change.kind);
-      if (kind !== null) await this.createLocal(change.path, kind);
+      if (kind !== null) await this.createLocal(change.path, kind, { writableEvent });
       await this.flush();
       return;
     }
@@ -657,15 +688,33 @@ export class TreeSync {
       op_id: newId(), type: 'delete', node_id: replacing.id,
       expected_revision: replacing.revision, retryCount: 0, originPath: replacing.path,
     }];
+    const receipt = this.unsyncableByPath.get(path);
+    const recoverySha256 = kind === 'file' && !options?.writableEvent && receipt?.reason === 'too-large'
+      ? receipt.disk?.sha256 : undefined;
     if (kind === 'file') {
-      const stats = await this.adapter.stat(path);
+      const stats = await this.adapter.stat(path, true);
       if (stats === null) return null;
+      if (recoverySha256) {
+        if (stats.size !== receipt?.disk?.size || await this.roleGate?.admissionHash(path, stats) !== recoverySha256) {
+          throw new Error('Oversized attachment changed during recovery');
+        }
+        if (stats.size > this.maxFileBytes()) {
+          if (receipt.disk.mtime !== stats.mtime) {
+            const updated = { ...receipt, disk: { ...stats, sha256: recoverySha256 } };
+            if (options?.current?.() === false) return null;
+            await this.store.mutate({ putUnsyncable: [updated] });
+            this.unsyncableByPath.set(path, updated);
+          }
+          return null;
+        }
+      }
       if (stats.size > this.maxFileBytes()) {
         const status: UnsyncableRecord = {
           path, kind, reason: 'too-large', disk: await this.roleGate?.oversizedReceipt(path, stats) ?? stats,
           ...(admission && { admission }),
           nodeId: options?.nodeId ?? this.unsyncableByPath.get(path)?.nodeId ?? newId(),
         };
+        if (options?.current?.() === false) return null;
         await this.store.mutate({
           putUnsyncable: [status], enqueueOps: deleteOld,
           deleteUnsyncablePaths: options?.previousUnsyncablePath === undefined ? [] : [options.previousUnsyncablePath],
@@ -701,6 +750,7 @@ export class TreeSync {
         path: current,
         syncedSha256: null,
         ...(currentKind === 'file' ? { contentVersionId: null } : {}),
+        ...(isLeaf && recoverySha256 && { recoverySha256 }),
         mtime: stats.mtime,
         size: stats.size,
       };
@@ -720,7 +770,7 @@ export class TreeSync {
       if (isLeaf && options?.bindingConflict !== undefined) operation.bindingConflict = options.bindingConflict;
       operations.push(operation);
     }
-    if (nodes.length === 0) return null;
+    if (nodes.length === 0 || options?.current?.() === false) return null;
     const created = nodes.at(-1)!;
     if (admission && this.roleGate?.restoring) {
       this.roleGate.retainedNodeIds = new Set([...this.roleGate.retainedNodeIds, created.id]);
@@ -738,7 +788,8 @@ export class TreeSync {
     return created.id;
   }
 
-  private async renameLocal(change: Extract<LocalChange, { type: 'rename' }>, admission?: Admission): Promise<void> {
+  private async renameLocal(change: Extract<LocalChange, { type: 'rename' }>, admission?: Admission,
+    recoverySha256?: string): Promise<void> {
     const nodeId = this.index.byPath(change.oldPath);
     const node = nodeId === null ? undefined : this.localNodes.get(nodeId);
     if (node === undefined) return;
@@ -782,7 +833,7 @@ export class TreeSync {
     if (admission) for (const operation of operations) operation.admission = admission;
 
     const moved = this.repathedNodes(node.path, change.path).map((candidate) => candidate.id === node.id
-      ? { ...candidate, name: nextName, parentId: nextParentId }
+      ? { ...candidate, name: nextName, parentId: nextParentId, ...(recoverySha256 && { recoverySha256 }) }
       : candidate);
     await this.store.mutate({ putTreeNodes: moved, enqueueOps: operations });
     for (const candidate of moved) this.applyNode(candidate);
@@ -998,6 +1049,7 @@ export class TreeSync {
         const local = this.localNodes.get(operation.node_id);
         if (local !== undefined && await this.canLinkFile(result.node, local.path)) {
           const adopted = await this.localFromView(result.node, local.path);
+          if (local.recoverySha256) adopted.recoverySha256 = local.recoverySha256;
           const dependent = (await this.store.queued()).filter((candidate) =>
             candidate.op_id !== operation.op_id && candidate.node_id === local.id);
           let revision = result.node.revision;
@@ -1864,7 +1916,7 @@ export class TreeSync {
         this.unsyncableByPath.set(record.path, record);
       } else if (tracked?.path === journal.path) {
         await this.renameLocal({ type: 'rename', kind: 'file', oldPath: journal.path, path: journal.conflictPath },
-          journal.admission);
+          journal.admission, journal.sha256);
       } else if (recovery && !tracked) {
         // Move only the original receipt. Even if the limit rose, the viewer
         // sweep must verify the destination before writable adoption can run.
@@ -2200,6 +2252,7 @@ export class TreeSync {
       mtime: stats?.mtime ?? current?.mtime ?? 0,
       size: stats?.size ?? current?.size ?? 0,
       ...(current?.diskBaseline === undefined ? {} : { diskBaseline: current.diskBaseline }),
+      ...(current?.recoverySha256 && { recoverySha256: current.recoverySha256 }),
     };
   }
 

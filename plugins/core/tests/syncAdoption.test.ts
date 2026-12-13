@@ -206,6 +206,10 @@ describe('split adoption', () => {
       expect(await f.vault.readText(`${path}/Note.md`)).toBe('base');
       expect(vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) => ops))
         .not.toContainEqual(expect.objectContaining({ type: 'rename', node_id: NOTE }));
+      const discovered = f.nodes.get(N)!.find((node) => node.name === 'Deferred.md');
+      expect(discovered?.kind).toBe('note');
+      expect(discovered!.id).not.toBe(NOTE);
+      await vi.waitFor(() => expect(f.server.liveText(discovered!.id) ?? f.server.kapi.text(discovered!.id)).toBe('unrelated'));
       return;
     }
     await vi.waitFor(() => expect(vi.mocked(f.api.applyOps).mock.calls).toContainEqual([
@@ -1144,8 +1148,17 @@ async function fixture(kind: 'folder' | 'file' = 'folder', baseText = 'base', st
     applyOps: vi.fn(async (id: string, ops: TreeOp[]) => ({ results: ops.map((op) => {
       if (id === R && split) return { op_id: op.op_id, status: 'moved' as const, rootId: N, node: null };
       let node = nodes.get(id)!.find((n) => n.id === op.node_id);
-      if (op.type === 'create') { node = { id: op.node_id, name: op.name!, parent_id: op.parent_id ?? null, kind: op.kind!, revision: 1, text_sha256: null, content: null, mount: null }; nodes.get(id)!.push(node); }
-      else if (node && op.type === 'rename') { node = { ...node, name: op.name!, revision: node.revision + 1 }; nodes.set(id, nodes.get(id)!.map((n) => n.id === node!.id ? node! : n)); }
+      if (op.type === 'create') {
+        node = { id: op.node_id, name: op.name!, parent_id: op.parent_id ?? null, kind: op.kind!,
+          revision: 1, text_sha256: null, content: null, mount: null };
+        nodes.get(id)!.push(node);
+        // As in the live service, successful note creation makes a fresh document available to the relay.
+        if (node.kind === 'note' && !server.kapi.documents.has(node.id)) {
+          const empty = new Y.Doc();
+          server.kapi.documents.set(node.id, Y.encodeStateAsUpdate(empty));
+          empty.destroy();
+        }
+      } else if (node && op.type === 'rename') { node = { ...node, name: op.name!, revision: node.revision + 1 }; nodes.set(id, nodes.get(id)!.map((n) => n.id === node!.id ? node! : n)); }
       return { op_id: op.op_id, status: 'ok' as const, node: node ?? null };
     }) })),
     getAccessToken: async () => 'token', onUnauthorized: async () => null,

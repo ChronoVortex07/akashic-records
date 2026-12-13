@@ -47,6 +47,8 @@ export interface LocalNode {
   removalAttempted?: true;
   /** The tracked file was absent or replaced. Replay may only retire an empty path. */
   removalProtected?: true;
+  /** Content admitted before an interrupted viewer handover, until a fresh edit or upload. */
+  recoverySha256?: string;
   /** A local create can leave the tree queue before its file manager has started. */
   admission?: Admission;
   mount?: NodeView['mount'];
@@ -831,7 +833,10 @@ class IndexedDbLocalStore implements LocalStore {
       const request = nodes.get(edit.nodeId);
       request.onsuccess = () => {
         const current: unknown = request.result;
-        if (isLocalNode(current)) nodes.put({ ...current, admission });
+        if (isLocalNode(current)) {
+          delete current.recoverySha256;
+          nodes.put({ ...current, admission });
+        }
       };
     }
     for (const node of mutation.putTreeNodes ?? []) {
@@ -1042,6 +1047,7 @@ class IndexedDbLocalStore implements LocalStore {
         continue;
       }
       delete node.admission;
+      delete node.recoverySha256;
       delete node.diskBaseline;
       delete node.handoverBaseline;
       delete node.fileBehind;
@@ -1313,6 +1319,7 @@ function isLocalNode(value: unknown): value is LocalNode {
   return isObject(value) &&
     (value.removalAttempted === undefined || value.removalAttempted === true) &&
     (value.removalProtected === undefined || value.removalProtected === true) &&
+    (value.recoverySha256 === undefined || typeof value.recoverySha256 === 'string' && /^[a-f0-9]{64}$/.test(value.recoverySha256)) &&
     (value.admission === undefined || isAdmission(value.admission)) &&
     (value.mountSourcePath === undefined || typeof value.mountSourcePath === 'string') &&
     (value.mountRetainedNodeIds === undefined || Array.isArray(value.mountRetainedNodeIds) &&

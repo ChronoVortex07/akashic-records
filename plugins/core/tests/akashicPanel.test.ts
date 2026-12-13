@@ -6,7 +6,7 @@ import { InvitationActions } from '../src/sync/invitationActions';
 import type { EngineStatus, SyncEngine, SyncStatus } from '../src/sync/engine';
 import type { RootRecord } from '../src/sync/registry';
 import type { RootInfo } from '../src/sync/rootsContract';
-import type { TransferView } from '../src/sync/transferLane';
+import { TransferLane, type TransferView } from '../src/sync/transferLane';
 import { AddRootsModal } from '../src/ui/AddRootsModal';
 import {
   AkashicPanel,
@@ -988,6 +988,33 @@ describe('Akashic panel', () => {
     expect(rootEl.textContent).not.toContain('not uploaded');
     await panel.onClose();
     ui.dispose();
+  });
+
+  it('Resume all releases a paused restoration download while the root is starting', async () => {
+    const lane = new TransferLane();
+    lane.pause();
+    const restore = vi.fn(async () => undefined);
+    const pending = lane.submit({ rootId: ROOT_A, nodeId: '1'.repeat(32), direction: 'down',
+      priority: 'download', size: 4, path: 'Physics 2026/scan.pdf', run: restore });
+    const engine = projectionEngine(new Map([[ROOT_A, { ...liveStatus(), state: 'starting' }]]));
+    engine.transfers = () => lane.transfers();
+    const ui = new AkashicUiState(projectionHost(engine, async () => [record(ROOT_A, 'Physics 2026')]));
+    await ui.refresh();
+    const { host, panel, root: rootEl } = setup(ui);
+    vi.mocked(host.resumeTransfers).mockImplementation(() => lane.resume());
+    try {
+      await panel.onOpen();
+      expect(ui.overall.state).toBe('starting');
+      expect(restore).not.toHaveBeenCalled();
+      button(rootEl, 'Resume all').click();
+      await pending;
+      expect(restore).toHaveBeenCalledOnce();
+      expect(host.pauseTransfers).not.toHaveBeenCalled();
+    } finally {
+      lane.resume();
+      await panel.onClose();
+      ui.dispose();
+    }
   });
 
   it('panel lists transfers with progress and Pause all pauses the lane', async () => {

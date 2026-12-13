@@ -217,6 +217,66 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('B/Note.md')).toBe('unsent');
   });
 
+  it('admits only a startup note clear of other vault placements and pending moves', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    const root = (await f.registry.roots()).find((r) => r.rootId === ROOT_B)!;
+    await other.putRoot({ ...root, rootId: ROOT_W, storeName: 'foreign', path: 'A/Private' });
+    other.close();
+    await f.registry.putRoot({ ...root, pendingPlacement: { intentId: OP_A, path: 'A/Moving' } });
+    await f.registry.putRoot({ ...root, storeName: 'provisional', rootId: ROOT_OTHER, path: 'A/Setup', state: 'setting-up' });
+    const store = await openLocalStore('store-a', f.idb);
+    await store.mutate({ putUnsyncable: [
+      { path: 'Kept', nodeId: NOTE_KEEP, kind: 'file', reason: 'preserved-local' },
+    ] });
+    store.close();
+    for (const path of ['Private/Other', 'Moving/Keep', 'Setup/Local', 'Kept/Child', 'New']) {
+      await f.vault.writeText('A/' + path + '.md', 'disk only');
+      if (path !== 'New') await f.vault.writeText('A/' + path + '.bin', 'private');
+    }
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const creates = vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) =>
+      ops.filter((op) => op.type === 'create').map((op) => op.name));
+    expect(creates).toEqual(['New.md']);
+    vi.mocked(f.api.applyOps).mockClear();
+    const outcome = await f.engine.runtime(ROOT_A)!.retryUploads().catch((error: unknown) => error);
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({ message: 'Cannot verify file placement' });
+  });
+
+  it('budgets concurrent viewer startup hashes beside an active transfer', async () => {
+    const text = 'x'.repeat(11 * 1024 * 1024);
+    const f = await twoRootFixture({ roleA: 'viewer', textA: text });
+    const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
+    await f.registry.putRoot({ ...b, role: 'viewer', ownerName: 'Owner' });
+    f.api.listRoots = async () => f.visibleRoots.map((r) => ({ ...r, role: 'viewer', ownerName: 'Owner' }));
+    const budget = f.engine['byteBudget'];
+    const transfer = await budget.beginTransfer();
+    const otherReader = await budget.read(10 * 1024 * 1024);
+    const lease = vi.spyOn(budget, 'read');
+    const unleased: string[] = [];
+    const original = f.vault.readBinary.bind(f.vault);
+    const read = vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      if (path === 'A/Note.md' && budget.canRead(10 * 1024 * 1024)) unleased.push(path);
+      return original(path);
+    });
+    const startup = f.engine.startAll();
+    try {
+      await vi.waitFor(() => {
+        expect(lease).toHaveBeenCalledWith(text.length);
+        expect(read).toHaveBeenCalledWith('B/Note.md');
+      });
+      expect(read).not.toHaveBeenCalledWith('A/Note.md');
+    } finally {
+      otherReader();
+      try { await startup; } finally { transfer(); }
+    }
+    await f.engine.rootsSettled();
+    expect(unleased).toEqual([]);
+    expect(read).toHaveBeenCalledWith('A/Note.md');
+    expect(budget.canRead(21 * 1024 * 1024)).toBe(true);
+  });
+
   it('Leave protects separately placed companions in an unsupported cycle', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
@@ -252,6 +312,41 @@ describe('SyncEngine multi-root core', () => {
     f.api.listRoots = async () => [...await list(), { ...companion, id: ROOT_W, name: 'Other' }];
     await expect(f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal))
       .resolves.toEqual({ state: 'ready', count: 0 });
+    await f.engine.finishLeave(ROOT_A, false);
+  });
+
+  it('Leave needs consent for a paused upload on a separately placed companion', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
+    const file = { ...b, kind: 'file' as const, name: 'Data.bin', path: 'B/Data.bin',
+      role: 'editor' as const, ownerName: 'Owner', leadRootId: ROOT_A };
+    await f.registry.putRoot(file);
+    const store = await openLocalStore(b.storeName, f.idb);
+    await store.setBinding(rootBinding(ROOT_B, file.name, file.role, file.ownerName));
+    await store.mutate({ deleteNodeIds: [NOTE_B] });
+    store.close();
+    const bytes = new TextEncoder().encode('data');
+    const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
+    f.nodes.set(ROOT_B, [nodeView(FILE_A, file.name, 'file', null, content)]);
+    f.api.downloadRange = vi.fn(async () => bytes);
+    f.api.listRoots = async () => [f.visibleRoots[0]!, { ...f.visibleRoots[1]!, ...file }];
+    f.api.startUpload = vi.fn(async () => ({ status: 'open' as const, upload_id: FILE_A,
+      piece_bytes: 4_194_304, missing: [0], result: null }));
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.pauseTransfers();
+    await f.vault.writeBinary(file.path, new TextEncoder().encode('edit'));
+    await vi.waitFor(() => expect(f.engine.transfers()).toMatchObject([{ state: 'paused', direction: 'up' }]));
+    const controller = new AbortController();
+    const progress = vi.fn(() => controller.abort(new Error('Paused upload cannot progress')));
+    await expect(f.engine.prepareLeave(ROOT_A, progress, controller.signal)).resolves.toEqual({ state: 'blocked', count: 1 });
+    expect(progress).not.toHaveBeenCalled();
+    expect(f.engine.transfers()).toMatchObject([{ state: 'paused' }]);
+    expect(f.api.putPiece).not.toHaveBeenCalled();
+    // Resuming makes the former consent stale before POST.
+    f.engine.resumeTransfers();
+    const send = vi.fn(async () => undefined);
+    await expect(f.engine.postLeave(ROOT_A, send)).resolves.toBe('changed');
+    expect(send).not.toHaveBeenCalled();
     await f.engine.finishLeave(ROOT_A, false);
   });
 
@@ -1977,6 +2072,23 @@ describe('SyncEngine multi-root core', () => {
     const next = engineFixture(f);
     await next.engine.startAll(); await next.engine.rootsSettled();
     expect(next.engine.rootRecord(ROOT_B)?.leadRootId).toBe(ROOT_W);
+  });
+
+  it('fresh bind queues the selected folder attachment before the placement becomes active', async () => {
+    const f = await twoRootFixture();
+    const parent = (await f.registry.roots()).find((r) => r.rootId === ROOT_A)!;
+    const record = { ...parent, state: 'setting-up' as const };
+    await f.vault.writeText('A/Own.bin', 'chosen');
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    await other.putRoot({ ...parent, rootId: ROOT_W, path: 'A/Private', storeName: 'foreign' });
+    other.close();
+    await f.vault.writeText('A/Private/Other.bin', 'private');
+    const plan = await f.engine.planRootBinding(record);
+    expect((await f.engine.bindRoot(record, plan, () => undefined)).committed).toBe(true);
+    await f.engine.rootsSettled();
+    const files = vi.mocked(f.api.applyOps).mock.calls.flatMap(([, ops]) =>
+      ops.filter((op) => op.type === 'create' && op.kind === 'file').map((op) => op.name));
+    expect(files).toEqual(['Own.bin']);
   });
 
   it('fresh bind of a split root places the nested root at its mount', async () => {
@@ -6408,6 +6520,55 @@ describe('SyncEngine multi-root core', () => {
     expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement?.path).toBe('C');
     await actions.retryPending();
     expect(api.putPlacement.mock.calls).toEqual([[ROOT_A, 'C'], [ROOT_A, 'C']]);
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+  });
+
+  it.each([false, true])('retries an offline placement against its unchanged server path (second move %s)', async (again) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => null);
+    api.putPlacement.mockRejectedValue(new Error('offline'));
+    api.listPlacements.mockRejectedValue(new Error('offline'));
+    await f.vault.rename('A', 'C');
+    await expect(actions.placementMoved(ROOT_A, 'C')).rejects.toThrow('offline');
+    if (again) {
+      await f.vault.rename('C', 'E');
+      await expect(actions.placementMoved(ROOT_A, 'E')).rejects.toThrow('offline');
+    }
+    actions.stop();
+    await f.engine.stop();
+    const next = engineFixture({ idb: f.idb, registry: f.registry, vault: f.vault, api: f.api });
+    await next.engine.startAll(); await next.engine.rootsSettled();
+    api.listPlacements.mockResolvedValue([{ rootId: ROOT_A, path: 'A' }]);
+    api.putPlacement.mockClear().mockResolvedValue(undefined);
+    const retry = actionFixture(next, async () => null, api).actions;
+    await retry.retryPending();
+    const path = again ? 'E' : 'C';
+    expect(next.engine.rootRecord(ROOT_A)?.path).toBe(path);
+    expect(await f.vault.readText(path + '/Note.md')).toBe('alpha');
+    expect(api.putPlacement).toHaveBeenCalledExactlyOnceWith(ROOT_A, path);
+    expect(next.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+  });
+
+  it('advances the retry baseline when the earlier move succeeds after a second move', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => null);
+    const acknowledged = deferred<void>();
+    api.putPlacement.mockImplementationOnce(() => acknowledged.promise).mockRejectedValueOnce(new Error('offline'));
+    api.listPlacements.mockResolvedValue([{ rootId: ROOT_A, path: 'C' }]);
+    await f.vault.rename('A', 'C');
+    const first = actions.placementMoved(ROOT_A, 'C');
+    await vi.waitFor(() => expect(api.putPlacement).toHaveBeenCalledWith(ROOT_A, 'C'));
+    await f.vault.rename('C', 'E');
+    const second = actions.placementMoved(ROOT_A, 'E');
+    await vi.waitFor(() => expect(f.engine.rootRecord(ROOT_A)?.path).toBe('E'));
+    acknowledged.resolve();
+    await Promise.allSettled([first, second]);
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement?.path).toBe('E');
+    await actions.retryPending();
+    expect(api.putPlacement.mock.calls).toEqual([[ROOT_A, 'C'], [ROOT_A, 'E'], [ROOT_A, 'E']]);
+    expect(await f.vault.readText('E/Note.md')).toBe('alpha');
     expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
   });
 

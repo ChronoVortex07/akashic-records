@@ -100,6 +100,8 @@ export interface CleanupIntent {
 interface CreatedFolder { path: string; ctime: number | null }
 
 export interface PendingPlacement {
+  /** Last settled path before this chain of unpublished local moves. */
+  baseline?: string;
   intentId: string;
   path: string;
   name?: string;
@@ -863,7 +865,8 @@ class IndexedDbRegistry implements Registry {
       if (record.rootId === updated?.rootId) return [record.rootId, updated] as const;
       const path = rebase(record.path);
       if (path === record.path) return [record.rootId, record] as const;
-      const pendingPlacement = { ...record.pendingPlacement, intentId: newId(), path };
+      const pendingPlacement = { ...record.pendingPlacement, intentId: newId(), path,
+        baseline: placementBaseline(record) };
       // The ancestor move creates a new publication, even during a previous refresh.
       if (pendingPlacement.reconcile) pendingPlacement.reconcile = 'deferred';
       return [record.rootId, { ...record, path, pendingPlacement }] as const;
@@ -1498,8 +1501,14 @@ function isLocalItemRecord(value: unknown): value is LocalItemRecord {
     (value.includeId === undefined || isId(value.includeId));
 }
 
+export function placementBaseline(record: RootRecord): string | undefined {
+  const previous = record.pendingPlacement;
+  return !previous || previous.reconcile === 'published' ? record.path : previous.baseline;
+}
+
 function isPendingPlacement(value: unknown): value is PendingPlacement {
   return isObject(value) && isId(value.intentId) && typeof value.path === 'string' &&
+    (value.baseline === undefined || typeof value.baseline === 'string') &&
     (value.reconcile === undefined || value.reconcile === 'deferred' ||
       value.reconcile === 'published' || value.reconcile === 'failed') &&
     (value.name === undefined || typeof value.name === 'string');

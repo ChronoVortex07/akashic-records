@@ -27,7 +27,7 @@ import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
 import { isAlwaysLocal, pathKey } from './paths';
 import {
-  accountScopeKey, serviceIdentity,
+  accountScopeKey, placementBaseline, serviceIdentity,
   type CleanupIntent, type CleanupReason, type CleanupRebase, type DownloadMode, type PendingPlacement, type Registry, type RootRecord,
   type RootState,
 } from './registry';
@@ -927,13 +927,19 @@ export class SyncEngine {
     const addresses = [...placements, ...foreign, ...moves];
     const paths = () => [...foreign, ...pending, ...placementRenames(addresses, [...changes, ...this.arrivals.keys()])];
     const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
-    return { paths: paths(), current, records, journals, moves };
+    return { paths: paths(), current, records, journals, moves, changes };
   }
 
   /** The runtime index can lag provisional registrations, cleanup journals
    * and foreign placements. Use the same physical boundaries for a single
    * remote delete or viewer discard as for a whole-placement sweep. */
   private async removalProof(rootId: string, path: string, emptyPlaceholder: boolean) {
+    const { allows, own } = await this.placementGuard(rootId);
+    // A legacy unbind explicitly drains empty placeholder receipts after stop.
+    return () => (!this.lifecycle.signal.aborted || emptyPlaceholder) && own?.state !== 'setting-up' && allows(path);
+  }
+
+  private async placementGuard(rootId: string) {
     const proof = await this.placementProtection();
     const own = proof.records.find((r) => r.rootId === rootId);
     const boundaries = [...proof.moves];
@@ -942,10 +948,10 @@ export class SyncEngine {
         boundaries.push(root.path);
       }
     }
-    // A legacy unbind explicitly drains empty placeholder receipts after stop.
-    return () => (!this.lifecycle.signal.aborted || emptyPlaceholder) && !!own && own.state !== 'setting-up' &&
+    const allows = (path: string) => !!own &&
       samePlacement(own, this.records.get(rootId), own.pendingPlacement?.intentId) &&
       proof.current(path) && !overlaps(boundaries, path);
+    return { allows, own, changes: proof.changes };
   }
 
   /** Process the original placement tree bottom-up under one lock. A move can
@@ -1986,7 +1992,7 @@ export class SyncEngine {
     return this.queuePlacement(async () => {
       const record = this.records.get(rootId);
       if (record === undefined) throw new Error('Root is not held on this device');
-      const pendingPlacement: PendingPlacement = { intentId: newId(), path: to,
+      const pendingPlacement: PendingPlacement = { intentId: newId(), path: to, baseline: placementBaseline(record),
         ...(record.pendingPlacement?.reconcile && { reconcile: 'deferred' }),
         ...(name === undefined ? {} : { name }) };
       await this.updateRootRecord({ ...record, path: to,
@@ -2017,15 +2023,24 @@ export class SyncEngine {
     });
   }
 
-  completePlacement(rootId: string, intentId: string, failed = false): Promise<void> {
+  completePlacement(rootId: string, intentId: string, failed = false, confirmedPath?: string): Promise<void> {
     return this.queuePlacement(async () => {
       const record = this.records.get(rootId);
-      if (record === undefined || record.pendingPlacement?.intentId !== intentId) return;
+      const pending = record?.pendingPlacement;
+      if (!record || !pending) return;
+      // PUTs are serialized per root. An earlier acknowledgement advances the
+      // baseline even if another local move was staged while it was in flight.
+      if (pending.intentId !== intentId) {
+        if (confirmedPath !== undefined) await this.updateRootRecord({ ...record,
+          pendingPlacement: { ...pending, baseline: confirmedPath } });
+        return;
+      }
       // A lost reply may precede the account page that reports a competing move.
       // Resolve it by reading before any retry can overwrite that move.
-      if (failed || record.pendingPlacement.reconcile === 'deferred') {
+      if (failed || pending.reconcile === 'deferred') {
         await this.updateRootRecord({ ...record,
-          pendingPlacement: { ...record.pendingPlacement, reconcile: failed ? 'failed' : 'published' } });
+          pendingPlacement: { ...pending, baseline: confirmedPath ?? pending.baseline,
+            reconcile: failed ? 'failed' : 'published' } });
       } else {
         const updated = { ...record };
         delete updated.pendingPlacement;
@@ -2039,7 +2054,8 @@ export class SyncEngine {
       const record = this.records.get(rootId);
       const pending = record?.pendingPlacement;
       if (!record || pending?.intentId !== intentId || !pending.reconcile || pending.reconcile === 'deferred') return;
-      if (pending.reconcile === 'failed' && (path === undefined || path === record.path && pending.name !== undefined)) {
+      if (pending.reconcile === 'failed' && (path === undefined || path === pending.baseline && path !== record.path ||
+        path === record.path && pending.name !== undefined)) {
         // No competing placement resolved the failed write or its accompanying owner rename.
         const retry = { ...pending };
         delete retry.reconcile;
@@ -2688,6 +2704,20 @@ export class SyncEngine {
         } catch { return false; }
       },
       treeHost: {
+        diskAdoption: async () => {
+          const { allows, own, changes } = await this.placementGuard(record.rootId);
+          return (rel, kind) => {
+            if (!own || this.lifecycle.signal.aborted || held.runtime.cleanupFrozen || this.held.get(own.rootId) !== held ||
+              own.state === 'leaving' || own.state !== held.record.state) return false;
+            // Initial binding commits before attachment discovery. Its explicit
+            // plan alone admits notes until this placement becomes active.
+            if (kind === 'note' && (own.kind !== 'folder' || own.state !== 'active')) return false;
+            const path = this.index.toVault(own.rootId, rel);
+            return allows(path) && this.index.resolve(path)?.rootId === own.rootId &&
+              ![...changes, ...this.arrivals.keys()].some((change) => containsPath(change.path, path) ||
+                change.type === 'rename' && containsPath(change.oldPath, path));
+          };
+        },
         discardLocalChanges: async () => {
           // A delayed vault event (including a delete in its quiet window) predates the restored tree.
           const owned = (path: string) => this.index.resolve(path)?.rootId === record.rootId;

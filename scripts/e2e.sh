@@ -15,6 +15,10 @@ if [[ -n "${E2E_CPUS:-}" ]]; then
   cpu_args=(--cpus "$E2E_CPUS")
 fi
 # Accept suite names only. An empty selection must never yield a green run.
+if [[ "${E2E_SUITES:-}" == *$'\n'* || "${E2E_SUITES:-}" == *$'\r'* ]]; then
+  echo "FAIL: E2E_SUITES must be a single line" >&2
+  exit 1
+fi
 read -r -a suites <<< "${E2E_SUITES-live sharing sync files roots nesting}"
 if (( ${#suites[@]} == 0 )); then
   echo "FAIL: E2E_SUITES is empty" >&2
@@ -26,6 +30,7 @@ for suite in "${suites[@]}"; do
     *) echo "FAIL: unknown E2E suite $suite" >&2; exit 1 ;;
   esac
 done
+printf 'Live suites: %s\n' "${suites[*]}"
 NAME="akashic-e2e-api-$$"
 SYNC_NAME="akashic-e2e-sync-$$"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akashic-e2e.XXXXXX")"

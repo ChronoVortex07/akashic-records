@@ -1404,7 +1404,7 @@ describe('RootActions', () => {
     expect(fixture.api.putPlacement).toHaveBeenCalledWith(ROOT, 'Renamed');
     expect(fixture.api.renameRoot).toHaveBeenCalledWith(ROOT, 'Renamed');
     expect(fixture.engine.stagePlacement).toHaveBeenCalledWith(ROOT, 'Renamed', 'Renamed');
-    expect(fixture.engine.completePlacement).toHaveBeenCalledWith(ROOT, 'f'.repeat(32));
+    expect(fixture.engine.completePlacement).toHaveBeenCalledWith(ROOT, 'f'.repeat(32), false, 'Renamed');
   });
 });
 

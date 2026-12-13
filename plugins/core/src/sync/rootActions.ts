@@ -49,7 +49,7 @@ export interface RootActionEngine extends CompanionEngine {
   restoreRoot(rootId: string): Promise<void>;
   updatePlacement(rootId: string, to: string, name?: string): Promise<void>;
   stagePlacement(rootId: string, to: string, name?: string): Promise<PendingPlacement>;
-  completePlacement(rootId: string, intentId: string, failed?: boolean): Promise<void>;
+  completePlacement(rootId: string, intentId: string, failed?: boolean, confirmedPath?: string): Promise<void>;
   finishPlacementRefresh(rootId: string, intentId: string, path: string | undefined): Promise<void>;
 }
 
@@ -976,7 +976,7 @@ export class RootActions {
         this.checkActive();
         if (pending === undefined || this.engine.rootRecord(rootId) === null) continue;
         const refresh = pending.reconcile === 'published' || pending.reconcile === 'failed';
-        // The read found no placement. Leave this write for the usual retry timer.
+        // The read found no competing placement. Leave this write for the usual retry timer.
         if (!refresh && failure?.intentId === pending.intentId && !job.dirty) throw failure.error;
         try {
           if (refresh) {
@@ -1008,14 +1008,15 @@ export class RootActions {
 
   private async publishPlacement(rootId: string, pending: PendingPlacement): Promise<void> {
     let published = false;
+    let confirmedPath: string | undefined;
     try {
       await this.api.putPlacement(rootId, pending.path);
+      confirmedPath = pending.path;
       if (pending.name !== undefined) await this.api.renameRoot(rootId, pending.name);
       published = true;
     } finally {
       this.coordinator.placementSettled(rootId);
-      if (published) await this.engine.completePlacement(rootId, pending.intentId);
-      else await this.engine.completePlacement(rootId, pending.intentId, true);
+      await this.engine.completePlacement(rootId, pending.intentId, !published, confirmedPath);
     }
   }
 

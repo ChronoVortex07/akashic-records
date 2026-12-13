@@ -1396,6 +1396,7 @@ export class FileManager implements FileHooks, DownloadModeTarget {
       }
       return;
     }
+    this.checkRecoveredUpload(nodeId, disk.sha256);
     const existing = this.uploads.get(nodeId);
     const same = existing?.sha256 === disk.sha256;
     if (existing && !same) await this.cancelTransfer(existing);
@@ -1419,10 +1420,16 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     }
   }
 
+  private checkRecoveredUpload(nodeId: string, sha256: string): void {
+    const expected = this.node(nodeId)?.recoverySha256;
+    if (expected && expected !== sha256) throw new Error('Attachment changed during recovery');
+  }
+
   /** Every start, including a lookup of a committed intent, can discover a root split. */
   private async startIntent(transfer: Transfer): Promise<StartUploadResponse> {
     const { nodeId, intentId, sha256, size, baseVersionId } = transfer;
     if (!intentId) throw invalidResponse();
+    this.checkRecoveredUpload(nodeId, sha256);
     return this.uploadMutation(nodeId, () => this.deps.api.startUpload(this.deps.vaultId, {
       intent_id: intentId, node_id: nodeId, sha256, size, base_version_id: baseVersionId,
     })).catch((error: unknown) => {

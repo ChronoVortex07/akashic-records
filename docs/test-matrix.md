@@ -376,6 +376,29 @@ restored selection once per run, including any controls. Selections overlap.
 | 16 · M07 Reject a stale reservation without waiting for its download to settle | `a second Move back restores the file while the first download is held` | `File restoration already in progress`. | 1 passed |
 | 18 · M12 Remove the vault-top trash exclusion and suppress the preference retirement warning | `vault-top trash destinations`, `failed preference removal` | Two adapter probes instead of zero. No diagnostic on failure. | 2 passed |
 
+#### No-trace final review · Area D (2026-12-14)
+
+On top of `67ccda1` the restored selection passed 24/24 and the covering run passed 1,750/1,750
+across 14 files. The groups below ran separately, with overlapping tests. Source checksums matched after
+each restoration. See `final-D-fix-report.md` in the review directory for the test-first runs and gate results.
+
+| Mutation | Regression and observed result |
+|---|---|
+| Ignore an unchanged server location and an earlier successful PUT, omit the retained digests, skip Markdown discovery and bypass the synthesized delete check | 11 failed, 4 controls passed. The local moves reverted or lost their pending intent. Three viewer replacements passed the handover. Three discovery cases missed a note and both recreated mounts received deletes. |
+| Skip the recovered upload digest and the physical placement check during discovery | 3 failed. Replacement bytes reached upload start. Startup queued files under another account and a pending move. Initial setup also queued another account's file. |
+| Use ordinary create events for Leave discoveries | 1 failed. Six create batches crossed protected boundaries. |
+| Ignore the earlier placement acknowledgement, paused uploads, paused lane state, interrupted startup and the note read lease | 7 failed, 1 control passed. The second move lost its retry, Leave waited, Resume all disappeared, three cold starts stalled and the 11 MiB note read ran without a lease. |
+
+`scripts/check.sh` always selects all six live suites. Direct `scripts/e2e.sh` runs accept a single line
+of space-separated suite names in `E2E_SUITES` and print the validated selection. Seven script tests cover
+an inherited filter, direct selection and invalid input.
+
+| Gate | Observed result |
+|---|---|
+| Full live run | Five suites passed. Nesting setup timed out waiting for the selected folder's attachment and skipped 14 tests. After restoring discovery for the selected binding, the nesting diagnostic passed 14/14 and both service log checks passed. |
+| Plugin check | The one combined run reached 2,924 passing core tests and one timeout in the adoption fixture. The fixture now creates a relay document for a successful note create and verifies the unrelated file has a distinct identity and text. The subsequent core run passed 2,925 tests with 69 live tests skipped. |
+| Separate verification | TypeScript, workspace build, package and release checks passed. Built and packaged `main.js` matched at 873,633 B, below the 900,000 B guard. |
+
 ### Earlier automated evidence
 
 CI hang H1 / 0.7.0-beta.2 (2026-12-12): live `sync.test.ts` tests timed out at 30 s with no `waitFor` message

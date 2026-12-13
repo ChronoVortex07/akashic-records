@@ -124,6 +124,8 @@ export class TransferLane {
     this.scheduleInterleavedThumbnails();
   }
 
+  get isPaused(): boolean { return this.paused; }
+
   pause(): void {
     if (this.paused) return;
     this.paused = true;

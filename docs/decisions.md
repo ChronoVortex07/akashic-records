@@ -503,6 +503,9 @@ IndexedDB before submission. The disk baseline records text already ingested and
 Received updates never generate local work. Only the current provider's relay acknowledgement after an outstanding
 submission can clear the matching generation. Initial sync, an empty persistence queue and a late acknowledgement
 of A cannot clear B. The generation follows a note through adoption. Closed notes replay with bounded concurrency.
+On writable startup of an existing folder, scan for Markdown files created while the plugin was stopped.
+Use the same placement checks for disk discoveries during Leave. Respect local reservations, deferred
+renames, other accounts and pending moves before queuing a create.
 
 Y3 still applies. A hash in `fileBehind` identifies the lagging file or an older autosave. Ignore that read,
 clear the marker on catch-up and ingest genuinely different text. Old logs mix local and received updates.
@@ -525,7 +528,11 @@ refused work including oversized files and restore from the server. Append the d
 `{item} is now view-only for you`.
 Stamp admitted work with its role epoch, including deferred operations and adoption. Reconcile viewer-era changes
 before writable handover, preserving newly admitted editor work across reset retries. Protect both endpoints before
-a conflict rename. Offline, quota, rate limits and server failures trigger retry. A device offline through a
+a conflict rename. Retain the admitted digest for oversized files and tracked conflict copies through the
+last viewer cleanup and recheck it at upload. A fresh writable edit can replace that admission. Viewer
+startup uses the shared read budget to verify notes. If a tree request fails transiently or reconnection
+supersedes a startup refusal, retry startup with backoff and preserve any pending reset and notice claim.
+Offline, quota, rate limits and server failures trigger retry. A device offline through a
 downgrade and upgrade can know only the role at upload. There is no server role history.
 
 1. Confirm loss by authenticated listing before reconnecting producers or sending pending writes. A network error
@@ -582,11 +589,15 @@ Deleting a standalone shared top or choosing Leave asks **Leave ‘{item}’?** 
 Offline only **Move back** is available. Restore a missing retained top. Wait for the lead, nested placements
 and affected companions wherever placed, following supporting leads transitively. Uncertain support cannot
 certify readiness. Show **Uploading {n} changes…**, retry runnable work and proceed automatically once drained.
-Blocked work needs explicit **Leave anyway** or **Move back**. Persist the pending decision and revalidate
+Blocked work, including paused attachment uploads, needs explicit **Leave anyway** or **Move back**.
+The panel offers **Resume all** even when startup is waiting on a paused download.
+Persist the pending decision and revalidate
 readiness with a fresh authenticated listing immediately before handing the request to HTTP. This is the
 consent boundary. A later external edit, including during token refresh or a 401 retry, can be discarded.
 HTTP completion, early kick and restart share one engine path. Resolve pending leads first and protect regrants.
 Defer placement reconciliation during local publication and fetch fresh server state afterwards.
+Keep the last confirmed path with the pending move. If a failed publication leaves the previous path
+unchanged or absent, retry the local move. Honor a competing move found by the fresh read.
 
 A relay acknowledgement is the normal synced boundary. `POST /v2/vaults/{vault_id}/leave` adds a private
 authenticated flush before the membership transaction. Within one three-second budget, Python snapshots ending
@@ -614,7 +625,7 @@ on confirmed loss. Deleting the top yourself may already have created a copy per
   recreation with a stale index can lose the original echo receipt and route a delayed echo as a user delete.
   A recreated empty parent with identical creation time can be pruned.
 - Interrupted survivor moves or missing-top recovery can leave protected paths pending indefinitely. A recreated
-  nested loss can travel with a survivor. A superseded startup refusal can stall a root until restart.
+  nested loss can travel with a survivor.
 - During an interrupted viewer upgrade, a retained oversized attachment needs matching bytes before writable
   recovery. An unchanged-size file without a digest (including oversized files above the 20 MiB read budget)
   can stall recovery. A replaced tracked conflict copy or a recreated conflict source can also stall upgrade.
@@ -622,8 +633,8 @@ on confirmed loss. Deleting the top yourself may already have created a copy per
 - Owner trash can capture the frozen edit before a later revert. Byte-budget contention can stall restricted owner
   cleanup or skip a missing-registration check. A download crossing initial lookup can leave shared bytes.
   An unindexed replacement during checkpointing can be deleted if stat fails through verification and recovery.
-- After an ancestor stat failure, a synthesized mount deletion can bypass the recreated-path check, a child
-  deletion can cancel unrelated Move back recovery, or a recreated folder can suppress valid descendant deletes.
+- After an ancestor stat failure, a child deletion can cancel unrelated Move back recovery or a recreated
+  folder can suppress valid descendant deletes.
 - A same-size, same-mtime replacement of an untracked quota blocker without a callback can reuse discard consent.
   A crash before recording placement acknowledgement can republish an older path. A concurrent remote move can
   drop a combined owner rename.
