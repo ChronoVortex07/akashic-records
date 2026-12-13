@@ -199,11 +199,15 @@ export class AccountSync {
       await this.engine.stopRoot(event.rootId, 'removed');
       return;
     }
-    if (event.placement !== null && this.engine.rootRecord(event.rootId) !== null &&
-      this.engine.rootRecord(event.rootId)?.mount === undefined) {
-      await this.engine.moveRootLocally(event.rootId, event.placement);
-      this.checkpoint(generation);
-    }
+    if (event.placement !== null) await this.applyPlacement(event.rootId, event.placement, generation);
+  }
+
+  private async applyPlacement(rootId: string, path: string, generation: number): Promise<void> {
+    // A nested grant can be standalone on a device that lacks its parent.
+    const local = this.engine.rootRecord(rootId);
+    if (!local || local.mount || local.pendingPlacement || local.path === path) return;
+    await this.engine.moveRootLocally(rootId, path);
+    this.checkpoint(generation);
   }
 
   /** Both passes must use a listing taken after the last overlapping action.
@@ -247,9 +251,9 @@ export class AccountSync {
       this.checkpoint(generation);
       if (stale()) return;
       const path = paths.get(held.rootId);
-      if (current.parent === null && held.mount === undefined && path !== undefined && path !== held.path) {
-        await this.engine.moveRootLocally(held.rootId, path);
-        this.checkpoint(generation);
+      // The listing predates publication even if the intent cleared during the role update.
+      if (!held.pendingPlacement && path !== undefined && path !== held.path) {
+        await this.applyPlacement(held.rootId, path, generation);
       }
     }
     const autoAdd = await this.registry.autoAdd();

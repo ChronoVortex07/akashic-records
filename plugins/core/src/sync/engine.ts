@@ -1457,6 +1457,10 @@ export class SyncEngine {
     const session = this.leaves.get(rootId);
     if (!session?.prepared) throw new Error('Leave is not prepared');
     const prepared = session.prepared;
+    const dispatch = async () => {
+      try { await send(); }
+      catch { /* A lost reply and a failed flush require the same authenticated check. */ }
+    };
     let outcome: LeaveOutcome | 'changed' = 'changed';
     // Kicks close admission synchronously. Their host cleanup and any companion
     // losses queue behind the POST, without joining the top-delete changeTail.
@@ -1470,18 +1474,17 @@ export class SyncEngine {
           current?.state !== 'active' || this.leaves.get(rootId) !== session || !this.leaveOnline(rootId)) {
           throw new Error('Leave placement changed');
         }
-        const roots = await listAccessRoots(this.api);
         const sample = () => Promise.all(session.participants.map(({ runtime }) => runtime.uploadSnapshot(true)));
-        if (!prepared(roots, await sample())) return false;
+        if (!prepared(await listAccessRoots(this.api), await sample())) return;
         await this.registry.setLeavePending(rootId, true);
         const pending = { ...current, state: 'leaving' as const };
         this.records.set(rootId, pending);
         this.held.get(rootId)!.record = pending;
-        // IndexedDB yielded while writing the decision. Recheck local work
-        // before sending, and undo the unsent decision on any invalidation.
+        // A companion's supplier or local work can change during the marker
+        // write. A failed listing must also undo this unsent decision.
         let valid = false;
         try {
-          valid = prepared(roots, await sample()) && this.leaveOnline(rootId);
+          valid = prepared(await listAccessRoots(this.api), await sample()) && this.leaveOnline(rootId);
         } finally {
           if (!valid) {
             await this.registry.setLeavePending(rootId, false);
@@ -1489,13 +1492,15 @@ export class SyncEngine {
             this.held.get(rootId)!.record = current;
           }
         }
-        if (!valid) return false;
+        if (!valid) return;
+        // T17-B ends consent validation at handoff to HTTP. Edits during the
+        // authentication wait or a 401 retry are post-Leave work and may be discarded.
         this.cleanupRequests.add(request);
-        try { await send(); }
-        catch { /* A lost reply and a failed flush require the same authenticated check. */ }
-        return true;
+        return { response: dispatch() };
       });
       if (!sent) return;
+      // Only cleanup stays serialized while the HTTP response is outstanding.
+      await sent.response;
       this.checkActive();
       await this.processCleanupRequest(request);
       outcome = this.records.get(rootId)?.state === 'active' ? 'kept' : 'left';
@@ -1970,7 +1975,12 @@ export class SyncEngine {
   }
 
   async moveRootLocally(rootId: string, to: string): Promise<boolean> {
-    return this.queuePlacement(() => this.moveRootLocallyNow(rootId, to));
+    return this.queuePlacement(async () => {
+      // A local move may have been staged after account sync read the record.
+      const record = this.records.get(rootId);
+      if (record?.pendingPlacement) return record.path === to;
+      return this.moveRootLocallyNow(rootId, to);
+    });
   }
 
   private async moveRootLocallyNow(rootId: string, to: string): Promise<boolean> {
@@ -2009,8 +2019,8 @@ export class SyncEngine {
 
   private async updateAccountPlacement(record: RootRecord, root: RootInfo): Promise<void> {
     let path = record.path;
-    if (record.mount === undefined && record.path !== '' && nameKey(fileName(record.path)) === nameKey(record.name)
-      && nameKey(record.name) !== nameKey(root.name)) {
+    if (!record.mount && !record.pendingPlacement && record.path !== '' &&
+      nameKey(fileName(record.path)) === nameKey(record.name) && nameKey(record.name) !== nameKey(root.name)) {
       const parent = parentPath(record.path);
       const target = parent === '' ? root.name : `${parent}/${root.name}`;
       if (await this.placementAvailable(target, root.id)) {

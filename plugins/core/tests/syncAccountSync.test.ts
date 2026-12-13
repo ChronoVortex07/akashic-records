@@ -34,23 +34,49 @@ describe('AccountSync', () => {
     },
   );
 
-  it('applies the current placement from another device after a failed Leave', async () => {
+  it.each(['parentless', 'nested without a held parent'])(
+    'applies the current placement from another device after a failed Leave (%s)', async (kind) => {
+      const coordinator = new RootActionCoordinator();
+      const claim = coordinator.claim(FIRST);
+      const shared = root('Shared', FIRST, 'editor');
+      if (kind === 'nested without a held parent') shared.parent = { rootId: SECOND, mountNodeId: '3'.repeat(32) };
+      const f = setup([record(shared, 'Old', 'leaving')], [
+        { seq: 1, kind: 'placement.changed', rootId: FIRST, root: null, placement: 'Intermediate' },
+      ], [], undefined, coordinator);
+      f.api.listRoots.mockResolvedValue([shared]);
+      f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'Moved' }]);
+      const waiting = vi.spyOn(coordinator, 'wait');
+      const catchingUp = f.sync.catchUp();
+      try {
+        await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
+        expect(await f.registry.accountCursor()).toBe(0);
+        await f.registry.putRoot(record(shared, 'Old'));
+      } finally { claim.complete(); await catchingUp; }
+      expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'Moved');
+      expect(f.engine.mountRoot).not.toHaveBeenCalled();
+      expect(await f.registry.accountCursor()).toBe(1);
+    },
+  );
+
+  it('a role event during failed Leave keeps a local move pending publication', async () => {
     const coordinator = new RootActionCoordinator();
     const claim = coordinator.claim(FIRST);
     const shared = root('Shared', FIRST, 'editor');
-    const f = setup([record(shared, 'Old', 'leaving')], [
-      { seq: 1, kind: 'placement.changed', rootId: FIRST, root: null, placement: 'Intermediate' },
+    const updated = { ...shared, role: 'viewer' as const };
+    const moved = { ...record(shared, 'C'), pendingPlacement: { intentId: '4'.repeat(32), path: 'C' } };
+    const f = setup([{ ...moved, state: 'leaving' }], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: updated, placement: null },
     ], [], undefined, coordinator);
-    f.api.listRoots.mockResolvedValue([shared]);
-    f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'Moved' }]);
+    f.api.listPlacements.mockResolvedValue([{ rootId: FIRST, path: 'A' }]);
     const waiting = vi.spyOn(coordinator, 'wait');
     const catchingUp = f.sync.catchUp();
     try {
       await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
-      expect(await f.registry.accountCursor()).toBe(0);
-      await f.registry.putRoot(record(shared, 'Old'));
+      await f.registry.putRoot(moved);
     } finally { claim.complete(); await catchingUp; }
-    expect(f.engine.moveRootLocally).toHaveBeenCalledExactlyOnceWith(FIRST, 'Moved');
+    expect(f.engine.updateRootFromAccount).toHaveBeenCalledExactlyOnceWith(updated);
+    expect(f.engine.moveRootLocally).not.toHaveBeenCalled();
+    expect(f.engine.rootRecord(FIRST)).toMatchObject({ path: 'C', pendingPlacement: moved.pendingPlacement });
     expect(await f.registry.accountCursor()).toBe(1);
   });
 

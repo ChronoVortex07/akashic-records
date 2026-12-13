@@ -343,28 +343,17 @@ export async function collectUploads(
     const key = pathKey(file.path);
     const item = byPath.get(key) ?? { path: file.path, nodeId: null, kind };
     const id = item.nodeId;
+    const identity = id ?? key;
+    const alreadyPending = work.get(identity)?.state === 'pending';
+    let disk: Awaited<ReturnType<typeof diskEvidence>> | undefined;
     try {
       // Even a file already counted for a rename needs evidence for FileManager's cold reconciliation.
       const node = id && byId.get(id);
       const limit = kind === 'file' ? input.maxFileBytes ?? 268_435_456 : Infinity;
-      const disk = await diskEvidence(input, file, limit, !!node);
-      if (disk.size > limit) add(item, 'too-large');
-      const blocked = work.get(id ?? key);
-      if (blocked && blocked.state !== 'pending' && blocked.state !== 'uploading') {
-        blocked.blockedVersion = [disk.revision, disk.mtime, disk.size, disk.hash].join('/');
-      }
-      if (disk.size > limit) continue;
+      disk = await diskEvidence(input, file, limit, !!node);
+      if (disk.size > limit) { add(item, 'too-large'); continue; }
       if (disk.size === 0 && placeholders.has(key)) continue;
-      const addDisk = () => {
-        const identity = id ?? key;
-        const owned = work.get(identity)?.state === 'pending';
-        addContent(item);
-        const entry = work.get(identity);
-        if (!owned && entry?.state === 'pending') {
-          entry.diskGeneration = [disk.revision, disk.mtime, disk.size, disk.hash].join('/');
-        }
-      };
-      if (!id || !node || disk.hash === undefined) { addDisk(); continue; }
+      if (!id || !node || disk.hash === undefined) { addContent(item); continue; }
       const receipt = receipts.get(id);
       if (disk.size === 0 && (receipt?.status === 'placeholder' || receipt?.status === 'placeholder-pending'
         || node.incoming || incomingNotes.has(id))) continue;
@@ -381,10 +370,18 @@ export async function collectUploads(
         // A pending generation above still counts independently of the disk comparison.
         if (node.noteUploadsTracked && !pendingNotes.has(id) && await matchesText(await input.store.updates(id), hash)) continue;
       }
-      addDisk();
+      addContent(item);
     } catch (error) {
       input.hashes?.delete(file.path);
       add(item, 'blocked', error instanceof Error && error.message || 'Could not check the local file.');
+    } finally {
+      // Only the final entry tells us whether a disk-only edit is parked by quota.
+      const entry = work.get(identity);
+      if (disk && entry && entry.state !== 'uploading') {
+        const version = [disk.revision, disk.mtime, disk.size, disk.hash].join('/');
+        if (entry.state !== 'pending') entry.blockedVersion = version;
+        else if (!alreadyPending) entry.diskGeneration = version;
+      }
     }
   }
 

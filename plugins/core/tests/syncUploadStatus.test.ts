@@ -74,6 +74,24 @@ it('one id with an edit, rename, move and upload counts once', async () => {
   expect(snapshot.discardCount).toBe(6);
 });
 
+it('versions disk-only quota blockers even when the path and count stay the same', async () => {
+  const vault = new MemoryVault({ 'edit.bin': 'one' });
+  const input = await inventory(vault);
+  input.files.quotaBlocked = { path: 'parked.bin', owner: 'you' };
+  await input.store.mutate({ putNodes: [node('1', 'edit.bin', { syncedSha256: await hash('old') })] });
+  const version = async () => {
+    const snapshot = await collectUploads(input);
+    expect(snapshot).toMatchObject({ blocked: 2, progressing: 0, discardCount: 2 });
+    const edit = snapshot.entries.find(({ path }) => path === 'edit.bin');
+    expect(edit?.state).toBe('quota');
+    return edit?.blockedVersion;
+  };
+  const first = await version();
+  expect(await version()).toBe(first);
+  await vault.writeText('edit.bin', 'two');
+  expect(await version()).not.toBe(first);
+});
+
 it('a deferred rename then delete follows the tracked identity, leaving an older delete at the reused path', async () => {
   const input = await inventory();
   await input.store.mutate({

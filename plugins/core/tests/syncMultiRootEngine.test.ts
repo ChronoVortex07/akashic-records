@@ -2244,7 +2244,23 @@ describe('SyncEngine multi-root core', () => {
     } finally { await f.engine.finishLeave(ROOT_A, false); }
   });
 
-  it.each(['companion', 'same file'])('Leave renews discard consent when blocked work changes (%s)', async (change) => {
+  it('clears the unsent Leave marker when the final grant listing fails', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const persist = f.registry.setLeavePending.bind(f.registry);
+    vi.spyOn(f.registry, 'setLeavePending').mockImplementation(async (id, pending) => {
+      await persist(id, pending);
+      if (pending) vi.spyOn(f.api, 'listRoots').mockRejectedValueOnce(new SyncApiError('network', 'offline'));
+    });
+    const action = actionFixture(f, async (request) => request.actions[0]!.id);
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('kept');
+    expect(action.api.leave).not.toHaveBeenCalled();
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+    expect(f.engine.rootRecord(ROOT_A)?.state).toBe('active');
+    expect(f.engine.isReadOnly('A/Note.md')).toBe(false);
+  });
+
+  it.each(['companion', 'companion during marker', 'same file'])('Leave renews discard consent when blocked work changes (%s)', async (change) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const b = (await f.registry.roots()).find(({ rootId }) => rootId === ROOT_B)!;
     await f.registry.putRoot({ ...b, kind: 'file', path: 'B/Note.md', role: 'editor', ownerName: 'Owner' });
@@ -2262,16 +2278,72 @@ describe('SyncEngine multi-root core', () => {
       if (request.actions[0]!.id !== 'leave-anyway') return request.actions[0]!.id;
       if (++warnings === 2) return 'move-back';
       if (change === 'companion') lead = ROOT_A;
-      else await f.vault.writeText('A/Note.md', 'changed while consenting');
+      if (change === 'same file') await f.vault.writeText('A/Note.md', 'changed while consenting');
       return 'leave-anyway';
     });
-    const mark = vi.spyOn(f.registry, 'setLeavePending');
+    const persist = f.registry.setLeavePending.bind(f.registry);
+    const mark = vi.spyOn(f.registry, 'setLeavePending').mockImplementation(async (id, pending) => {
+      await persist(id, pending);
+      if (pending && change === 'companion during marker') lead = ROOT_A;
+    });
     await expect(action.actions.leave(ROOT_A)).resolves.toBe('kept');
     expect(warnings).toBe(2);
-    expect(mark).not.toHaveBeenCalled();
+    expect(mark.mock.calls).toEqual(change === 'companion during marker' ? [[ROOT_A, true], [ROOT_A, false]] : []);
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
     expect(action.api.leave).not.toHaveBeenCalled();
     expect(f.engine.isReadOnly('A/Note.md')).toBe(false);
     expect(f.engine.isReadOnly('B/Note.md')).toBe(false);
+  });
+
+  it('Leave renews discard consent for a second edit to a disk-only quota blocker', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const runtime = f.engine.runtime(ROOT_A)!;
+    await runtime.store.mutate({ putNodes: [localNode(FILE_A, 'Parked.bin', 'file', null, 4)] });
+    await runtime.store.putTransfer({ nodeId: FILE_A, uploadId: null, queuedAt: 1, sha256: await hash('full'),
+      size: 4, baseVersionId: null, quotaBlocked: true });
+    await f.vault.writeText('A/New.bin', 'one');
+    expect((await runtime.uploadSnapshot()).entries).toContainEqual(expect.objectContaining({
+      path: 'New.bin', nodeId: null, state: 'quota',
+    }));
+    let warnings = 0;
+    const action = actionFixture(f, async (request) => {
+      if (request.actions[0]!.id !== 'leave-anyway') return request.actions[0]!.id;
+      if (++warnings === 2) return 'move-back';
+      await f.vault.writeText('A/New.bin', 'two');
+      return 'leave-anyway';
+    });
+    await expect(action.actions.leave(ROOT_A)).resolves.toBe('kept');
+    expect(warnings).toBe(2);
+    expect(action.api.leave).not.toHaveBeenCalled();
+    expect(await f.registry.leavePending(ROOT_A)).toBe(false);
+    expect(await f.vault.readText('A/New.bin')).toBe('two');
+  });
+
+  it('routes an unrelated vault rename while the Leave HTTP response is outstanding', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const action = actionFixture(f, async () => 'leave');
+    const reply = deferred<void>();
+    action.api.leave.mockImplementationOnce(async () => {
+      await reply.promise;
+      f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
+    });
+    const leaving = action.actions.leave(ROOT_A);
+    try {
+      await vi.waitFor(() => expect(action.api.leave).toHaveBeenCalledExactlyOnceWith(ROOT_A));
+      await f.vault.rename('B/Note.md', 'B/Renamed.md');
+      f.vault.emit({ type: 'rename', kind: 'file', oldPath: 'B/Note.md', path: 'B/Renamed.md' });
+      await vi.waitFor(() => expect(f.api.applyOps).toHaveBeenCalledWith(ROOT_B, [
+        expect.objectContaining({ type: 'rename', node_id: NOTE_B, name: 'Renamed.md' }),
+      ]));
+      expect(await f.registry.leavePending(ROOT_A)).toBe(true);
+      expect(f.deleted).toEqual([]);
+    } finally {
+      reply.resolve();
+      await expect(leaving).resolves.toBe('left');
+    }
+    expect(f.deleted).toEqual(['store-a']);
   });
 
   it.each(['top', 'panel'])('a membership kick before the HTTP reply still announces You left once (%s)', async (entry) => {
@@ -5842,6 +5914,19 @@ describe('SyncEngine multi-root core', () => {
     expect(handleChange).not.toHaveBeenCalled();
     expect(vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
       rootId === ROOT_A && operations.some(({ type }) => type === 'delete'))).toBe(false);
+  });
+
+  it.each(['placement', 'rename'])('an account %s queued behind a local move preserves its unpublished path', async (kind) => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    await f.vault.rename('A', 'C/A');
+    const staged = f.engine.stagePlacement(ROOT_A, 'C/A');
+    const update = kind === 'placement' ? f.engine.moveRootLocally(ROOT_A, 'A')
+      : f.engine.updateRootFromAccount({ ...f.visibleRoots[0]!, name: 'Renamed' });
+    const pendingPlacement = await staged;
+    await update;
+    expect(f.engine.rootRecord(ROOT_A)).toMatchObject({ path: 'C/A', pendingPlacement });
+    expect(await f.vault.readText('C/A/Note.md')).toBe('alpha');
   });
 
   it('failed remote placement keeps routing at the moved path and retries across restart', async () => {
