@@ -89,7 +89,7 @@ export interface OpenNotesSource {
 
 export interface RootRuntimeDeps {
   owns: (path: string) => boolean;
-  arrivingChanges: () => LocalChange[];
+  arrivingChanges: (takePending?: boolean) => LocalChange[];
   adoptingMounts: () => Promise<ReadonlySet<string>>;
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
@@ -905,7 +905,7 @@ export class RootRuntime {
   }
 
   private async announceAccessChange(binding: Binding): Promise<void> {
-    if (binding.role !== 'viewer' || !binding.accessReset || binding.accessNoticeClaimed) return;
+    if (!binding.accessReset || binding.accessNoticeClaimed) return;
     await this.saveAccess({ ...binding, accessNoticeClaimed: true });
     binding.accessNoticeClaimed = true;
     new Notice(`${binding.vaultName} is now view-only for you${discardSuffix(binding.accessDiscardCount ?? 0)}`);
@@ -916,6 +916,7 @@ export class RootRuntime {
     const tree = this.tree!;
     const gate = this.roleGate!;
     const reset = binding.accessReset || binding.upgradeReset;
+    await this.treeHost?.discardLocalChanges?.();
     await this.startupStep(tree.relist());
     if (generation !== this.generation) return;
     for (const node of tree.trackedNodes().values()) {
@@ -928,18 +929,8 @@ export class RootRuntime {
     if (generation !== this.generation) return;
     if (reset) await this.startupStep(this.files!.restoreSharedFiles());
     await this.startupStep(gate.discardUntracked());
-    await this.treeHost?.discardLocalChanges?.();
     await this.store.setRelistRequired(false);
     await this.store.setFilesReconciledAt(this.now());
-    await gate.finishRestore();
-    if (reset && generation === this.generation) {
-      await this.announceAccessChange(binding);
-      const complete = { ...binding };
-      const fields = ['accessReset', 'upgradeReset', 'accessNoticeClaimed', 'accessDiscardCount'] as const;
-      for (const field of fields) delete complete[field];
-      await this.saveAccess(complete);
-      for (const field of fields) delete binding[field];
-    }
   }
 
   /** A note file matching its last synced text, or a text the plugin knows the file is behind on, holds no own edit. */
@@ -1118,6 +1109,7 @@ export class RootRuntime {
           await this.startupStep(this.store.resetRefusedWork(binding));
           this.observedPaths.clear();
           this.pendingAccessSnapshots.clear();
+          await this.announceAccessChange(binding);
         }
       }
       this.stoppedPendingNotes = new Set();
@@ -1465,7 +1457,27 @@ export class RootRuntime {
 
       if (restoring) {
         await this.restoreSharedState(binding, generation);
-        if (generation !== this.generation) return { committed, connected: false };
+        const fields = ['accessReset', 'upgradeReset', 'accessNoticeClaimed', 'accessDiscardCount'] as const;
+        let saved = false;
+        // The reset commit can suspend while both the gate and the vault's quiet window
+        // collect more events. Switch admission in the same turn as the last empty check.
+        for (;;) {
+          if (generation !== this.generation) return { committed, connected: false };
+          for (const change of this.arrivingChanges(true)) this.adapter.emit(change);
+          if (roleGate.pendingRestore) {
+            // Keep a failed late drain retryable on the next start.
+            if (saved) await this.saveAccess(binding);
+            saved = false;
+            await roleGate.drainRestore();
+          } else if (!saved && (binding.accessReset || binding.upgradeReset)) {
+            const complete = { ...binding };
+            for (const field of fields) delete complete[field];
+            await this.saveAccess(complete);
+            saved = true;
+          } else break;
+        }
+        for (const field of fields) delete binding[field];
+        roleGate.restoring = false;
       }
       this.routedChange = (change) => {
         if (change.type === 'delete' && files.consumePlaceholderDelete(change.path)) return Promise.resolve();

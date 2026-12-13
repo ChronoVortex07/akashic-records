@@ -134,6 +134,15 @@ describe('RoleGate', () => {
     expect(await f.vault.readText('New/Local/keep.md')).toBe('local');
   });
 
+  it('restores a tracked note replaced by a viewer folder during live admission', async () => {
+    const f = await fixture();
+    await f.vault.trash('Note.md');
+    await f.vault.writeText('Note.md/sub/private.bin', 'private');
+    await f.gate.admit({ type: 'create', kind: 'folder', path: 'Note.md' });
+    expect(await f.vault.readText('Note.md')).toBe('shared');
+    expect(await f.vault.pathExists('Note.md/sub')).toBe(false);
+  });
+
   it('restores an occupied source without keeping either viewer version', async () => {
     const f = await fixture();
     await f.vault.rename('Note.md', 'Moved.md');

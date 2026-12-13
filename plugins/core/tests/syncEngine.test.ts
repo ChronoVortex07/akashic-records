@@ -357,6 +357,28 @@ describe('SyncEngine lifecycle', () => {
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
 
+  it('downgrade keeps preserved-local children under a rejected rename when the authoritative folder is occupied', async () => {
+    const f = await makeFixture();
+    const id = 'b'.repeat(32);
+    await f.vault.writeText('Renamed/local.bin', 'keep me');
+    await f.vault.writeText('Renamed/refused.md', 'discard me');
+    await f.vault.createFolder('Shared');
+    const exclusion = { nodeId: 'd'.repeat(32), path: 'Renamed/local.bin', kind: 'file', reason: 'preserved-local' } as const;
+    await f.store.mutate({
+      putNodes: [{ id, name: 'Renamed', path: 'Renamed', parentId: null, kind: 'folder',
+        revision: 1, syncedSha256: null, mtime: 0, size: 0 }],
+      putUnsyncable: [exclusion],
+      enqueueOps: [{ type: 'rename', node_id: id, name: 'Renamed', op_id: 'c'.repeat(32), originPath: 'Shared' }],
+    });
+    f.api.getTree = async () => ({ seq: 1, nodes: [nodeView(), { ...nodeView(), id, kind: 'folder', name: 'Shared' }] });
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'viewer', ownerName: 'Alex' }] });
+    await f.start({ ...binding(f.server), role: 'editor' });
+    expect(await f.vault.readText('Renamed/local.bin')).toBe('keep me');
+    expect(await f.store.unsyncable()).toEqual([exclusion]);
+    expect(await f.vault.pathExists('Renamed/refused.md')).toBe(false);
+    expect(await f.store.nodes()).toContainEqual(expect.objectContaining({ id, path: 'Shared' }));
+  });
+
   it('downgrade with zero unsent files announces only the change of role', async () => {
     const f = await makeFixture();
     await f.start({ ...binding(f.server), role: 'editor' });
@@ -877,12 +899,12 @@ describe('SyncEngine lifecycle', () => {
     });
     await expect(f.start(shared)).rejects.toThrow('snapshot unavailable');
     expect(await f.vault.readText('Note.md')).toBe('interrupted private edit');
-    vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('server unavailable'));
-    await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('server unavailable');
-    expect(await f.store.getBinding()).toMatchObject({ role: 'viewer', accessReset: true, accessDiscardCount: 1 });
     await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('claim unavailable');
     expect(messages.slice(start)).toEqual([]);
-    expect(await f.store.getBinding()).toMatchObject({ accessReset: true, accessDiscardCount: 1 });
+    expect(await f.store.getBinding()).toMatchObject({ role: 'viewer', accessReset: true, accessDiscardCount: 1 });
+    vi.spyOn(f.api, 'getTree').mockRejectedValueOnce(new Error('server unavailable'));
+    await expect(f.start((await f.store.getBinding())!)).rejects.toThrow('server unavailable');
+    expect(await f.store.getBinding()).toMatchObject({ accessReset: true, accessDiscardCount: 1, accessNoticeClaimed: true });
     await f.start((await f.store.getBinding())!);
     expect(messages.slice(start)).toEqual(['Test vault is now view-only for you · 1 unsent changes discarded']);
     expect((await f.store.getBinding())?.accessReset).toBeUndefined();
@@ -936,7 +958,18 @@ describe('SyncEngine lifecycle', () => {
     expect((await store.getBinding())?.accessNoticeClaimed).toBeUndefined();
   });
 
-  it('a later upgrade after failed downgrade recovery reconciles without a preservation notice', async () => {
+  it('claims an interrupted downgrade notice on upgrade with the original persisted count', async () => {
+    const f = await makeFixture();
+    const messages = (Notice as unknown as { messages: string[] }).messages;
+    const before = messages.length;
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    await f.start({ ...binding(f.server), role: 'viewer', accessReset: true, accessDiscardCount: 3 });
+    await f.start((await f.store.getBinding())!);
+    expect(messages.slice(before)).toEqual(['Test vault is now view-only for you · 3 unsent changes discarded']);
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
+  });
+
+  it('announces the discard count once across failed downgrade recovery and a later upgrade', async () => {
     const f = await makeFixture();
     const shared = { ...binding(f.server), role: 'editor' as const, ownerName: 'Alex' };
     await f.store.setBinding(shared);
@@ -949,8 +982,9 @@ describe('SyncEngine lifecycle', () => {
     const before = messages.length;
 
     await expect(f.start(shared)).rejects.toThrow('tree unavailable');
-    expect((await f.store.getBinding())?.accessReset).toBe(true);
-    expect(messages.slice(before)).toEqual([]);
+    const expected = ['Test vault is now view-only for you · 1 unsent changes discarded'];
+    expect(messages.slice(before)).toEqual(expected);
+    expect(await f.store.getBinding()).toMatchObject({ accessReset: true, accessNoticeClaimed: true });
     await f.engine.stop();
 
     await f.vault.writeText('Note.md', 'private viewer edit');
@@ -974,7 +1008,7 @@ describe('SyncEngine lifecycle', () => {
     await expect(startRegistered(upgrading, f.registry, (await f.store.getBinding())!))
       .rejects.toThrow('restore unavailable');
     expect(await f.store.getBinding()).toMatchObject({ role: 'editor', upgradeReset: true });
-    expect((await f.store.getBinding())?.accessNoticeClaimed).toBeUndefined();
+    expect(messages.slice(before)).toEqual(expected);
     await upgrading.stop();
 
     const store = await f.reopenStore();
@@ -993,7 +1027,7 @@ describe('SyncEngine lifecycle', () => {
     runningEngines.push(restarted);
     await startRegistered(restarted, f.registry, (await store.getBinding())!);
 
-    expect(messages.slice(before)).toEqual([]);
+    expect(messages.slice(before)).toEqual(expected);
     expect(await f.vault.readText('Note.md')).toBe('hello');
     expect(await f.vault.pathExists('Unsynced changes')).toBe(false);
     expect((await store.getBinding())?.upgradeReset).toBeUndefined();
@@ -1305,6 +1339,33 @@ describe('SyncEngine lifecycle', () => {
       && f.engine.roleGate!.isRescuePath(entry.path) && !entry.path.endsWith(`/${RESCUE_MARKER}`)))
       .toHaveLength(1);
   });
+  it.each(['file', 'folder'] as const)('viewer startup replaces a %s occupying the opposite shared kind', async (kind) => {
+    const f = await makeFixture();
+    const path = 'Other.md';
+    if (kind === 'folder') {
+      await f.vault.writeText(`${path}/Nested/private.md`, 'private');
+      f.server.kapi.documents.set(FILE_ID, f.server.kapi.documents.get(NOTE_ID)!);
+    } else await f.vault.writeText(path, 'private');
+    f.api.getTree = async () => ({ seq: 1, nodes: [nodeView(), {
+      ...nodeView(), id: FILE_ID, name: path, kind: kind === 'folder' ? 'note' : 'folder',
+      text_sha256: kind === 'folder' ? await sha256('hello') : null,
+    }] });
+    const apply = vi.spyOn(f.api, 'applyOps');
+    await f.start({ ...binding(f.server), role: 'viewer' });
+    if (kind === 'folder') {
+      expect(await f.vault.readText(path)).toBe('hello');
+      expect(await f.vault.pathExists(`${path}/Nested`)).toBe(false);
+    } else expect(await f.vault.placementKind(path)).toBe('folder');
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([
+      ...(kind === 'folder' ? [
+        { method: 'removePermanent', path: `${path}/Nested/private.md`, kind: 'file' },
+        { method: 'removePermanent', path: `${path}/Nested`, kind: 'folder' },
+      ] : []),
+      { method: 'removePermanent', path, kind },
+    ]);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   // Final review C1: the remote create replaced a note created after the tree's directory inventory.
   it('viewer startup discards a note created between the tree inventory and the remote create', async () => {
     const other = 'f'.repeat(32);
@@ -1404,6 +1465,44 @@ describe('SyncEngine lifecycle', () => {
     expect(await f.vault.pathExists('racing.bin')).toBe(false);
     expect(apply).not.toHaveBeenCalled();
     expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(['routed', 'quiet window', 'retry'] as const)('discards an attachment created during the final upgrade binding save (%s)', async (route) => {
+    const f = await makeFixture();
+    await f.start({ ...binding(f.server), role: 'viewer', ownerName: 'Alex' });
+    const saving = deferred<void>(), release = deferred<void>();
+    const save = f.store.setBinding.bind(f.store);
+    vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
+      if (next?.role === 'editor' && !next.upgradeReset) {
+        saving.resolve();
+        await release.promise;
+      }
+      await save(next);
+    });
+    const apply = vi.spyOn(f.api, 'applyOps');
+    f.api.listVaults = async () => ({ vaults: [{ id: VAULT_ID, name: 'Test vault', role: 'editor', ownerName: 'Alex' }] });
+    await f.engine.accessMonitor!.check('kick');
+    try {
+      await saving.promise;
+      expect(f.engine.isReadOnly('Note.md')).toBe(true);
+      if (route === 'quiet window') await f.vault.deleteFile('Note.md');
+      await f.vault.writeBinary('late.bin', new Uint8Array([1, 2, 3]));
+      if (route !== 'quiet window') await routingSettled(f.engine);
+      if (route === 'retry') vi.spyOn(f.vault, 'removePermanent').mockRejectedValueOnce(new Error('disk busy'));
+    } finally { release.resolve(); }
+    if (route === 'retry') {
+      await expect(f.engine.accessSettled).rejects.toThrow('disk busy');
+      const interrupted = (await f.store.getBinding())!;
+      expect(interrupted.upgradeReset).toBe(true);
+      await f.start(interrupted);
+    } else await f.engine.accessSettled;
+    if (route === 'quiet window') advanceDeleteWindow(f);
+    await routingSettled(f.engine);
+    expect(await f.vault.pathExists('late.bin')).toBe(false);
+    expect(await f.vault.readText('Note.md')).toBe('hello');
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    expect(f.engine.isReadOnly('Note.md')).toBe(false);
   });
 
   // Final review C3: startup took the editor role before reconciling viewer-era disk changes.

@@ -184,10 +184,11 @@ export class RoleGate {
   role(): VaultRole { return this.restoring || this.binding?.upgradeReset ? 'viewer' : this.binding?.role ?? 'owner'; }
   freeze(): void { this.frozen = true; }
 
-  async finishRestore(): Promise<void> {
+  get pendingRestore(): boolean { return this.duringRestore.length > 0; }
+
+  async drainRestore(): Promise<void> {
     for (const change of this.duringRestore) await this.admit(change);
     this.duringRestore.length = 0;
-    this.restoring = false;
   }
 
   dispose(): void {
@@ -272,17 +273,19 @@ export class RoleGate {
         await this.restore(node);
       }
     } else if (await this.adapter.pathExists(change.path)) {
-      if (node?.kind === 'note' && node.syncedSha256 != null
+      if (change.kind === 'file' && node?.kind === 'note' && node.syncedSha256 != null
         && await sha256Bytes(await this.adapter.readBinary(change.path)) === node.syncedSha256) return 'handled';
       this.refusedWrite(change.path);
-      if (node === undefined || node.kind === 'file') await this.discard(change.path, change.kind);
+      if (node === undefined || node.kind === 'file' || (node.kind === 'folder') !== (change.kind === 'folder')) {
+        await this.discard(change.path, change.kind);
+      }
       if (node !== undefined) await this.restore(node);
     }
     return 'handled';
   }
 
   /** Only remove visible, owned entries. The adapter rechecks placement and emptiness at deletion. */
-  async discard(path: string, kind: 'file' | 'folder'): Promise<void> {
+  async discard(path: string, kind?: 'file' | 'folder'): Promise<void> {
     if (this.frozen) return;
     const entries = kind === 'file' ? [{ path, kind }] : (await this.adapter.list())
       .filter((entry) => within(entry.path, path)).sort((a, b) => b.path.length - a.path.length);
@@ -569,7 +572,7 @@ export class RoleGate {
   }
   private matches(entry: Receipt, change: LocalChange): boolean {
     return entry.path === change.path && (
-      entry.type === 'write' && (change.type === 'create' || change.type === 'modify')
+      entry.type === 'write' && change.kind === 'file' && (change.type === 'create' || change.type === 'modify')
       || entry.type === 'folder' && change.type === 'create' && change.kind === 'folder'
       || entry.type === 'delete' && change.type === 'delete'
       || entry.type === 'rename' && change.type === 'rename' && entry.oldPath === change.oldPath);

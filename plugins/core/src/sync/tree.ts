@@ -459,7 +459,7 @@ export class TreeSync {
     }
     if (this.disposed) return;
     const entries = await this.adapter.list();
-    const entryPaths = new Set(entries.map((entry) => entry.path));
+    const entryPaths = new Map(entries.map((entry) => [entry.path, entry.kind]));
     const queued = await this.store.queued();
     const queuedIds = new Set(queued.map((operation) => operation.node_id));
     const pendingChanges = this.roleGate?.restoring ? [] : await this.host?.pendingLocalChanges?.() ?? [];
@@ -1504,7 +1504,7 @@ export class TreeSync {
     node: NodeView,
     deferredKey?: string,
     force = false,
-    knownPaths?: Set<string>,
+    knownPaths?: Map<string, 'file' | 'folder'>,
     adoptedSha256?: string,
   ): Promise<void> {
     if (node.mount !== null) { await this.applyMount(node, deferredKey); return; }
@@ -1523,7 +1523,7 @@ export class TreeSync {
     if (this.belowMount(desiredPath, node.id)) return;
     if (await this.roleGate?.prepareRemotePath(desiredPath)) {
       // The snapshot of occupied paths predates the local rescue-folder move.
-      for (const path of [...(knownPaths ?? [])]) {
+      for (const path of knownPaths?.keys() ?? []) {
         if (nameKey(path.split('/')[0]!) === nameKey(desiredPath.split('/')[0]!)) knownPaths?.delete(path);
       }
     }
@@ -1531,65 +1531,50 @@ export class TreeSync {
     let contentMissing = false;
     let linkedFile = false;
     let uploadAdoptedFile = false;
+    let occupied = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
     if (existing !== undefined && existing.path !== desiredPath) {
       const sourceExists = knownPaths?.has(existing.path) ?? await this.adapter.stat(existing.path) !== null;
-      const targetExists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
-      if (sourceExists && (!targetExists || nameKey(existing.path) === nameKey(desiredPath))) {
+      if (sourceExists && (!occupied || nameKey(existing.path) === nameKey(desiredPath))) {
         await this.adapter.rename(existing.path, desiredPath);
-        for (const path of [...(knownPaths ?? [])]) {
+        // Exclusions follow the physical move, even before Obsidian delivers its rename event.
+        await this.updatePreservedPaths(existing.path, desiredPath);
+        occupied = true;
+        for (const [path, kind] of [...(knownPaths ?? [])]) {
           if (path === existing.path || path.startsWith(`${existing.path}/`)) {
             knownPaths?.delete(path);
-            knownPaths?.add(`${desiredPath}${path.slice(existing.path.length)}`);
+            knownPaths?.set(`${desiredPath}${path.slice(existing.path.length)}`, kind);
           }
         }
-        repathed = this.repathedNodes(existing.path, desiredPath)
-          .filter((candidate) => candidate.id !== existing.id);
-      } else if (targetExists && (!sourceExists || this.roleGate?.restoring)) {
-        repathed = this.repathedNodes(existing.path, desiredPath)
-          .filter((candidate) => candidate.id !== existing.id);
-      } else if (!sourceExists) {
-        contentMissing = node.kind === 'note';
-        await this.createRemoteEntry(node.kind, desiredPath);
-        knownPaths?.add(desiredPath);
-        repathed = this.repathedNodes(existing.path, desiredPath)
-          .filter((candidate) => candidate.id !== existing.id);
-      } else if (sourceExists && targetExists) {
+      } else if (sourceExists && !this.roleGate?.restoring) {
         return;
       }
-      // A remote folder move can be followed by adoption before Obsidian delivers
-      // the rename event. Persist exclusions before advancing the tracked placement.
-      await this.updatePreservedPaths(existing.path, desiredPath);
-    } else if (existing !== undefined) {
-      const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
-      if (!exists) {
-        contentMissing = node.kind === 'note';
-        await this.createRemoteEntry(node.kind, desiredPath);
-        knownPaths?.add(desiredPath);
-      }
-    } else if (existing === undefined) {
-      const exists = knownPaths?.has(desiredPath) ?? await this.adapter.stat(desiredPath) !== null;
-      if (exists && node.kind === 'note' && adoptedSha256 === undefined) {
+      repathed = this.repathedNodes(existing.path, desiredPath)
+        .filter((candidate) => candidate.id !== existing.id);
+    }
+    const kind = node.kind === 'folder' ? 'folder' : 'file';
+    if (occupied && this.roleGate?.role() === 'viewer') {
+      const folder = knownPaths ? knownPaths.get(desiredPath) === 'folder'
+        : (await this.adapter.listPath(parentPath(desiredPath))).folders.includes(desiredPath);
+      if (folder !== (kind === 'folder')) {
         await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
         return;
       }
-      if (exists && node.kind === 'file' && this.index.byPath(desiredPath) === null) {
-        const matches = await this.canLinkFile(node, desiredPath);
-        if (!matches) {
-          await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
-          return;
-        }
-        linkedFile = true;
-        uploadAdoptedFile = node.content === null;
+    }
+    if (!occupied) {
+      if (!await this.createRemoteEntry(node.kind, desiredPath) && existing === undefined) {
+        // An entry appeared after the inventory.
+        await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
+        return;
       }
-      if (!exists) {
-        if (!await this.createRemoteEntry(node.kind, desiredPath)) {
-          // An entry appeared after the inventory: the same preservation as an occupied path.
-          await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
-          return;
-        }
-        contentMissing = node.kind === 'note';
-        knownPaths?.add(desiredPath);
+      contentMissing = node.kind === 'note';
+      knownPaths?.set(desiredPath, kind);
+    } else if (existing === undefined) {
+      linkedFile = node.kind === 'file' && this.index.byPath(desiredPath) === null;
+      if (node.kind === 'note' && adoptedSha256 === undefined || linkedFile && !await this.canLinkFile(node, desiredPath)) {
+        await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
+        return;
       }
+      uploadAdoptedFile = linkedFile && node.content === null;
     }
     const local = await this.localFromView(node, desiredPath);
     const previousHash = existing?.syncedSha256 ?? adoptedSha256 ?? null;
@@ -1663,7 +1648,7 @@ export class TreeSync {
     reserveLocal = false,
   ): Promise<string> {
     if (this.roleGate?.role() === 'viewer') {
-      await this.roleGate.discard(path, 'file');
+      await this.roleGate.discard(path);
       if (await this.adapter.pathExists(path)) throw new Error('Shared path is occupied');
       await this.applyUpsert(node, deferredKey, true);
       return path;

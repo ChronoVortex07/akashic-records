@@ -973,11 +973,14 @@ export class DocManager implements DocHooks {
             skipped = true;
             return current;
           }
-          if (restoring || this.roleGate?.role() === 'viewer') {
+          if (this.roleGate?.role() === 'viewer') {
             if (current !== state.diskDocument.getText(TEXT_KEY).toJSON()
               && current !== state.document.getText(TEXT_KEY).toJSON() && !this.isStaleFile(state, current)
-              && !this.roleGate?.isOwnText(startedNode.path, current)) this.roleGate?.refusedWrite(startedNode.path);
-          } else if (!this.isStaleFile(state, current)) this.applyDiskText(state, current);
+              && !this.roleGate.isOwnText(startedNode.path, current)) this.roleGate.refusedWrite(startedNode.path);
+          } else if (!this.isStaleFile(state, current) && (!restoring || current !== state.document.getText(TEXT_KEY).toJSON())) {
+            // A writable save can win exclusive creation or race the subsequent write-back.
+            this.applyDiskText(state, current);
+          }
           const output = state.document.getText(TEXT_KEY).toJSON();
           writes.push({ output, state: Y.encodeStateAsUpdate(state.document) });
           return output;

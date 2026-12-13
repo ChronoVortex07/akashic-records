@@ -1468,6 +1468,8 @@ export class SyncEngine {
     return resolved !== null && this.runtime(resolved.rootId)?.isReadOnly(resolved.rel) === true;
   }
 
+  isSyncing(path: string): boolean { return this.rootForPath(path)?.roleGate != null; }
+
   badgeFor(path: string): FileSyncBadgeState | null {
     const resolved = this.index.resolve(path);
     if (resolved !== null) return this.runtime(resolved.rootId)?.badgeFor(resolved.rel) ?? null;
@@ -1675,13 +1677,19 @@ export class SyncEngine {
     const runtime = new RootRuntime({
       adoptingMounts: async () => new Set((await this.registry.pendingAdoptions())
         .filter(({ fromRootId }) => fromRootId === record.rootId).map(({ mountNodeId }) => mountNodeId)),
-      arrivingChanges: () => {
+      arrivingChanges: (takePending) => {
         // Include events in the delete quiet window and pending admissions. A status
         // read must never consume the live router's move-back receipts.
         const receipts = new MoveBackReceipts();
-        return [...this.arrivals.keys()].flatMap((change) => routeChange(change, this.index, receipts))
-          .flatMap((route) => (route.type === 'root' || route.type === 'into') && route.rootId === record.rootId
-            ? [route.change] : []);
+        const delivered = takePending && new Set(this.routedWork.values());
+        return [...this.arrivals.keys()].flatMap((change) => routeChange(change, this.index, receipts).flatMap((route) => {
+          if ((route.type !== 'root' && route.type !== 'into') || route.rootId !== record.rootId) return [];
+          if (delivered) {
+            if (delivered.has(change)) return [];
+            this.arrivals.delete(change);
+          }
+          return [route.change];
+        }));
       },
       owns: (path) => {
         try {

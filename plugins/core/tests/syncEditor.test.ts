@@ -292,6 +292,36 @@ describe('syncEditorExtension', () => {
     view.destroy();
   });
 
+  it('blocks typing during a delayed upgrade attach until the new document is aligned', async () => {
+    const f = fakeEditorEngine('shared');
+    f.engine.isReadOnly = () => true;
+    const view = editorView('shared', f.engine);
+    const attached = deferred<Y.Doc>();
+    try {
+      await waitFor(() => f.engine.awareness.mock.calls.length > 0, 'viewer did not bind');
+      f.engine.attach.mockImplementationOnce(() => attached.promise);
+      Object.assign(f.engine, { bindingToken: {}, isReadOnly: () => false });
+      f.notify();
+      await waitFor(() => f.engine.attach.mock.calls.length === 2, 'upgrade did not attach');
+      view.dispatch({ changes: { from: 0, insert: 'early ' }, userEvent: 'input.type' });
+      expect(view.state.doc.toString()).toBe('shared');
+      expect(view.state.readOnly).toBe(true);
+      expect(view.state.facet(EditorView.editable)).toBe(false);
+      replaceText(f.document, 'fresh');
+      attached.resolve(f.document);
+      await waitFor(() => view.state.doc.toString() === 'fresh', 'editor did not align');
+      expect(view.state.readOnly).toBe(false);
+      expect(view.state.facet(EditorView.editable)).toBe(true);
+      view.dispatch({ changes: { from: 5, insert: ' edit' }, userEvent: 'input.type' });
+      expect(f.document.getText('content').toString()).toBe('fresh edit');
+      expect(f.engine.ingestDisk).not.toHaveBeenCalled();
+    } finally {
+      attached.resolve(f.document);
+      view.destroy();
+      f.awareness.destroy();
+    }
+  });
+
   it('a viewer-era difference never publishes after an upgrade, including through undo', async () => {
     const server = await makeServer('hello');
     const store = await makeStore();

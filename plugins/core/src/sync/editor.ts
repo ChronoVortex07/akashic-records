@@ -17,6 +17,7 @@ export interface EditorSyncEngine {
   readonly userId: string;
   readonly presence: Presence | null;
   isReadOnly(path: string): boolean;
+  isSyncing?(path: string): boolean;
   readonly deviceName: string;
   readonly deviceSessionId: string;
   readonly bindingToken: object;
@@ -38,16 +39,19 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
   const permission = new Compartment();
   const alignment = Annotation.define<boolean>();
   const readOnly = (path: string | null) => path !== null && engine.isReadOnly(path);
-  const permissions = () => [
-    EditorState.readOnly.compute([editorInfoField], (state) => readOnly(editorPath(state))),
-    EditorView.editable.compute([editorInfoField], (state) => !readOnly(editorPath(state))),
-  ];
-  const viewerBoundary = Prec.highest(EditorState.transactionFilter.of((transaction) => {
-    if (transaction.docChanged && readOnly(editorPath(transaction.startState))
-      && editorPath(transaction.startState) === editorPath(transaction.state)
-      && transaction.annotation(ySyncAnnotation) === undefined && !transaction.annotation(alignment)) return [];
-    return transaction;
-  }));
+  const permissions = (aligning?: string) => {
+    const locked = (state: EditorState) => editorPath(state) === aligning || readOnly(editorPath(state));
+    return [
+      EditorState.readOnly.compute([editorInfoField], locked),
+      EditorView.editable.compute([editorInfoField], (state) => !locked(state)),
+      Prec.highest(EditorState.transactionFilter.of((transaction) => {
+        if (transaction.docChanged && locked(transaction.startState)
+          && editorPath(transaction.startState) === editorPath(transaction.state)
+          && transaction.annotation(ySyncAnnotation) === undefined && !transaction.annotation(alignment)) return [];
+        return transaction;
+      })),
+    ];
+  };
   const fileIdentityBoundary = Prec.highest(EditorState.transactionFilter.of((transaction) => {
     if (editorPath(transaction.startState) === editorPath(transaction.state)) return transaction;
     return [transaction, { effects: collaboration.reconfigure([]) }];
@@ -77,12 +81,13 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       this.alignOnly = readOnly(this.path);
       this.unsubscribe = engine.subscribe(() => {
         this.alignOnly ||= readOnly(this.path);
-        this.view.dispatch({ effects: permission.reconfigure(permissions()) });
         if (
           this.nodeId !== null
           && (this.sessionId !== engine.deviceSessionId || this.bindingToken !== engine.bindingToken)
         ) this.release();
         else this.rebindAwareness();
+        const aligning = this.alignOnly && this.nodeId === null && this.path && engine.isSyncing?.(this.path) !== false;
+        this.view.dispatch({ effects: permission.reconfigure(permissions(aligning ? this.path! : undefined)) });
         this.requestBind();
       });
       this.unsubscribeAwareness = engine.subscribeAwareness((nodeId) => {
@@ -179,7 +184,8 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
           const change = minimalChange(snapshot, ytext.toJSON());
           this.view.dispatch({
             ...(change === null ? {} : { changes: change }),
-            effects: collaboration.reconfigure(collaborationExtension(ytext, awareness, undoManager)),
+            effects: [collaboration.reconfigure(collaborationExtension(ytext, awareness, undoManager)),
+              permission.reconfigure(permissions())],
             annotations: [Transaction.addToHistory.of(false), alignment.of(true)],
           });
           this.alignOnly = readOnly(path);
@@ -296,7 +302,7 @@ export function syncEditorExtension(engine: EditorSyncEngine): Extension {
       this.bindingToken = null;
     }
   });
-  return [collaboration.of([]), permission.of(permissions()), viewerBoundary, fileIdentityBoundary, plugin];
+  return [collaboration.of([]), permission.of(permissions()), fileIdentityBoundary, plugin];
 }
 
 function collaborationExtension(ytext: Y.Text, awareness: Awareness, undoManager: Y.UndoManager): Extension {

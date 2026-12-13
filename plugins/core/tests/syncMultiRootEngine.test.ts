@@ -1759,6 +1759,35 @@ describe('SyncEngine multi-root core', () => {
     });
   });
 
+  it('keeps a writable recreation racing a refused mounted delete restore', async () => {
+    const f = await containerFixture('editor');
+    refuseParentDeletes(f);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.setRootActions(actionFixture(f, async () => null).actions);
+    const noticeCount = Notice.messages.length;
+    const path = 'A/Container/Own.md';
+    const process = f.vault.processText.bind(f.vault);
+    let raced = false;
+    vi.spyOn(f.vault, 'processText').mockImplementation(async (name, transform) => {
+      if (name === path && !raced) {
+        raced = true;
+        await f.vault.writeText(path, 'own text edited');
+      }
+      await process(name, transform);
+    });
+    await f.vault.trash('A/Container');
+    emitDeletes(f.vault, ['A/Container']);
+    f.clock.advance(250);
+    await waitFor(() => Notice.messages.length > noticeCount, 'delete was not refused');
+    await parentSettled(f);
+    expect(raced).toBe(true);
+    expect(await f.vault.readText(path)).toBe('own text edited');
+    expect(await f.vault.readText('A/Container/Shared/Note.md')).toBe('bravo');
+    expect(Notice.messages.slice(noticeCount)).toEqual([
+      '‘Shared’ has its own sharing. Only its owner or a manager can delete it.',
+    ]);
+  });
+
   it('a refused delete is announced once when its own restore has to be retried', async () => {
     const f = await containerFixture('editor');
     refuseParentDeletes(f);

@@ -2357,6 +2357,7 @@ class EditorEngineHost implements EditorSyncEngine {
   get userId(): string { return this.engine?.userId ?? ''; }
   get presence(): SyncEngine['presence'] { return this.engine?.presence ?? null; }
   isReadOnly(path: string): boolean { return this.engine?.isReadOnly(path) ?? false; }
+  isSyncing(path: string): boolean { return this.engine?.isSyncing(path) ?? false; }
   private engine: SyncEngine | null = null;
   private emptyBindingToken: object = {};
   private offEngine: (() => void) | null = null;
