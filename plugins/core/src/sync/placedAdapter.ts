@@ -111,9 +111,18 @@ export class PlacedRootAdapter implements VaultAdapter {
     return this.adapter.createTextFile(this.requiredVaultPath(path), text);
   }
 
-  deleteFile(path: string, verify?: RemovalGuard): Promise<void> {
+  deleteFile(path: string, guard?: RemovalGuard): Promise<void> {
     const vaultPath = this.requiredVaultPath(path);
-    return this.pluginDelete(vaultPath, () => verify ? this.adapter.deleteFile(vaultPath, verify) : this.adapter.deleteFile(vaultPath));
+    const version = this.placementVersion();
+    return this.pluginDelete(vaultPath, () => guard ? this.adapter.deleteFile(vaultPath, {
+      ...guard,
+      verify: (stat) => {
+        guard.verify(stat);
+        if (this.placementVersion() !== version || this.requiredVaultPath(path) !== vaultPath) {
+          throw new Error('Unverified root placement');
+        }
+      },
+    }) : this.adapter.deleteFile(vaultPath));
   }
 
   canRemoveFolder(path: string): boolean {
@@ -140,9 +149,12 @@ export class PlacedRootAdapter implements VaultAdapter {
     };
     await this.placementSettled?.();
     verify();
-    await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, (stat) => {
-      verify();
-      guard?.(stat);
+    await this.pluginDelete(vaultPath, () => this.adapter.removePermanent(vaultPath, kind, {
+      ...guard,
+      verify: (stat) => {
+        guard?.verify(stat);
+        verify();
+      },
     }), false);
   }
 

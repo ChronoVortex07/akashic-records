@@ -2,7 +2,7 @@ import type { CheckAccess } from './access';
 import { nameKey, newId } from '@akashic-records/sync-shared';
 
 import type { Clock } from '../client/connection';
-import type { LocalChange, RemovalGuard, VaultAdapter } from './adapter';
+import { RemovalIdentityChanged, type LocalChange, type RemovalGuard, type VaultAdapter } from './adapter';
 import { SyncApiError, type SyncApi } from './api';
 import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse, StorageInfo } from './contract';
@@ -46,7 +46,7 @@ interface WriteReceipt {
 export interface PreparedFileRemoval {
   /** Absent means there was no local write. Null means its readback failed to prove ownership. */
   write?: WriteReceipt | null;
-  hashMatches?: boolean;
+  current: () => boolean;
   placeholder?: { owned: () => boolean; remove: (verify: RemovalGuard) => Promise<void> };
 }
 
@@ -724,23 +724,27 @@ export class FileManager implements FileHooks, DownloadModeTarget {
     if (initial) {
       // TreeSync checks the same identity for both kinds of permanent deletion.
       // Even an empty placeholder must survive if preparation lost ownership.
-      const prepared: PreparedFileRemoval = { write: written?.receipt };
+      const prepared: PreparedFileRemoval = {
+        write: written?.receipt,
+        current: () => !this.disposed && this.deps.nodes().get(nodeId)?.path === node.path,
+      };
       if (this.ownsPlaceholder(node)) prepared.placeholder = {
-        owned: () => !this.disposed && this.deps.nodes().get(nodeId)?.path === node.path && this.ownsPlaceholder(node),
+        owned: () => this.ownsPlaceholder(node),
         remove: (verify) => this.removePlaceholder(node, verify),
       };
       if (!written && hash && initial.stat) {
         // Reuse inventory evidence only for the revision it describes. Do not
         // wait behind a network transfer for a byte lease on the tree queue.
         const stat = await adapter.stat(node.path, true);
-        if (stat && sameStat(stat, initial.stat) && adapter.fileRevision(node.path) === initial.revision) {
-          const release = this.deps.byteBudget.tryRead(stat.size);
-          if (!release) throw new Error('Unverified file removal');
-          try {
-            const data = await adapter.readBinary(node.path);
-            prepared.hashMatches = data.length === stat.size && await sha256Bytes(data) === hash;
-          } finally { release(); }
+        if (!stat || !sameStat(stat, initial.stat) || adapter.fileRevision(node.path) !== initial.revision) {
+          throw new RemovalIdentityChanged();
         }
+        const release = this.deps.byteBudget.tryRead(stat.size);
+        if (!release) throw new Error('Unverified file removal');
+        try {
+          const data = await adapter.readBinary(node.path);
+          if (data.length !== stat.size || await sha256Bytes(data) !== hash) throw new RemovalIdentityChanged();
+        } finally { release(); }
       }
       if (this.disposed) throw new Error('File synchronization was disposed');
       return prepared;

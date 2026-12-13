@@ -1,7 +1,7 @@
 import { validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import { physicalKind, RemovalNotStarted, removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry,
+import { physicalKind, removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry,
   type RawVaultAdapter, type RemovalGuard } from './adapter';
 
 function checkedSegments(path: string): string[] {
@@ -148,17 +148,15 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
   }
 
-  async deleteFile(path: string, verify?: RemovalGuard): Promise<void> {
+  async deleteFile(path: string, guard?: RemovalGuard): Promise<void> {
     const deletePermanently = this.app.vault.delete.bind(this.app.vault);
-    if (verify) {
-      const stat = await this.stat(path, true).catch(verificationFailed);
-      if (!stat) throw new RemovalNotStarted('Unverified placeholder');
-      verify(stat);
-    }
-    await this.write([path], () => deletePermanently(this.requireFile(path)));
+    const file = this.requireFile(path);
+    const remove = () => this.write([path], () => deletePermanently(file));
+    if (!guard) return remove();
+    return this.verifiedDelete(path, file, await this.stat(path, true), guard, remove);
   }
 
-  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: RemovalGuard): Promise<void> {
+  async removePermanent(path: string, kind: LocalEntry['kind'], guard?: RemovalGuard): Promise<void> {
     const parts = removalSegments(path, this.configDir);
     const loaded = this.app.vault.getAbstractFileByPath(path);
     const pending = loaded && this.removals.get(loaded);
@@ -167,10 +165,12 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
       throw new Error(`Vault index disagrees at: ${path}`);
     }
     if (pending) {
-      verifyPlacement?.(null);
+      // A joiner has no attempt of its own and cannot checkpoint the first caller's deletion.
+      if (guard?.beforeDelete) throw new Error('Vault removal in progress');
+      guard?.verify(null);
       return pending.done;
     }
-    const perform = () => this.verifyAndRemove(path, parts, kind, loaded, verifyPlacement);
+    const perform = () => this.verifyAndRemove(path, parts, kind, loaded, guard);
     if (!loaded) return perform();
     // Publish the shared promise before even the first listing can re-enter the adapter.
     // Verification itself must never attribute a user's delete to the plugin.
@@ -180,27 +180,52 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
   }
 
   private async verifyAndRemove(
-    path: string, parts: string[], kind: LocalEntry['kind'], loaded: TAbstractFile | null, verifyPlacement?: RemovalGuard,
+    path: string, parts: string[], kind: LocalEntry['kind'], loaded: TAbstractFile | null, guard?: RemovalGuard,
   ): Promise<void> {
     const vault = this.app.vault;
     const raw = vault.adapter;
-    const physical = await physicalKind(raw, path, parts).catch(verifyPlacement && verificationFailed);
+    const physical = await physicalKind(raw, path, parts);
     if (physical === null && loaded === null && vault.getAbstractFileByPath(path) === null) {
-      verifyPlacement?.(null);
+      guard?.verify(null);
       return;
     }
-    const stat = physical === kind ? await raw.stat(path).catch(verifyPlacement && verificationFailed) : null;
+    const stat = physical === kind ? await raw.stat(path) : null;
     if (stat?.type !== kind) {
-      throw new RemovalNotStarted(`Expected a ${kind} at vault path: ${path}`);
+      guard?.verify(null);
+      throw new Error(`Expected a ${kind} at vault path: ${path}`);
     }
     if (kind === 'folder') {
       const children = await raw.list(path);
       if (children.files.length || children.folders.length) throw new Error(`Folder is not empty: ${path}`);
     }
-    verifyPlacement?.(stat);
-    if (loaded !== vault.getAbstractFileByPath(path) || (loaded && loaded.path !== path)) {
-      throw new Error(`Vault index disagrees at: ${path}`);
+    return this.verifiedDelete(path, loaded, stat, guard, () => this.removeEntry(path, kind, loaded));
+  }
+
+  private async verifiedDelete(
+    path: string, loaded: TAbstractFile | null, stat: { size: number; mtime: number } | null,
+    guard: RemovalGuard | undefined, remove: () => Promise<void>,
+  ): Promise<void> {
+    const verify = (current: typeof stat) => {
+      guard?.verify(current);
+      if (!current) throw new Error('Unverified file removal');
+      if (loaded !== this.app.vault.getAbstractFileByPath(path) || (loaded && loaded.path !== path)) {
+        throw new Error(`Vault index disagrees at: ${path}`);
+      }
+    };
+    verify(stat);
+    if (guard?.beforeDelete) {
+      // The file can acquire an alias or a new occupant during the IndexedDB write.
+      const start = await guard.beforeDelete();
+      const physical = await physicalKind(this.app.vault.adapter, path, removalSegments(path, this.configDir));
+      verify(physical === 'file' ? await this.stat(path, true) : null);
+      start();
     }
+    return remove();
+  }
+
+  private async removeEntry(path: string, kind: LocalEntry['kind'], loaded: TAbstractFile | null): Promise<void> {
+    const vault = this.app.vault;
+    const raw = vault.adapter;
     // One receipt stays armed from the verified mutation through the index check.
     const receipt = { path, late: false };
     if (loaded) this.deleteReceipts.set(loaded, receipt);
@@ -352,8 +377,4 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     parts.pop();
     if (parts.length > 0) await this.createFolder(parts.join('/'));
   }
-}
-
-function verificationFailed(error: unknown): never {
-  throw new RemovalNotStarted(error instanceof Error ? error.message : 'Unverified vault path');
 }

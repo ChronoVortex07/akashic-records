@@ -87,9 +87,11 @@ async function empty(adapter: VaultAdapter, path: string): Promise<boolean> {
 
 async function removeEntry(adapter: Pick<RawVaultAdapter, 'removePermanent'>, receipts: PluginDeleteReceipts,
   protectedPaths: readonly string[], path: string, kind: RootRecord['kind'], check?: () => boolean, signal?: AbortSignal): Promise<void> {
-  await receipts.perform(path, () => adapter.removePermanent(path, kind, () => {
-    signal?.throwIfAborted();
-    if (overlaps(protectedPaths, path) || check?.() === false) throw new Error('Cleanup boundary changed');
+  await receipts.perform(path, () => adapter.removePermanent(path, kind, {
+    verify() {
+      signal?.throwIfAborted();
+      if (overlaps(protectedPaths, path) || check?.() === false) throw new Error('Cleanup boundary changed');
+    },
   }));
 }
 

@@ -12,11 +12,18 @@ export interface LocalDirectoryListing {
   folders: string[];
 }
 
-/** Synchronous veto at the physical mutation, after any adapter-side disk checks. */
-export type RemovalGuard = (stat: { size: number; mtime: number } | null) => void;
+export interface RemovalGuard {
+  /** Synchronous veto, including after any wait for the durable checkpoint. */
+  verify(stat: { size: number; mtime: number } | null): void;
+  /** Only the verified adapter may arm an attempt. After rechecking, call the
+   * returned function synchronously with issuing the actual deletion. */
+  beforeDelete?(): Promise<() => void>;
+}
 
-/** Only raised before the physical delete has been issued. */
-export class RemovalNotStarted extends Error {}
+/** A later matching stat cannot undo an observed change of identity. */
+export class RemovalIdentityChanged extends Error {
+  constructor() { super('Unverified file replacement'); }
+}
 
 export type LocalChange =
   | { type: 'create' | 'modify'; path: string; kind: LocalEntry['kind'] }

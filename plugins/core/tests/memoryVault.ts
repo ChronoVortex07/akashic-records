@@ -71,6 +71,14 @@ export class MemoryVault implements RawVaultAdapter {
     this.hiddenEntries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
   }
 
+  /** A filesystem replacement can preserve the timestamp even when the vault reports a change. */
+  replacePreservingMtime(path: string, text: string): void {
+    const entry = this.entries.get(path);
+    if (entry?.kind !== 'file') throw new Error('Missing file');
+    this.entries.set(path, { path, kind: 'file', mtime: entry.mtime, size: byteLength(text), text });
+    this.emit({ type: 'modify', path, kind: 'file' });
+  }
+
   indexHiddenFile(path: string): void {
     const entry = this.hiddenEntries.get(path);
     if (entry?.kind !== 'file') throw new Error(`Expected a hidden file at vault path: ${path}`);
@@ -187,24 +195,35 @@ export class MemoryVault implements RawVaultAdapter {
     return true;
   }
 
-  async deleteFile(path: string, verify?: RemovalGuard): Promise<void> {
+  async deleteFile(path: string, guard?: RemovalGuard): Promise<void> {
     this.calls.push({ method: 'deleteFile', path });
     const existing = this.entries.get(path);
     if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
-    verify?.(existing);
+    guard?.verify(existing);
+    if (guard?.beforeDelete) {
+      const start = await guard.beforeDelete();
+      guard.verify(await this.stat(path, true));
+      if (existing !== this.entries.get(path)) throw new Error('Vault index disagrees');
+      start();
+    }
     this.entries.delete(path);
     this.emit({ type: 'delete', path, kind: 'file' });
   }
 
-  async removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: RemovalGuard): Promise<void> {
+  async removePermanent(path: string, kind: LocalEntry['kind'], guard?: RemovalGuard): Promise<void> {
     this.calls.push({ method: 'removePermanent', path, kind });
     removalSegments(path, this.configDir);
     const entry = this.entries.get(path) ?? this.hiddenEntries.get(path);
+    guard?.verify(entry ?? null);
     if (!entry) return;
     if (entry.kind !== kind) throw new Error(`Expected a ${kind} at vault path: ${path}`);
-    verifyPlacement?.(entry);
     if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
       .some((child) => child.startsWith(`${path}/`))) throw new Error(`Folder is not empty: ${path}`);
+    if (guard?.beforeDelete) {
+      const start = await guard.beforeDelete();
+      guard.verify(await this.stat(path, true));
+      start();
+    }
     if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind, permanentDeleteEcho: true });
     else {
       this.hiddenEntries.delete(path);

@@ -1,3 +1,4 @@
+import { IDBFactory } from 'fake-indexeddb';
 import type { App } from 'obsidian';
 import { TFile, TFolder, Vault } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
@@ -6,7 +7,9 @@ import { exactKind, sweepPlacement } from '../src/sync/accessCleanup';
 import { ByteBudget } from '../src/sync/byteBudget';
 import { PluginDeleteReceipts } from '../src/sync/changeRouter';
 import { ObsidianVaultAdapter } from '../src/sync/obsidianAdapter';
-import { removeSyncedEntries } from '../src/sync/tree';
+import { RoleGate } from '../src/sync/roleGate';
+import { openLocalStore } from '../src/sync/store';
+import { NOOP_FILE_HOOKS, removeSyncedEntries, TreeSync } from '../src/sync/tree';
 import { deferred, flush } from './helpers';
 import { MemoryVault } from './memoryVault';
 
@@ -240,7 +243,68 @@ describe('ObsidianVaultAdapter', () => {
     expect(changes).toEqual([{ type: 'delete', path: 'Placeholder.bin', kind: 'file' }]);
   });
 
-  it.each(['event', 'replacement', 'stat failure'] as const)(
+  it.each(['initial', 'final', 'during checkpoint'] as const)(
+    'retries an individual shared deletion after transient index disagreement (%s)', async (during) => {
+      const { adapter, vault, raw } = deletionFixture();
+      const file = await vault.create('Note.md', 'shared');
+      const wrong = await vault.createFolder('Other');
+      const node = { id: '1'.repeat(32), parentId: null, name: file.path, path: file.path, kind: 'note' as const,
+        revision: 1, mtime: 1, size: 6, syncedSha256: null };
+      raw.stat.mockImplementation(async () => ({ type: 'file' as const, size: 6, mtime: 1 }));
+      const store = await openLocalStore('index', new IDBFactory());
+      await store.mutate({ putTreeNodes: [node] });
+      const vaultId = '2'.repeat(32);
+      const roleGate = new RoleGate({ adapter, store, clock: { now: () => 0 }, notice: vi.fn(),
+        tree: { trackedNodes: () => new Map([[node.id, node]]), restore: vi.fn() } });
+      await roleGate.initialize({ serviceUrl: 'https://example.test', vaultId, userId: '3'.repeat(32),
+        vaultName: 'Shared', boundAt: 0, role: 'editor' });
+      const tree = new TreeSync({ store, adapter: roleGate.adapter, roleGate, files: NOOP_FILE_HOOKS,
+        api: { getTree: vi.fn(), applyOps: vi.fn() }, vaultId, deviceName: 'Phone', maxFileBytes: () => 100,
+        docs: { noteCreatedLocally: vi.fn(), noteChangedRemotely: vi.fn(), noteRemoved: vi.fn(), upload: vi.fn() } });
+      const event = { seq: 2, kind: 'node.removed' as const, node_id: node.id, node: null };
+      const lookup = vi.spyOn(vault, 'getAbstractFileByPath');
+      if (during === 'initial') lookup.mockReturnValueOnce(wrong);
+      if (during === 'final') lookup.mockReturnValueOnce(file).mockReturnValueOnce(null);
+      let attempts = 0;
+      const mutate = store.mutate.bind(store);
+      vi.spyOn(store, 'mutate').mockImplementation(async (mutation) => {
+        await mutate(mutation);
+        if (mutation.putTreeNodes?.some((n) => n.removalAttempted)) {
+          attempts++;
+          if (during === 'during checkpoint' && attempts === 1) lookup.mockReturnValueOnce(wrong);
+        }
+      });
+      try {
+        await expect(tree.applyRemotePage([event], false, 2)).rejects.toThrow('Vault index disagrees');
+        expect(vault.delete).not.toHaveBeenCalled();
+        expect.soft(attempts).toBe(during === 'during checkpoint' ? 1 : 0);
+        expect.soft(await store.nodes()).toEqual([node]);
+        expect(await store.deferred()).toMatchObject([{ event }]);
+        lookup.mockRestore();
+        await tree.applyRemotePage([], false, 2);
+        expect(vault.delete).toHaveBeenCalledExactlyOnceWith(file);
+        expect(await store.nodes()).toEqual([]);
+        expect(await store.deferred()).toEqual([]);
+      } finally { tree.dispose(); roleGate.dispose(); store.close(); }
+    });
+
+  it('rechecks exact physical names after the verified removal checkpoint', async () => {
+    const { adapter, vault, raw, hidden } = deletionFixture();
+    const file = await vault.create('Note.md', 'shared');
+    const node = { id: '1'.repeat(32), parentId: null, name: file.path, path: file.path, kind: 'note' as const,
+      revision: 1, mtime: 1, size: 6, syncedSha256: null };
+    raw.stat.mockImplementation(async () => ({ type: 'file' as const, size: 6, mtime: 1 }));
+    const states: string[] = [];
+    await expect(removeSyncedEntries(adapter, [node], 'permanent', undefined, undefined, async (_, state) => {
+      states.push(state);
+      if (state === 'attempt') hidden.set('note.md', 'file');
+    })).rejects.toThrow('Unverified vault path');
+    expect(vault.delete).not.toHaveBeenCalled();
+    expect(states).toEqual(['attempt', 'retry']);
+    expect(vault.getAbstractFileByPath(file.path)).toBe(file);
+  });
+
+  it.each(['event', 'replacement', 'transient mtime', 'stat failure'] as const)(
     'vetoes a stale shared removal before Vault.delete (%s)', async (change) => {
       const { adapter, vault, raw } = deletionFixture();
       const file = await vault.create('Note.md', 'shared');
@@ -254,11 +318,12 @@ describe('ObsidianVaultAdapter', () => {
         if (state !== 'attempt') return;
         if (change === 'event') adapter.changed(file.path);
         else if (change === 'replacement') size++;
+        else if (change === 'transient mtime') raw.stat.mockImplementationOnce(async () => ({ type: 'file', size, mtime: 2 }));
         else raw.stat.mockRejectedValueOnce(new Error('stat unavailable'));
       })).rejects.toThrow();
       expect(vault.delete).not.toHaveBeenCalled();
       expect(vault.getAbstractFileByPath(file.path)).toBe(file);
-      expect(states).toEqual(['attempt', change === 'replacement' ? 'protect' : 'retry']);
+      expect(states).toEqual(['attempt', change === 'stat failure' ? 'retry' : 'protect']);
     });
 
   it('requires a loaded TFile before sealing a physically empty placeholder', async () => {
@@ -496,7 +561,7 @@ describe('ObsidianVaultAdapter', () => {
     raw.rmdir.mockImplementationOnce(async () => {
       await expect(adapter.removePermanent(folder.path, 'file')).rejects.toThrow();
       const verify = () => { throw new Error('Placement changed'); };
-      await expect(adapter.removePermanent(folder.path, 'folder', verify)).rejects.toThrow('Placement changed');
+      await expect(adapter.removePermanent(folder.path, 'folder', { verify })).rejects.toThrow('Placement changed');
       await unindex(folder);
     });
     await adapter.removePermanent(folder.path, 'folder');
