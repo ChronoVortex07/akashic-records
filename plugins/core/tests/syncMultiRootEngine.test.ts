@@ -667,6 +667,41 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('A/Keep/Own.md')).toBe('own');
   });
 
+  it('resumes the parent sweep after a nested loss was cleared before restart', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    f.visibleRoots = f.visibleRoots.filter(({ id }) => id === ROOT_B);
+    const parent: RootRecord = { ...(await f.registry.roots())[0]!, state: 'leaving' };
+    const child = { ...parent, rootId: ROOT_W, path: 'A/Lost', storeName: 'lost-child' };
+    const intent: CleanupIntent = { id: OP_A, leadRootId: ROOT_A, reason: 'removed', roots: [parent, child],
+      count: 0, moves: [], cleared: [], noticeClaimed: false };
+    await f.registry.putRoot(parent);
+    await f.registry.putRoot(child);
+    await f.registry.putCleanup(intent);
+    await f.vault.writeText('A/Lost/Secret', 'lost');
+    await f.engine.startAll();
+    expect((await f.engine.sweepLostPlacement(intent, child, [], [])).gone).toBe(true);
+    await f.engine['deleteRootStorage'](child, { placementGone: true });
+    await f.registry.putCleanup({ ...intent, cleared: [ROOT_W] });
+    await f.engine.stop();
+
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    const [retry] = await f.registry.pendingCleanups();
+    const visible = new Map(f.visibleRoots.map((root) => [root.id, root]));
+    f.vault.calls.length = 0;
+    const { results } = await next.engine.relocateAndSweep(retry!, visible, new Map([[ROOT_A, []]]));
+    expect.soft(results.get(ROOT_A)?.gone).toBe(true);
+    expect.soft(await f.vault.pathExists('A')).toBe(false);
+    expect.soft(await next.engine.sweepLostPlacement(retry!, parent, [], [])).toMatchObject({ gone: true });
+    expect(f.vault.calls.flatMap((c) => c.method === 'removePermanent' ? [c.path] : [])).toEqual(['A/Note.md', 'A']);
+    expect(next.engine.rootRecord(ROOT_B)?.path).toBe('B');
+    expect(await f.vault.readText('B/Note.md')).toBe('bravo');
+
+    await f.registry.putRoot({ ...child, state: 'active' });
+    expect(await next.engine.sweepLostPlacement(retry!, parent, [], []))
+      .toMatchObject({ gone: false, protectedPaths: [child.path] });
+  });
+
   it('protects both locations on retry after the original parent was already cleared', async () => {
     const f = await cleanupFixture(true);
     const { results } = await f.engine.relocateAndSweep(f.intent, f.visible, new Map([[ROOT_A, []], [ROOT_W, []]]));

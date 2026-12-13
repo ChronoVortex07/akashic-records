@@ -671,6 +671,11 @@ export class SyncEngine {
     const protectedPaths: string[] = [];
     const blocked = new Set(paths);
     const nested = nestedLoss(saved, record.path);
+    // Skip cleared children if they return, without relaxing live root or move protections.
+    const skipped = [...vacated];
+    for (const child of containedRoots(record, saved.roots)) {
+      if (saved.cleared.includes(child.rootId)) skipped.push(child.path);
+    }
     const current = async (pruning = false) => {
       this.checkActive();
       const [journals, roots, adoptions] = await Promise.all([
@@ -683,7 +688,7 @@ export class SyncEngine {
       }
       for (const root of active.roots) {
         if (visible.some(({ id }) => id === root.rootId) ||
-          root.rootId !== rootId && containsPath(record.path, root.path) && !vacated.includes(root.path)) {
+          root.rootId !== rootId && containsPath(record.path, root.path) && !skipped.includes(root.path)) {
           blocked.add(root.path);
         }
       }
@@ -709,7 +714,7 @@ export class SyncEngine {
       if (held && !samePlacement(record, held)) return held;
       return roots.find((root) => root.rootId === rootId) ?? null;
     };
-    const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated, adapter: this.adapter,
+    const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
       receipts: this.pluginDeletes, createdFolders: () => this.registry.createdFolders(), byteBudget: this.byteBudget,
       hostError: (error) => this.recordHostError(error) });
     if (result.gone) {
