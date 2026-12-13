@@ -1,5 +1,5 @@
 import { HocuspocusProviderWebsocket } from '@hocuspocus/provider';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBObjectStore as FakeObjectStore } from 'fake-indexeddb';
 import type { App, PluginManifest } from 'obsidian';
 import { Notice } from './stubs/obsidian';
 import * as Y from 'yjs';
@@ -244,6 +244,116 @@ describe('SyncEngine multi-root core', () => {
     expect(paths).toEqual(expect.arrayContaining(['A/Keep', to]));
     expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe('A/Keep');
     expect(f.vault.calls.some((c) => c.method === 'removePermanent' && c.path.startsWith(to))).toBe(false);
+  });
+
+  it.each(['both endpoints absent', 'unexpected source', 'wrong destination kind', 'case conflict', 'disappearance at final check'])(
+    'never publishes a contradicted rename or sweeps a replacement after restart (%s)', async (conflict) => {
+      const f = await cleanupFixture(true);
+      const from = f.keep.path, to = 'Shared with me/Me · Keep', file = `${to}/Lost/Secret`;
+      f.visible.delete(ROOT_B);
+      vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
+      await f.engine.relocateSurvivors(f.intent, f.visible);
+      const [verified] = await f.registry.pendingCleanups();
+      expect(verified!.moves).toContainEqual({ rootId: ROOT_OTHER, from, to, phase: 'renamed' });
+      expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
+      expect(await f.vault.readText(file)).toBe('lost');
+
+      if (conflict === 'disappearance at final check') {
+        const list = f.vault.listPath.bind(f.vault);
+        const listing = vi.spyOn(f.vault, 'listPath').mockImplementation(async (path) => {
+          const result = await list(path);
+          if (result.folders.includes(to)) {
+            listing.mockRestore();
+            await f.vault.rename(to, 'Elsewhere');
+          }
+          return result;
+        });
+      } else if (conflict === 'unexpected source') {
+        await f.vault.createFolder(from);
+      } else {
+        await f.vault.rename(to, 'Elsewhere');
+        if (conflict === 'wrong destination kind') await f.vault.writeText(to, 'file');
+        if (conflict === 'case conflict') await f.vault.createFolder(to.replace('Keep', 'keep'));
+      }
+      expect(await f.engine.relocateSurvivors(verified!, f.visible)).toEqual(expect.arrayContaining([from, to]));
+      const [observed] = await f.registry.pendingCleanups();
+      await f.engine.stop();
+      if (conflict === 'unexpected source') {
+        await f.vault.trash(from);
+        await f.vault.rename(to, 'Elsewhere');
+      }
+      if (conflict === 'wrong destination kind') await f.vault.trash(to);
+      if (conflict === 'case conflict') await f.vault.trash(to.replace('Keep', 'keep'));
+      await f.vault.writeText(file, 'unrelated');
+      const next = engineFixture(f);
+      await next.engine.startAll();
+      const paths = await next.engine.relocateSurvivors(f.intent, f.visible);
+      // The persisted journal must protect the replacement even without the relocation vetoes.
+      const result = await next.engine.sweepLostPlacement(f.intent, f.intent.roots[1]!, [], []);
+      expect(result.gone).toBe(false);
+      expect(await f.vault.readText(file)).toBe('unrelated');
+      expect(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
+      expect(paths).toEqual(expect.arrayContaining([from, to]));
+      expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe(from);
+      expect(next.engine.rootRecord(ROOT_W)?.path).toBe('A/Keep/Lost');
+      expect(observed!.moves).toContainEqual({ rootId: ROOT_OTHER, from, to, phase: 'contradicted' });
+    });
+
+  it('retries a failed listing when no contradiction was observed', async () => {
+    const f = await cleanupFixture(true);
+    f.visible.delete(ROOT_B);
+    vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    vi.spyOn(f.vault, 'listPath').mockRejectedValueOnce(new Error('temporary read error'));
+    expect(await f.engine.relocateSurvivors(f.intent, f.visible)).toContain(f.keep.path);
+    expect((await f.registry.pendingCleanups())[0]!.moves[0]!.phase).toBe('renamed');
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe('Shared with me/Me · Keep');
+  });
+
+  it('never reuses the old rename if saving the contradiction fails', async () => {
+    const f = await cleanupFixture(true);
+    const to = 'Shared with me/Me · Keep';
+    f.visible.delete(ROOT_B);
+    vi.spyOn(f.registry, 'rebasePaths').mockRejectedValueOnce(new Error('crash before publication'));
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    const [stale] = await f.registry.pendingCleanups();
+    expect(stale!.moves[0]!.phase).toBe('renamed');
+    await f.vault.rename(to, 'Elsewhere');
+    const put = FakeObjectStore.prototype.put;
+    let failed = false;
+    const writes = vi.spyOn(FakeObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (value.key === 'cleanups' && value.value[0].moves[0].phase === 'contradicted') {
+        failed = true;
+        throw new Error('contradiction write failed');
+      }
+      return put.call(this, value, key);
+    });
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    writes.mockRestore();
+    expect(failed).toBe(true);
+    await f.engine.stop();
+    await f.registry.putCleanup(stale!);
+    await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    await next.engine.relocateSurvivors(stale!, f.visible);
+    expect(await next.engine.sweepLostPlacement(stale!, stale!.roots[1]!, [], [])).toMatchObject({ gone: false });
+    expect(next.engine.rootRecord(ROOT_OTHER)?.path).toBe(f.keep.path);
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
+  });
+
+  it.each(['relocation', 'sweep'])('remembers a published destination missing during %s', async (step) => {
+    const f = await cleanupFixture(true);
+    const to = 'Shared with me/Me · Keep', child = f.intent.roots[1]!;
+    await f.engine.relocateSurvivors(f.intent, f.visible);
+    expect(f.engine.rootRecord(ROOT_OTHER)?.path).toBe(to);
+    await f.vault.rename(to, 'Elsewhere');
+    if (step === 'relocation') await f.engine.relocateSurvivors(f.intent, f.visible);
+    else expect(await f.engine.sweepLostPlacement(f.intent, child, [], [])).toMatchObject({ gone: false });
+    await f.vault.writeText(`${to}/Lost/Secret`, 'unrelated');
+    expect(await f.engine.sweepLostPlacement(f.intent, child, [], [])).toMatchObject({ gone: false });
+    expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
   });
 
   it('keeps an unproven restore destination protected if it appears during the checkpoint', async () => {

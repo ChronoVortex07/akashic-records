@@ -63,6 +63,9 @@ export interface RawVaultAdapter extends VaultAdapter {
   removePermanent(path: string, kind: LocalEntry['kind'], verifyPlacement?: () => void): Promise<void>;
 }
 
+/** A conflicting entry was observed, as distinct from an unsuccessful read. */
+export class VaultPathConflict extends Error {}
+
 /** Prove each validated component against its parent, including non-syncable raw names. */
 export async function physicalKind(raw: {
   list(path: string): Promise<LocalDirectoryListing>;
@@ -76,7 +79,7 @@ export async function physicalKind(raw: {
     const matches = [...files, ...folders].filter((entry) => nameKey(entry) === key);
     if (!matches.length && !await raw.exists(child) && (child === path || !await raw.exists(path))) return null;
     if (matches.length !== 1 || matches[0] !== child || (child !== path && !folders.includes(child))) {
-      throw new Error(`Unverified vault path: ${child}`);
+      throw new VaultPathConflict(`Unverified vault path: ${child}`);
     }
     if (child === path) return folders.includes(child) ? 'folder' : 'file';
     parent = child;

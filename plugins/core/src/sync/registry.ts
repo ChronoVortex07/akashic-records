@@ -63,8 +63,8 @@ export interface SurvivorMove {
   rootId: string;
   from: string;
   to: string;
-  /** A reservation alone proves nothing about either occupant. */
-  phase?: 'renaming' | 'renamed' | 'restore';
+  /** A contradicted rename cannot identify a later occupant of either path. */
+  phase?: 'renaming' | 'renamed' | 'checking' | 'contradicted' | 'restore';
 }
 export interface CleanupIntent {
   id: string;
@@ -121,6 +121,8 @@ export interface Registry {
   pendingCleanups(): Promise<CleanupIntent[]>;
   /** Each cleanup has a fresh id. Later writes only advance moves and append cleared ids. */
   putCleanup(intent: CleanupIntent): Promise<void>;
+  /** Suspend the supplied verified moves until the caller has recorded any contradictions. */
+  withRenameCheck<T>(id: string, moves: readonly SurvivorMove[], check: () => Promise<T>): Promise<T>;
   completeCleanup(id: string): Promise<void>;
   claimCleanupNotice(id: string): Promise<boolean>;
   /** The host supplies the physical creation time for every ownership check. */
@@ -233,12 +235,34 @@ class IndexedDbRegistry implements Registry {
         if (saved?.phase && move.phase && (saved.phase === 'restore') !== (move.phase === 'restore')) {
           throw new Error('Conflicting survivor checkpoint');
         }
-        if (!saved?.phase || move.phase === 'renamed') moves.set(move.rootId, move);
+        // A stale 'renamed' can never override a check in progress or its negative result.
+        if (!saved?.phase || move.phase === 'contradicted' || saved.phase === 'renaming' && move.phase === 'renamed') {
+          moves.set(move.rootId, move);
+        }
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
       cleanupRecords([next]);
       return next;
     });
+  }
+
+  async withRenameCheck<T>(id: string, moves: readonly SurvivorMove[], check: () => Promise<T>): Promise<T> {
+    if (!moves.length) return check();
+    // Commit doubt before reading disk. If the process or the final write fails,
+    // neither another connection nor an old snapshot can reuse the previous proof.
+    const transition = (begin: boolean) => this.changeCleanup(id, (intent) => {
+      if (!intent) throw new Error('Cleanup is no longer pending');
+      for (const move of moves) {
+        const saved = intent.moves.find((m) => m.rootId === move.rootId);
+        if (!saved || saved.from !== move.from || saved.to !== move.to ||
+          saved.phase !== (begin ? 'renamed' : 'checking')) throw new Error('Survivor checkpoint changed');
+        saved.phase = begin ? 'checking' : move.phase === 'renamed' ? 'renamed' : 'contradicted';
+      }
+      return { ...intent };
+    });
+    await transition(true);
+    try { return await check(); }
+    finally { await transition(false); }
   }
 
   async completeCleanup(id: string): Promise<void> {
@@ -656,9 +680,17 @@ class IndexedDbRegistry implements Registry {
       transaction.abort();
       throw new Error('Invalid root registry records');
     }
-    // Bind staged uploads to the rename in the same transaction as publication.
-    const cleanupId = cleanupRecords((cleanups as MetaRecord | undefined)?.value).find((row) => row.moves.some((m) =>
-      m.phase === 'renamed' && m.rootId === updated?.rootId && m.from === from && m.to === to))?.id;
+    // Another recovery can invalidate the rename after the engine's last disk check.
+    // Check the evidence and bind staged uploads in the publication transaction.
+    let cleanupId: string | undefined;
+    for (const row of cleanupRecords((cleanups as MetaRecord | undefined)?.value)) {
+      const move = row.moves.find((m) => m.rootId === updated?.rootId && m.from === from && m.to === to);
+      if (move?.phase === 'contradicted' || move?.phase === 'checking') {
+        transaction.abort();
+        throw new Error('Unverified survivor rename');
+      }
+      if (move?.phase === 'renamed') cleanupId ??= row.id;
+    }
     const before = new Map(storedRoots.map((record) => [record.rootId, record]));
     const after = new Map(storedRoots.map((record) => {
       const path = rebasePath(record.path, from, to);
@@ -1155,7 +1187,7 @@ function cleanupRecords(value: unknown): CleanupIntent[] {
     let targets = roots;
     return row.moves.every((move) => {
       if (!isObject(move) || !isId(move.rootId) || ids.has(move.rootId) ||
-        (move.phase !== undefined && !['renaming', 'renamed', 'restore'].includes(move.phase as string)) ||
+        (move.phase !== undefined && !['renaming', 'renamed', 'checking', 'contradicted', 'restore'].includes(move.phase as string)) ||
         typeof move.from !== 'string' || typeof move.to !== 'string') return false;
       const { rootId, from, to } = move;
       assertPlacementPath(from);
@@ -1165,7 +1197,11 @@ function cleanupRecords(value: unknown): CleanupIntent[] {
         !targets.some((root) => root.kind === 'folder' && !!relativePath(from, root.path)) ||
         [...roots, ...targets].some((root) => pathKey(root.path) === pathKey(from) ||
           relativePath(to, root.path) !== null || relativePath(root.path, to) !== null)) return false;
-      if (move.phase === 'renamed') targets = targets.map((root) => cleanupTarget(root, [{ rootId, from, to, phase: 'renamed' }]));
+      // Validate later sources against the historical move, even if it has since
+      // lost authority. Only a still-verified rename rebases an actual cleanup target.
+      if (move.phase === 'renamed' || move.phase === 'checking' || move.phase === 'contradicted') {
+        targets = targets.map((root) => cleanupTarget(root, [{ rootId, from, to, phase: 'renamed' }]));
+      }
       ids.add(rootId);
       sources.push(from);
       destinations.push(to);

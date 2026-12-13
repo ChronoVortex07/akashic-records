@@ -266,6 +266,45 @@ describe('sync registry', () => {
     } finally { registry.close(); }
   });
 
+  it('a contradicted rename survives stale evidence and blocks publication across registry connections', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    const outer = { rootId: FILE_ID, from: 'Projects/Keep', to: 'Shared with me/Keep', phase: 'renamed' as const };
+    const inner = { rootId: NOTE_ID, from: `${outer.to}/Lost/Inner`, to: 'Shared with me/Inner' };
+    const roots = [...intent.roots, { ...root, rootId: INSTALL_ID.repeat(2), path: 'Projects/Keep/Lost' }];
+    const survivor = { ...root, rootId: FILE_ID, path: outer.from };
+    const contradicted = { ...outer, phase: 'contradicted' as const };
+    try {
+      await a.putRoot(survivor);
+      await a.putCleanup({ ...intent, roots, moves: [outer] });
+      const [stale] = await b.pendingCleanups();
+      const publish = () => b.rebasePaths(outer.from, outer.to, { ...survivor, path: outer.to });
+      await a.withRenameCheck(intent.id, [outer], async () => {
+        await b.putCleanup(stale!);
+        expect((await b.pendingCleanups())[0]!.moves[0]!.phase).toBe('checking');
+        await expect(b.withRenameCheck(intent.id, [outer], async () => true)).rejects.toThrow('checkpoint changed');
+        await expect(publish()).rejects.toThrow('survivor rename');
+      });
+      expect((await b.pendingCleanups())[0]!.moves).toEqual([outer]);
+      await a.putCleanup({ ...intent, roots, moves: [contradicted] });
+      await b.putCleanup({ ...stale!, cleared: [ROOT_ID] });
+      await expect(publish()).rejects.toThrow('survivor rename');
+      expect(await a.roots()).toEqual([survivor]);
+      expect((await a.pendingCleanups())[0]).toMatchObject({ moves: [contradicted], cleared: [ROOT_ID] });
+
+      // A later contradiction must still be writable after a carried move was journaled.
+      const nested = { ...intent, id: FILE_ID, roots, moves: [outer, inner] };
+      await a.putCleanup(nested);
+      await b.putCleanup({ ...nested, moves: [contradicted, inner] });
+      await a.putCleanup(nested);
+    } finally { a.close(); b.close(); }
+    const reopened = await openRegistry(INSTALL_ID, idb, scope);
+    try {
+      expect((await reopened.pendingCleanups()).map((row) => row.moves)).toEqual([[contradicted], [contradicted, inner]]);
+    } finally { reopened.close(); }
+  });
+
   it('rejects conflicting survivor checkpoints against the original moves and placements', async () => {
     const registry = await openRegistry(INSTALL_ID, new IDBFactory());
     await registry.putCleanup(intent);
