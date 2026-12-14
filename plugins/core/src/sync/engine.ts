@@ -47,7 +47,7 @@ import type { Binding, LocalNode, LocalStore } from './store';
 import { StorageReader } from './storageReader';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { TransferLane, type TransferView } from './transferLane';
-import { belowMount } from './tree';
+import { belowMount, ownedTreeNodes, removeTrackedFile } from './tree';
 
 export { fileNoticeText };
 export type {
@@ -927,8 +927,8 @@ export class SyncEngine {
       !intent.retained?.includes(root.rootId) && !intent.cleared.includes(root.rootId) &&
       intent.roots.some((r) => samePlacement(r, root, root.pendingPlacement?.intentId));
     const bindings = [...live.bindings.values()];
-    const unlocated = (readingOwn?: string) => bindings.some(({ own, root, identity }) =>
-      (!own || root.rootId !== readingOwn && !lost(root)) && identity?.currentPath() == null);
+    const unlocated = () => bindings.some(({ own, root, identity }) =>
+      (!own || !lost(root)) && identity?.currentPath() == null);
     const moves = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
     const all = [...records, ...this.records.values()];
     const placements = all.flatMap((r) =>
@@ -942,13 +942,12 @@ export class SyncEngine {
         const path = identity?.currentPath();
         // Aligned own roots already participate in the bottom-up placement
         // walk. A different actual location only grants protection.
-        if (path != null && !own) boundaries.push(path);
+        if (!own) boundaries.push(path ?? identity?.lastPath ?? root.physicalPath ?? root.path);
         if (own && path != null && path !== root.path) boundaries.push(root.path, path);
       }
       return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...this.arrivals.keys()])];
     };
-    const current = (path: string, destructive = true) => revision === this.registry.placementRevision &&
-      (!destructive || !unlocated()) && !overlaps(paths(), path);
+    const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
     return { paths: paths(), current, unlocated, records, journals, moves, changes };
   }
 
@@ -961,7 +960,7 @@ export class SyncEngine {
     return () => (!this.lifecycle.signal.aborted || emptyPlaceholder) && own?.state !== 'setting-up' && allows(path);
   }
 
-  private async placementGuard(rootId: string, operation: 'remove' | 'discover' = 'remove') {
+  private async placementGuard(rootId: string) {
     const proof = await this.placementProtection();
     const own = proof.records.find((r) => r.rootId === rootId);
     const boundaries = [...proof.moves];
@@ -970,12 +969,9 @@ export class SyncEngine {
         boundaries.push(root.path);
       }
     }
-    // Discovery in a restored root can read its own new files. It still
-    // requires every other live top, including all foreign ones, to be located.
     const allows = (path: string) => !!own &&
       samePlacement(own, this.records.get(rootId), own.pendingPlacement?.intentId) &&
-      (operation === 'remove' ? proof.current(path) : proof.current(path, false) && !proof.unlocated(rootId)) &&
-      !overlaps(boundaries, path);
+      proof.current(path) && !overlaps(boundaries, path);
     return { allows, own, changes: proof.changes };
   }
 
@@ -987,7 +983,7 @@ export class SyncEngine {
     const moved: RootRecord[] = [];
     const results = await this.queuePlacement(async () => {
       this.checkActive();
-      const { paths, records, journals, moves, unlocated } = await this.placementProtection({ id: intent.id, visible });
+      const { paths, records, journals, moves } = await this.placementProtection();
       const saved = journals.find((row) => row.id === intent.id);
       const remaining = saved?.roots.filter((root) => !saved.cleared.includes(root.rootId) && !saved.swept?.includes(root.rootId));
       if (!saved || saved.restricted || !remaining || [...tracked.keys()].some((id) => !remaining.some((r) => r.rootId === id))) {
@@ -1035,12 +1031,6 @@ export class SyncEngine {
         for (const child of children) {
           if (lost.has(child.rootId) ||
             children.some((other) => other !== child && containsPath(other.path, child.path))) continue;
-          // Keep a retry free of one-shot move reservations until a real move
-          // can be verified. A missing child can still be placed for restore.
-          if (unlocated() && await exactKind(this.adapter, child.path)) {
-            protect(child.path);
-            continue;
-          }
           const survivor = visible.get(child.rootId);
           if (saved.moves.some((move) => move.rootId === child.rootId) ||
             containedRoots(child, remaining).some((root) => !regranted(root) && !vacated.includes(root.path))) {
@@ -1052,7 +1042,7 @@ export class SyncEngine {
               !survivor && saved.reason !== 'stop' || protectedAt(child.path) || overlaps(reservations, child.path) ||
               containedRoots(child, records).some((r) => r.state === 'setting-up') ||
               child.pendingPlacement) throw new Error('Unverified survivor placement');
-            await this.moveSurvivor(child, survivor ?? child, visible, { intent: saved, parentPath: parent.path, vacated, reservations });
+            await this.moveSurvivor(child, survivor ?? child, { intent: saved, parentPath: parent.path, vacated, reservations });
             vacated.push(child.path);
             if (child.state === 'active' && survivor) moved.push(child);
           } catch (error) {
@@ -1082,8 +1072,7 @@ export class SyncEngine {
     return { protectedPaths: [...protectedPaths], results };
   }
 
-  private moveSurvivor(child: RootRecord, surviving: RootInfo | RootRecord,
-    visible: ReadonlyMap<string, RootInfo>, cleanup: CleanupRebase) {
+  private moveSurvivor(child: RootRecord, surviving: RootInfo | RootRecord, cleanup: CleanupRebase) {
     const { rootId, path: from } = child;
     const { intent } = cleanup;
     return this.withPlacementChange(from, async () => {
@@ -1136,14 +1125,14 @@ export class SyncEngine {
       if (await exactKind(this.adapter, from) !== source || await exactKind(this.adapter, to)) {
         throw new Error('Survivor placement changed');
       }
-      const proof = await this.placementProtection({ id: intent.id, visible });
+      const proof = await this.placementProtection();
       const competing = proof.journals.flatMap((row) => row.moves.flatMap((entry) => {
         if (row.id !== intent.id) return [entry.from, entry.to];
         if (entry.rootId === rootId && entry.from === from && entry.to === to) return [];
         // A nested survivor may already have moved in this same locked walk.
         return cleanup.vacated.includes(entry.from) ? [entry.to] : [entry.from, entry.to];
       }));
-      const verified = () => proof.current(from, !!source) && proof.current(to, !!source) &&
+      const verified = () => proof.current(from) && proof.current(to) &&
         !overlaps(competing, from) && !overlaps(competing, to) &&
         samePlacement(child, proof.records.find((root) => root.rootId === rootId)) &&
         !proof.records.some((root) => overlaps([root.path], to) || root.state === 'setting-up' && overlaps([root.path], from));
@@ -1223,15 +1212,13 @@ export class SyncEngine {
       if (saved.cleared.includes(child.rootId) || saved.swept?.includes(child.rootId)) skipped.push(child.path);
     }
     let stillCurrent: (path: string) => boolean = () => false;
+    let unlocated: () => boolean = () => true;
     const current = async (pruning = false) => {
       this.checkActive();
       const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }), this.registry.pendingAdoptions()]);
       const { journals, records: roots } = proof;
       stillCurrent = proof.current;
-      // A user-deleted top may still be confirmed absent while its missing
-      // survivor awaits restore. Never enter a placement or prune in that case.
-      if (proof.unlocated() && (pruning || saved.restricted || !record.path ||
-        await this.adapter.pathExists(record.path))) blocked.add(record.path);
+      unlocated = proof.unlocated;
       for (const path of proof.paths) blocked.add(path);
       const active = journals.find((row) => row.id === id);
       if (!active || active.cleared.includes(rootId) || active.swept?.includes(rootId) ||
@@ -1275,6 +1262,28 @@ export class SyncEngine {
     };
     const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
       sealed, sealTop, placeholders, stillCurrent: (path) => stillCurrent(path),
+      partial: {
+        unlocated: () => unlocated(),
+        removeFiles: async (authorize) => {
+          for (const node of ownedTreeNodes([...tracked])) {
+            if (node.kind === 'folder' || node.removalAttempted || node.removalProtected) continue;
+            const path = `${record.path}/${node.path}`;
+            const owns = await authorize(path);
+            if (!owns) continue;
+            // Producers are frozen. Use the same identity, digest and durable
+            // attempt/absence checkpoints as a permanent remote deletion. A
+            // retry cannot claim a replacement by its predecessor's path.
+            await removeTrackedFile(this.adapter, { ...node, path }, this.byteBudget, owns,
+              placeholders.has(path) ? async () => ({
+                current: owns, placeholder: { owned: owns,
+                  remove: (guard) => this.pluginDeletes.perform(path, () => this.adapter.deleteFile(path, guard), true) },
+              }) : undefined,
+              async (_, state) => this.withCleanupStore(saved, record, (store) =>
+                store.mutate({ putTreeNodes: [{ ...node, removalAttempted: state === 'attempt' || undefined,
+                  removalProtected: state === 'protect' || undefined }] })));
+          }
+        },
+      },
       ...(ownerNotes && { ownerTrash: { pending: ownerNotes, prepare: (node, path, revision, verify) =>
         this.withCleanupStore(saved, record, (store) => prepareOwnerNote(this.adapter, this.byteBudget, store,
           node, path, revision, this.runtime(rootId)?.ownerEdit(node.id), verify)) } }),
@@ -2742,7 +2751,7 @@ export class SyncEngine {
       },
       treeHost: {
         diskAdoption: async () => {
-          const { allows, own, changes } = await this.placementGuard(record.rootId, 'discover');
+          const { allows, own, changes } = await this.placementGuard(record.rootId);
           return (rel, kind) => {
             if (!own || this.lifecycle.signal.aborted || held.runtime.cleanupFrozen || this.held.get(own.rootId) !== held ||
               own.state === 'leaving' || own.state !== held.record.state) return false;

@@ -162,6 +162,39 @@ describe('sync registry', () => {
     cleared: [], noticeClaimed: false,
   };
 
+  it('keeps a sole legacy boundary until its account imports it, then removes old copies on any open', async () => {
+    const idb = new IDBFactory();
+    const legacy = await openRegistry(INSTALL_ID, idb);
+    await legacy.putRoot(root);
+    const store = await openLocalStore(root.storeName, idb);
+    await store.setBinding(binding);
+    store.close();
+    const other = await openRegistry(INSTALL_ID, idb, { ...scope, userId: FILE_ID });
+    expect(await other.foreignPlacementPaths()).toEqual([root.path]);
+    expect(await legacy.roots()).toEqual([root]);
+    const own = await openRegistry(INSTALL_ID, idb, scope);
+    expect(await own.roots()).toEqual([root]);
+    expect(await legacy.roots()).toEqual([]);
+    await own.putRoot({ ...root, path: 'Moved' });
+    own.close();
+    await putRawRoot(idb, root);
+    const reopened = await openRegistry(INSTALL_ID, idb);
+    expect(await reopened.roots()).toEqual([]);
+    expect(await other.foreignPlacementPaths()).toEqual(['Moved']);
+    reopened.close(); other.close(); legacy.close();
+  });
+
+  it('binds a top with an old null location from its persisted placement on startup', async () => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb);
+    await putRawRoot(idb, { ...root, physicalPath: null });
+    const vault = new MemoryVault({ 'Projects/Note.md': 'text' });
+    const { bindings } = await registry.vaultPlacements(vault);
+    expect([...bindings.values()][0]?.identity?.currentPath()).toBe('Projects');
+    expect(await registry.roots()).toEqual([root]);
+    registry.close();
+  });
+
   it('reserves old paths across unopened scopes and normalizes the stored root itself', async () => {
     const idb = new IDBFactory();
     const registry = await openRegistry(INSTALL_ID, idb, scope);

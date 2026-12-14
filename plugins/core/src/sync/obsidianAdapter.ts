@@ -2,7 +2,7 @@ import { nameKey, validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
 import { indexedIdentity, physicalKind, removalSegments, removeAfterCheckpoint, type LocalChange, type LocalDirectoryListing, type LocalEntry,
-  type RawVaultAdapter, type RemovalGuard } from './adapter';
+  type PlacementCreated, type RawVaultAdapter, type RemovalGuard } from './adapter';
 
 function checkedSegments(path: string): string[] {
   if (path === '' || path.startsWith('/') || path.endsWith('/')) {
@@ -17,6 +17,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
   private readonly revisions = new Map<string, number>();
   private readonly writing = new Map<string, number>();
   private readonly created = new WeakSet<TFolder>();
+  private readonly creations = new Set<PlacementCreated>();
   private readonly removals = new WeakMap<TAbstractFile, { path: string; done: Promise<void> }>();
   private readonly deleteReceipts = new WeakMap<TAbstractFile, { path: string; late: boolean }>();
 
@@ -29,6 +30,16 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     const entry = vault.getAbstractFileByPath(path);
     if (entry?.path !== path || !(kind === 'folder' ? entry instanceof TFolder : entry instanceof TFile)) return null;
     return indexedIdentity(entry, (current) => vault.getAbstractFileByPath(current));
+  }
+
+  onPlacementCreated(listener: PlacementCreated): () => void {
+    this.creations.add(listener);
+    return () => this.creations.delete(listener);
+  }
+
+  private createdEntry(path: string, entry: TFolder | TFile): void {
+    const identity = indexedIdentity(entry, (current) => this.app.vault.getAbstractFileByPath(current));
+    for (const notify of this.creations) notify(path, entry instanceof TFolder ? 'folder' : 'file', identity);
   }
 
   fileRevision(path: string): number | null {
@@ -115,7 +126,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.write([path], () => this.app.vault.create(path, text));
+    await this.createFile(path, () => this.app.vault.create(path, text));
   }
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
@@ -130,7 +141,11 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
     if (existing !== null) throw new Error(`Expected a file at vault path: ${path}`);
     await this.ensureParentFolders(path);
-    await this.write([path], () => this.app.vault.createBinary(path, buffer));
+    await this.createFile(path, () => this.app.vault.createBinary(path, buffer));
+  }
+
+  private createFile(path: string, create: () => Promise<TFile>): Promise<void> {
+    return this.write([path], async () => this.createdEntry(path, await create()));
   }
 
   async createTextFile(path: string, text: string): Promise<boolean> {
@@ -148,7 +163,7 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     }
     await this.ensureParentFolders(path);
     try {
-      await this.write([path], create);
+      await this.createFile(path, create);
       return true;
     } catch (error) {
       if (await this.app.vault.adapter.exists(path)) return false;
@@ -309,7 +324,9 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
     if (parent !== '') await this.createFolder(parent);
     const target = parent === '' ? name : `${parent}/${name}`;
     try {
-      this.created.add(await this.app.vault.createFolder(target));
+      const created = await this.app.vault.createFolder(target);
+      this.created.add(created);
+      this.createdEntry(target, created);
       return true;
     } catch (error) {
       if (this.app.vault.getAbstractFileByPath(target) !== null || await this.app.vault.adapter.exists(target)) {

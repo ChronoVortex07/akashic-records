@@ -30,6 +30,7 @@ const READ_MIGRATION_STATE = Symbol('readMigrationState');
 const WRITE_MIGRATION_STATE = Symbol('writeMigrationState');
 const BINDING_PATHS_MIGRATED = 'bindingPathsMigrated';
 const VAULT_RESERVATIONS_MIGRATED = 'vaultReservationsMigrated';
+const UNSCOPED_IMPORTED = 'unscopedImported';
 
 export type RootState = 'active' | 'setting-up' | 'leaving';
 export type DownloadMode = 'available-offline' | 'notes-downloaded';
@@ -51,10 +52,12 @@ export interface RootRecord {
   leadRootId?: string | null;
   storeName: string;
   path: string;
-  /** Current vault location when different from the account placement.
-   * Null means a bound object was detached. Reusing its name cannot
-   * resurrect its identity, even on restart. Never a sweep target. */
+  /** Last verified address when different from the account placement.
+   * Older builds wrote null on detachment. Never a sweep target. */
   physicalPath?: string | null;
+  /** A different folder was observed occupying the detached top's name.
+   * Its creation time can veto a cold binding, never prove a location. */
+  rejectedFolderCtime?: number;
   state: RootState;
   mount?: { parentRootId: string; mountNodeId: string };
   /** Task 7 adopts the parent's durable subtree before this runtime may start. */
@@ -150,7 +153,8 @@ export interface VaultPlacement {
   own: boolean;
   root: RootRecord;
   identity: PlacementIdentity | null;
-  /** Only a new installation may bind to a top created after startup. */
+  replacement?: PlacementIdentity;
+  /** Only a new installation may bind from an ordinary vault create event. */
   awaitingCreation?: boolean;
 }
 
@@ -163,6 +167,13 @@ type RegistrationListener = (key: string, root: RootRecord, own: boolean) => voi
 
 function placementKey(database: string, root: RootRecord) {
   return JSON.stringify([database, root.rootId, root.storeName, root.kind]);
+}
+
+export function replacementAt(binding: VaultPlacement, adapter: RawVaultAdapter): PlacementIdentity | null {
+  const { identity, root, replacement } = binding;
+  if (root.kind !== 'folder' || !identity || identity.currentPath() !== null ||
+    replacement?.currentPath() === identity.lastPath) return null;
+  return adapter.placementIdentity(identity.lastPath, 'folder');
 }
 
 export interface Registry {
@@ -306,6 +317,15 @@ class IndexedDbRegistry implements Registry {
     const bindings = new Map<string, VaultPlacement>();
     const foreignReservations: string[] = [];
     const scoped = new Set<string>();
+    // Never await a physical stat inside an IndexedDB transaction. A same-name
+    // occupant seen while the old handle is dead is known to be a replacement.
+    const replacements = new Map<string, { identity: PlacementIdentity; ctime?: number }>();
+    if (adapter && previous) for (const [key, prior] of previous.bindings) {
+      const identity = replacementAt(prior, adapter);
+      if (!identity) continue;
+      const ctime = await adapter.folderCreatedAt?.(identity.lastPath).catch(() => null);
+      replacements.set(key, { identity, ctime: ctime ?? undefined });
+    }
     const databases = new Set((await this.factory.databases()).flatMap(({ name }) =>
       name?.startsWith(vault + ':') ? [name] : []));
     if (this.database.name !== vault) databases.add(this.database.name);
@@ -323,34 +343,30 @@ class IndexedDbRegistry implements Registry {
         const cleanups = cleanupRecords((journals as MetaRecord | undefined)?.value);
         const foreignTops: string[] = [];
         for (const root of rows) {
-          // importUnscoped leaves the pre-account row behind for the same local store.
+          // A crash between scoped import and retiring the old copy can leave both rows.
           const installation = JSON.stringify([root.rootId, root.storeName]);
-          if (name === vault && !own && scoped.has(installation)) continue;
+          if (name === vault && scoped.has(installation)) continue;
           if (name !== vault) scoped.add(installation);
           const key = placementKey(name, root);
-          const path = root.physicalPath === undefined ? root.path : root.physicalPath;
+          const path = root.physicalPath ?? root.path;
           const prior = previous?.bindings.get(key);
           const awaitingCreation = prior?.awaitingCreation === true && !prior.identity;
-          const missing = prior && !prior.identity && !awaitingCreation;
-          const identity = path === null || missing ? null : prior?.identity ?? (path === '' && root.kind === 'folder'
-            ? { currentPath: () => '' } : adapter?.placementIdentity(path, root.kind) ?? null);
-          // Startup can recreate an absent folder for sync. That new object
-          // cannot prove the missing original was not carried into a lost root.
-          if (missing && path !== null && adapter?.loadedKind(path) === root.kind) {
-            root.physicalPath = null;
-            roots.put(root);
-          }
-          const current = identity?.currentPath();
-          if (current !== undefined && current !== path) {
-            // A sealed lost top was deliberately removed. Keep the journal's
-            // original placement intact until retirement.
-            const sealed = current === null && cleanups.some((row) => row.sealed?.includes(root.rootId) &&
-              row.roots.some((saved) => samePlacement(saved, root)) && !row.cleared.includes(root.rootId));
+          // Bind once at startup, including a previously detached installation.
+          // Within the session only an explicit creation may replace the handle.
+          const identity = prior && !awaitingCreation ? prior.identity : path === '' && root.kind === 'folder'
+            ? { currentPath: () => '', lastPath: '' } : adapter?.placementIdentity(path, root.kind) ?? null;
+          const live = identity?.currentPath();
+          const current = live ?? identity?.lastPath ?? path;
+          const observed = replacements.get(key);
+          const rejected = prior && live != null ? undefined : observed?.ctime ?? root.rejectedFolderCtime;
+          if (adapter && (current !== path || root.physicalPath === null || root.rejectedFolderCtime !== rejected)) {
             if (current === root.path) delete root.physicalPath;
             else root.physicalPath = current;
-            if (!sealed) roots.put(root);
+            if (rejected === undefined) delete root.rejectedFolderCtime;
+            else root.rejectedFolderCtime = rejected;
+            roots.put(root);
           }
-          bindings.set(key, { own, root, identity, awaitingCreation });
+          bindings.set(key, { own, root, identity, awaitingCreation, replacement: observed?.identity ?? prior?.replacement });
           if (!own) {
             foreignTops.push(root.path);
             if (root.pendingPlacement) foreignReservations.push(root.pendingPlacement.path);
@@ -368,6 +384,12 @@ class IndexedDbRegistry implements Registry {
         if (!own && source !== this.vaultDatabase) source.close();
       }
     }
+    if (adapter) for (const [key, binding] of bindings) {
+      const { root, identity } = binding;
+      if (previous?.bindings.has(key) || !identity || root.rejectedFolderCtime === undefined) continue;
+      const ctime = await adapter.folderCreatedAt?.(identity.lastPath).catch(() => null);
+      if (ctime == null || ctime === root.rejectedFolderCtime) binding.identity = null;
+    }
     return { bindings, foreignReservations };
   }
 
@@ -375,7 +397,7 @@ class IndexedDbRegistry implements Registry {
     const { bindings, foreignReservations } = await this.vaultPlacements();
     const paths = new Set(foreignReservations);
     for (const { own, root } of bindings.values()) {
-      if (!own) paths.add(root.physicalPath === null ? '' : root.physicalPath ?? root.path);
+      if (!own) paths.add(root.physicalPath ?? root.path);
     }
     return [...paths];
   }
@@ -1169,7 +1191,10 @@ export async function openRegistry(
     // Include unopened scopes: signing into B first must still protect A's bytes.
     await migrateVaultReservations(vaultDatabase, name, idb, adapter);
     if (scope !== undefined) database = await openDatabase(`${name}:${accountScopeKey(scope)}`, idb);
-    if (scope !== undefined) await importUnscoped(database, name, idb, scope);
+    if (await reconcileUnscoped(database, vaultDatabase, idb, scope)) {
+      const state = states.get(idb)?.get(name);
+      if (state) state.revision++;
+    }
     return new IndexedDbRegistry(database, vaultDatabase, scope, adapter, idb);
   } catch (error) { database.close(); vaultDatabase.close(); throw error; }
 }
@@ -1242,29 +1267,58 @@ async function migrateVaultReservations(
   await transactionDone(complete);
 }
 
-/** Unowned pre-scope metadata is never used as an account cursor or preference.
- * Adopt only roots whose persisted binding proves both service and account. */
-async function importUnscoped(database: IDBDatabase, name: string, idb: IDBFactory, scope: AccountScope): Promise<void> {
-  const marker = 'unscopedImported';
-  const check = database.transaction(META, 'readonly');
-  const imported = await requestResult(check.objectStore(META).get(marker));
-  await transactionDone(check);
-  if (imported !== undefined) return;
-  const source = await openDatabase(name, idb);
-  try {
-    const read = source.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readonly');
-    const [roots, items, modes, meta] = await Promise.all([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META]
+/** Earlier imports left their source rows in the vault registry. Resolve these
+ * even when a different account opens first, after migrating local reservations. */
+async function reconcileUnscoped(database: IDBDatabase, vault: IDBDatabase, idb: IDBFactory,
+  scope?: AccountScope): Promise<boolean> {
+  const read = vault.transaction(ROOTS, 'readonly');
+  const roots = await requestResult(read.objectStore(ROOTS).getAll());
+  await transactionDone(read);
+  if (!Array.isArray(roots) || !roots.every(isRootRecord)) throw new Error('Invalid legacy root records');
+  const imported = new Set<string>();
+  const copies = new Set<RootRecord>();
+  const databases = new Set(roots.length ? (await idb.databases()).map(({ name }) => name) : [database.name]);
+  for (const name of databases) {
+    if (!name?.startsWith(vault.name + ':')) continue;
+    const source = name === database.name ? database : await openDatabase(name, idb);
+    try {
+      const check = source.transaction([ROOTS, META], 'readonly');
+      const [marker, rows] = await Promise.all([requestResult(check.objectStore(META).get(UNSCOPED_IMPORTED)),
+        roots.length ? requestResult(check.objectStore(ROOTS).getAll()) : []]);
+      await transactionDone(check);
+      if (marker !== undefined) imported.add(name);
+      if (!Array.isArray(rows) || !rows.every(isRootRecord)) throw new Error('Invalid scoped root records');
+      for (const root of roots) {
+        if (rows.some((row) => row.rootId === root.rootId && row.storeName === root.storeName)) copies.add(root);
+      }
+    } finally { if (source !== database) source.close(); }
+  }
+  const owned: RootRecord[] = [];
+  for (const record of roots) {
+    if (copies.has(record)) continue;
+    let binding: Binding | null = null;
+    // Retirement deletes the store. Never recreate it just to look for its owner.
+    if (databases.has(record.storeName)) {
+      const store = await openLocalStore(record.storeName, idb);
+      try { binding = await store.getBinding() ?? await store.getPendingBinding(); }
+      finally { store.close(); }
+    }
+    if (!binding) {
+      // A committed installation needs its store. Some older opens recreated
+      // an empty database after retirement. Provisional rows can lack a binding.
+      if (imported.size && record.state !== 'setting-up') copies.add(record);
+      continue;
+    }
+    if (binding.vaultId !== record.rootId) continue;
+    const owner = vault.name + ':' + accountScopeKey(binding);
+    if (imported.has(owner)) copies.add(record); // Imported once, then retired.
+    else if (scope && owner === database.name) owned.push(record);
+  }
+  if (scope && !imported.has(database.name)) {
+    const read = vault.transaction([LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readonly');
+    const [items, modes, meta] = await Promise.all([LOCAL_ITEMS, DOWNLOAD_MODES, META]
       .map((store) => requestResult(read.objectStore(store).getAll())));
     await transactionDone(read);
-    const owned: RootRecord[] = [];
-    for (const record of roots as RootRecord[]) {
-      const store = await openLocalStore(record.storeName, idb);
-      try {
-        const binding = await store.getBinding() ?? await store.getPendingBinding();
-        if (binding !== null && binding.userId === scope.userId &&
-          serviceIdentity(binding.serviceUrl) === serviceIdentity(scope.serviceUrl)) owned.push(record);
-      } finally { store.close(); }
-    }
     const ids = new Set(owned.map(({ rootId }) => rootId));
     const write = database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readwrite');
     for (const root of owned) write.objectStore(ROOTS).put(root);
@@ -1274,9 +1328,24 @@ async function importUnscoped(database: IDBDatabase, name: string, idb: IDBFacto
     if (deferred !== undefined) write.objectStore(META).put({ ...deferred,
       value: (deferred.value as DeferredVaultChange[]).filter(({ change }) => owned.some(({ path, kind }) =>
         kind === 'file' ? pathKey(path) === pathKey(change.path) : relativePath(change.path, path) !== null)) });
-    write.objectStore(META).put({ key: marker, value: true });
+    write.objectStore(META).put({ key: UNSCOPED_IMPORTED, value: true });
     await transactionDone(write);
-  } finally { source.close(); }
+    for (const root of owned) copies.add(root);
+  }
+  if (!copies.size) return false;
+  // Commit the scoped installation first. Recheck the original row under the
+  // write lock so an interrupted import can safely retry on the next open.
+  const retire = vault.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES], 'readwrite');
+  const legacy = retire.objectStore(ROOTS);
+  for (const root of copies) {
+    const current = await requestResult(legacy.get(root.rootId));
+    if (!isRootRecord(current) || !samePlacement(root, current, root.pendingPlacement?.intentId)) continue;
+    legacy.delete(root.rootId);
+    deleteByRoot(retire.objectStore(LOCAL_ITEMS), root.rootId);
+    deleteByRoot(retire.objectStore(DOWNLOAD_MODES), root.rootId);
+  }
+  await transactionDone(retire);
+  return true;
 }
 
 export async function migrateLegacyBinding(
@@ -1469,8 +1538,11 @@ function localPathsValue(value: unknown): string[] {
 function withLocation(record: RootRecord, previous?: RootRecord): RootRecord {
   const next = { ...record };
   delete next.physicalPath;
-  if (previous?.storeName === record.storeName && previous.kind === record.kind &&
-    previous.physicalPath !== undefined && previous.physicalPath !== next.path) next.physicalPath = previous.physicalPath;
+  delete next.rejectedFolderCtime;
+  if (previous?.storeName === record.storeName && previous.kind === record.kind) {
+    if (previous.physicalPath !== undefined && previous.physicalPath !== next.path) next.physicalPath = previous.physicalPath;
+    if (previous.rejectedFolderCtime !== undefined) next.rejectedFolderCtime = previous.rejectedFolderCtime;
+  }
   return next;
 }
 
@@ -1516,6 +1588,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isRootRecord(value: unknown): value is RootRecord {
   return isObject(value) && isId(value.rootId) && typeof value.name === 'string' &&
     (value.physicalPath == null || typeof value.physicalPath === 'string') &&
+    (value.rejectedFolderCtime === undefined || typeof value.rejectedFolderCtime === 'number') &&
     (value.leadRootId == null || isId(value.leadRootId)) &&
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&

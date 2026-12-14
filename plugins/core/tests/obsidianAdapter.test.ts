@@ -56,6 +56,23 @@ function deletionFixture() {
 }
 
 describe('ObsidianVaultAdapter', () => {
+  it.each(['production', 'memory'])('reports exact objects from successful plugin creation only (%s)', async (kind) => {
+    const { adapter } = makeAdapter();
+    const raw = kind === 'production' ? adapter : new MemoryVault();
+    const created = vi.fn<import('../src/sync/adapter').PlacementCreated>();
+    const off = raw.onPlacementCreated(created);
+    expect(await raw.createFolderExclusive('Restored')).toBe(true);
+    expect(await raw.createFolderExclusive('Restored')).toBe(false);
+    expect(await raw.createTextFile('Restored/Note.md', 'text')).toBe(true);
+    await raw.writeText('Restored/Note.md', 'modified');
+    off();
+    await raw.rename('Restored', 'Moved');
+    await raw.createFolderExclusive('Restored');
+    expect(created.mock.calls.map(([path, kind, identity]) => [path, kind, identity.currentPath()])).toEqual([
+      ['Restored', 'folder', 'Moved'], ['Restored/Note.md', 'file', 'Moved/Note.md'],
+    ]);
+  });
+
   it.each(['production', 'memory'])('follows only the original vault object through ancestor renames (%s)', async (kind) => {
     const { adapter, vault } = makeAdapter();
     const raw = kind === 'production' ? adapter : new MemoryVault();

@@ -1,6 +1,6 @@
 import { containsPath } from './accessCleanup';
 import type { LocalChange, RawVaultAdapter } from './adapter';
-import type { Registry, RootRecord, VaultPlacements } from './registry';
+import { replacementAt, type Registry, type RootRecord, type VaultPlacements } from './registry';
 
 /** One engine lifetime. A fresh engine binds from disk before recovering
  * cleanups. During this lifetime even a dead handle takes precedence over
@@ -8,6 +8,7 @@ import type { Registry, RootRecord, VaultPlacements } from './registry';
 export class LivePlacements {
   private snapshot: VaultPlacements = { bindings: new Map(), foreignReservations: [] };
   private revision = -1;
+  private generation = 0;
   private saving?: Promise<void>;
   private unregister?: () => void;
 
@@ -20,7 +21,19 @@ export class LivePlacements {
       const identity = this.adapter.placementIdentity(root.path, root.kind);
       this.snapshot.bindings.set(key, { root, own, identity, awaitingCreation: !identity });
     });
+    const offCreated = this.adapter.onPlacementCreated((path, kind, identity) => {
+      // The plugin created a missing top during startup, Move back or survivor
+      // restore. Never displace a live object that is already somewhere else.
+      for (const binding of this.snapshot.bindings.values()) {
+        if (!binding.own || binding.root.kind !== kind || binding.root.path !== path ||
+          binding.identity?.currentPath() != null) continue;
+        binding.identity = identity;
+        delete binding.replacement;
+        this.generation++;
+      }
+    });
     this.signal.addEventListener('abort', this.unregister, { once: true });
+    this.signal.addEventListener('abort', offCreated, { once: true });
   }
 
   /** An installation can have committed its row before its first local binding. */
@@ -36,33 +49,43 @@ export class LivePlacements {
   created(change: LocalChange): void {
     for (const binding of this.snapshot.bindings.values()) {
       const { root } = binding;
-      if (binding.awaitingCreation && !binding.identity && root.physicalPath !== null &&
+      if (binding.awaitingCreation && !binding.identity &&
         root.kind === change.kind && (root.physicalPath ?? root.path) === change.path) {
         binding.identity = this.adapter.placementIdentity(change.path, change.kind);
+        this.generation++;
       }
     }
   }
 
   private changed(): boolean {
-    if (this.revision !== this.registry.placementRevision) return true;
-    for (const { root, identity } of this.snapshot.bindings.values()) {
-      if (root.physicalPath === null) continue;
+    // Sample every object even when a save is already running. A subsequent
+    // delete may leave this callback as the last observation of a move.
+    let changed = this.revision !== this.registry.placementRevision;
+    for (const binding of this.snapshot.bindings.values()) {
+      const { root, identity, awaitingCreation } = binding;
       const path = root.physicalPath ?? root.path;
-      if (!identity && this.adapter.placementIdentity(path, root.kind)) return true;
-      if (identity && identity.currentPath() !== path) return true;
+      if (!identity) {
+        if (awaitingCreation && this.adapter.placementIdentity(path, root.kind)) changed = true;
+        continue;
+      }
+      const current = identity.currentPath();
+      if (identity.lastPath !== path || (current === null ? replacementAt(binding, this.adapter) : root.rejectedFolderCtime !== undefined)) {
+        changed = true;
+      }
     }
-    return false;
+    return changed;
   }
 
   /** Coalesce synchronous descendant echoes. Re-sample after the commit in
    * case another physical move or registration happened during the write. */
   async refresh(): Promise<VaultPlacements> {
     this.listen();
-    while (this.saving || this.changed()) {
+    while (this.changed() || this.saving) {
       if (!this.saving) {
         const revision = this.registry.placementRevision;
+        const generation = this.generation;
         this.saving = this.registry.vaultPlacements(this.adapter, this.snapshot).then((snapshot) => {
-          if (revision !== this.registry.placementRevision) return;
+          if (revision !== this.registry.placementRevision || generation !== this.generation) return;
           this.snapshot = snapshot;
           this.revision = revision;
         }).finally(() => { this.saving = undefined; });
@@ -77,10 +100,7 @@ export class LivePlacements {
     for (const { own, identity, root } of this.snapshot.bindings.values()) {
       const current = identity?.currentPath();
       if (!own) {
-        // No live change can be admitted with an unknown foreign location.
-        // Keep existing tracked files visible to their runtime, or an
-        // unrelated missing folder would simulate a vault-wide deletion.
-        if (current == null && !candidate || containsPath(current ?? root.physicalPath ?? root.path, path)) return true;
+        if (containsPath(current ?? identity?.lastPath ?? root.physicalPath ?? root.path, path)) return true;
       } else if (candidate && candidate.rootId !== root.rootId && current != null && current !== root.path &&
         !(root.mount?.parentRootId === candidate.rootId && path === current) &&
         containsPath(candidate.path, current) && containsPath(current, path)) {

@@ -52,6 +52,12 @@ export interface SweepInput {
   current: () => Promise<RootRecord | null>;
   /** Synchronous veto for changes during adapter verification. */
   stillCurrent?: (path: string) => boolean;
+  /** With an unresolved top, use the frozen tree's one-shot removal proofs
+   * for files. The ordinary walk can still prune physically empty folders. */
+  partial?: {
+    unlocated(): boolean;
+    removeFiles(authorize: (path: string) => Promise<(() => boolean) | null>): Promise<void>;
+  };
   protectedPaths: readonly string[];
   /** Never enter a returned source. Its absence still permits removing an empty parent. */
   vacated?: readonly string[];
@@ -134,11 +140,17 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     invalid = true;
     return false;
   };
+  // Restricted fallback and owner trash already operate on tracked items only.
+  const wholeFolder = !fallback && record.kind === 'folder' && !input.ownerTrash;
+  let partial = false;
   const remove = async (path: string, kind: RootRecord['kind'], revision?: number) => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (!await verify() || overlaps(protectedPaths, path)) return;
     if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
-    const check = () => input.stillCurrent?.(path) !== false &&
+    // The unrestricted walk can lose its authority during adapter verification.
+    const allowed = () => kind === 'folder' || !wholeFolder || !input.partial?.unlocated();
+    if (!allowed()) return;
+    const check = () => allowed() && input.stillCurrent?.(path) !== false &&
       (revision === undefined || adapter.fileRevision(path) === revision);
     const stillOwned = async () => await verify() && !overlaps(protectedPaths, path) && check();
     const trash = kind === 'file' && input.ownerTrash;
@@ -227,7 +239,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
         }
         seen.add(key);
       }
-      for (const file of files) await walk(file, 'file');
+      if (!partial) for (const file of files) await walk(file, 'file');
       for (const folder of folders) await walk(folder, 'folder');
     }
     if (!invalid) await remove(path, kind);
@@ -280,7 +292,18 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     const kind = await exactKind(adapter, top);
     if (kind && kind !== record.kind) throw new Error('Unexpected placement kind');
     if (!kind && !overlaps(protectedPaths, top) && await verify()) await input.sealTop?.();
-    if (kind && await verify()) await walk(top, kind);
+    if (kind && await verify()) {
+      if (wholeFolder && input.partial?.unlocated()) {
+        partial = true;
+        await input.partial.removeFiles(async (path) => {
+          if (!path.startsWith(`${top}/`) || vacated(path) || overlaps(protectedPaths, path)) return null;
+          if (await exactKind(adapter, path) === 'folder' || !await verify()) return null;
+          const check = () => !input.signal?.aborted && !overlaps(protectedPaths, path) && input.stillCurrent?.(path) !== false;
+          return check() ? check : null;
+        });
+      }
+      await walk(top, kind);
+    }
     gone = !invalid && await exactKind(adapter, top) === null && await verify() && !overlaps(protectedPaths, top);
   }
   if (keptLocal && !gone && !invalid && !deferred && await verify() && !overlaps(protectedPaths, top)) {

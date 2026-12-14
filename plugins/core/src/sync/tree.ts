@@ -2589,7 +2589,7 @@ async function removalDigest(adapter: VaultAdapter, path: string, size: number, 
   } finally { release(); }
 }
 
-async function removeTrackedFile(
+export async function removeTrackedFile(
   adapter: VaultAdapter, file: LocalNode, budget: ByteBudget, owns: (node: LocalNode) => boolean,
   prepare?: PrepareRemoval, checkpoint?: RemovalCheckpoint,
 ): Promise<void> {

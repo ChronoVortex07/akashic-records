@@ -3,6 +3,7 @@ import {
   type LocalChange,
   type LocalDirectoryListing,
   type LocalEntry,
+  type PlacementCreated,
   type RawVaultAdapter,
   type RemovalGuard,
   removalSegments,
@@ -40,6 +41,7 @@ export class MemoryVault implements RawVaultAdapter {
   private nextMtime = 1;
   private nextCtime = 1;
   private readonly created = new WeakSet<StoredEntry>();
+  private readonly creations = new Set<PlacementCreated>();
   private readonly revisions = new Map<string, number>();
 
   fileRevision(path: string): number { return this.revisions.get(path) ?? 0; }
@@ -47,6 +49,18 @@ export class MemoryVault implements RawVaultAdapter {
   placementIdentity(path: string, kind: LocalEntry['kind']) {
     const entry = this.entries.get(path);
     return entry?.kind === kind && entry.path === path ? indexedIdentity(entry, (current) => this.entries.get(current)) : null;
+  }
+
+  onPlacementCreated(listener: PlacementCreated): () => void {
+    this.creations.add(listener);
+    return () => this.creations.delete(listener);
+  }
+
+  private createdEntry(path: string, emit = true): void {
+    const entry = this.entries.get(path)!;
+    if (emit) this.emit({ type: 'create', path, kind: entry.kind });
+    const identity = indexedIdentity(entry, (current) => this.entries.get(current));
+    for (const notify of this.creations) notify(path, entry.kind, identity);
   }
 
   private changed(path: string): void {
@@ -159,6 +173,7 @@ export class MemoryVault implements RawVaultAdapter {
       size: byteLength(text),
       text,
     }));
+    if (!existing) this.createdEntry(path, false);
   }
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
@@ -175,7 +190,8 @@ export class MemoryVault implements RawVaultAdapter {
       size: copy.byteLength,
       binary: copy,
     }));
-    this.emit({ type: existing === undefined ? 'create' : 'modify', path, kind: 'file' });
+    if (existing) this.emit({ type: 'modify', path, kind: 'file' });
+    else this.createdEntry(path);
   }
 
   async createEmptyFile(path: string): Promise<boolean> {
@@ -191,7 +207,7 @@ export class MemoryVault implements RawVaultAdapter {
       size: 0,
       binary: new Uint8Array(),
     });
-    this.emit({ type: 'create', path, kind: 'file' });
+    this.createdEntry(path);
     return true;
   }
 
@@ -200,7 +216,7 @@ export class MemoryVault implements RawVaultAdapter {
     if (this.entries.has(path) || this.hiddenEntries.has(path)) return false;
     this.addParents(path);
     this.entries.set(path, { path, kind: 'file', mtime: this.nextMtime++, size: byteLength(text), text });
-    this.emit({ type: 'create', path, kind: 'file' });
+    this.createdEntry(path);
     return true;
   }
 
@@ -289,7 +305,7 @@ export class MemoryVault implements RawVaultAdapter {
     if (this.entries.has(path) || this.hiddenEntries.has(path)) return false;
     this.addParents(`${path}/child`);
     this.created.add(this.entries.get(path)!);
-    this.emit({ type: 'create', path, kind: 'folder' });
+    this.createdEntry(path);
     return true;
   }
 
