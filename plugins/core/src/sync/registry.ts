@@ -22,6 +22,7 @@ const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const ADOPTIONS = 'adoptions';
 const CLEANUPS = 'cleanups';
 const CREATED_FOLDERS = 'createdFolders';
+const MOVED_PLACEMENTS = 'movedPlacements';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
 const BACKUP_FOLDER = 'Akashic Records backups';
@@ -145,6 +146,8 @@ export type CancelUnusedSeal = () => Promise<void>;
 export interface Registry {
   readonly placementRevision: number;
   foreignPlacementPaths(): Promise<string[]>;
+  /** A vault rename can carry only another scope's placements. */
+  protectForeignRename(from: string, to: string): Promise<void>;
   setLeavePending(rootId: string, pending: boolean): Promise<void>;
   leavePending(rootId: string): Promise<boolean>;
   pendingCleanups(): Promise<CleanupIntent[]>;
@@ -260,11 +263,23 @@ class IndexedDbRegistry implements Registry {
   /** Query the authoritative rows, including unopened scopes. A copied list
    * in the vault DB could lag a committed placement after a crash. */
   async foreignPlacementPaths(): Promise<string[]> {
+    const paths = new Set<string>();
+    for (const addresses of (await this.placementBoundaries()).values()) {
+      for (const path of addresses) paths.add(path);
+    }
+    return [...paths];
+  }
+
+  /** A move seen under another account is only evidence for protection. Keep
+   * it tied to the live binding or move journal, even across account switches. */
+  private async placementBoundaries(): Promise<Map<string, Set<string>>> {
     if (!this.factory) throw new Error('Missing vault registry');
     const vault = this.vaultDatabase.name;
-    const paths = new Set<string>();
+    const moved = movedPlacements(await this.readMeta(MOVED_PLACEMENTS, this.vaultDatabase));
+    const boundaries = new Map<string, Set<string>>();
     for (const { name } of await this.factory.databases()) {
-      if (!name || name === this.database.name || name !== vault && !name.startsWith(vault + ':')) continue;
+      const own = name === this.database.name;
+      if (!name || own && !moved.size || name !== vault && !name.startsWith(vault + ':')) continue;
       const source = await openDatabase(name, this.factory);
       try {
         const tx = source.transaction([ROOTS, META], 'readonly');
@@ -277,21 +292,57 @@ class IndexedDbRegistry implements Registry {
         if (!Array.isArray(rows) || !rows.every(isRootRecord)) throw new Error('Invalid vault placements');
         // importUnscoped leaves original rows behind. Only the very same
         // local store in our scope can account for such a duplicate.
-        const imported = name === vault && rows.length ? await this.roots() : [];
-        const addresses: string[] = [];
+        const imported = !own && name === vault && rows.length ? await this.roots() : [];
+        const deferredChanges = ((deferred as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
+        const changes = deferredChanges.map(({ change }) => change);
+        const protect = (key: string, paths: string[]) => {
+          const addresses = new Set(moved.get(key));
+          if (!own) for (const path of paths) addresses.add(path);
+          if (!addresses.size) return;
+          for (const path of placementRenames([...addresses], changes)) addresses.add(path);
+          boundaries.set(key, addresses);
+        };
         for (const root of rows) {
-          if (imported.some((own) => own.storeName === root.storeName && own.rootId === root.rootId)) continue;
-          addresses.push(root.path);
-          if (root.pendingPlacement) addresses.push(root.pendingPlacement.path);
+          const duplicate = imported.some((r) => r.storeName === root.storeName && r.rootId === root.rootId);
+          const addresses = duplicate ? [] : [root.path];
+          if (!duplicate && root.pendingPlacement) addresses.push(root.pendingPlacement.path);
+          protect(JSON.stringify([name, root.rootId, root.storeName]), addresses);
         }
         for (const journal of cleanupRecords((journals as MetaRecord | undefined)?.value)) {
-          for (const move of journal.moves) addresses.push(move.from, move.to);
+          protect(JSON.stringify([name, journal.id]), journal.moves.flatMap((move) => [move.from, move.to]));
         }
-        const changes = ((deferred as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
-        for (const path of [...addresses, ...placementRenames(addresses, changes.map(({ change }) => change))]) paths.add(path);
       } finally { source.close(); }
     }
-    return [...paths];
+    return boundaries;
+  }
+
+  protectForeignRename(from: string, to: string): Promise<void> {
+    return this.queueBoundary(() => this.protectMovedPlacements(from, to));
+  }
+
+  /** Stage exact descendant addresses before publishing the scoped rebase.
+   * Retain both ends on interruption, without rewriting another account's
+   * placement, creating a publication or giving a cleanup a new target. */
+  private async protectMovedPlacements(from: string, to: string, vacated: readonly string[] = []): Promise<void> {
+    if (!from || !to || from === to) return;
+    const additions = new Map<string, string[]>();
+    for (const [key, paths] of await this.placementBoundaries()) {
+      const destinations: string[] = [];
+      for (const path of paths) {
+        const rel = relativePath(path, from);
+        if (rel !== null && !vacated.some((source) => containsPath(source, path))) destinations.push(joinPath(to, rel));
+      }
+      if (destinations.length) additions.set(key, destinations);
+    }
+    if (!additions.size) return;
+    const transaction = this.vaultDatabase.transaction(META, 'readwrite');
+    const meta = transaction.objectStore(META);
+    const previous = await requestResult(meta.get(MOVED_PLACEMENTS)) as MetaRecord | undefined;
+    const moved = movedPlacements(previous?.value);
+    for (const [key, paths] of additions) moved.set(key, [...new Set([...(moved.get(key) ?? []), ...paths])]);
+    meta.put({ key: MOVED_PLACEMENTS, value: [...moved] });
+    await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   private queueBoundary<T>(task: () => Promise<T>): Promise<T> {
@@ -816,6 +867,7 @@ class IndexedDbRegistry implements Registry {
       const rel = relativePath(path, from);
       return rel === null || vacated(path) ? path : joinPath(to, rel);
     };
+    await this.protectMovedPlacements(from, to, cleanup?.vacated);
     // Never stage ownership at both ends. Only the final vault commit can move it.
     const moveFolders = (rows: CreatedFolder[]) => rows.flatMap((row) => {
       if (relativePath(row.path, from) === null) return relativePath(row.path, to) === null ? [row] : [];
@@ -1357,6 +1409,14 @@ function localPathsValue(value: unknown): string[] {
   }
   for (const path of value) assertLocalPath(path);
   return value;
+}
+
+function movedPlacements(value: unknown): Map<string, string[]> {
+  if (value === undefined) return new Map();
+  if (!Array.isArray(value) || !value.every((entry): entry is [string, string[]] =>
+    Array.isArray(entry) && typeof entry[0] === 'string' && Array.isArray(entry[1]) &&
+    entry[1].every((path: unknown) => typeof path === 'string'))) throw new Error('Invalid moved placements');
+  return new Map(value);
 }
 
 function joinPath(parent: string, rel: string): string {

@@ -5,6 +5,7 @@ import {
   type RawVaultAdapter,
   type RemovalGuard,
   removalSegments,
+  removeAfterCheckpoint,
 } from '../src/sync/adapter';
 
 export type MemoryVaultCall =
@@ -219,22 +220,25 @@ export class MemoryVault implements RawVaultAdapter {
     if (entry.kind !== kind) throw new Error(`Expected a ${kind} at vault path: ${path}`);
     if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
       .some((child) => child.startsWith(`${path}/`))) throw new Error(`Folder is not empty: ${path}`);
+    const remove = () => {
+      if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind, permanentDeleteEcho: true });
+      else {
+        this.hiddenEntries.delete(path);
+        this.changed(path);
+      }
+    };
     if (guard?.beforeDelete) {
       const start = await guard.beforeDelete();
       if (kind === 'folder' && [...this.entries.keys(), ...this.hiddenEntries.keys()]
         .some((child) => child.startsWith(`${path}/`))) throw new Error('Folder is not empty');
-      guard.verify(kind === 'file' ? await this.stat(path, true) : this.entries.get(path) ?? this.hiddenEntries.get(path) ?? null);
-      if (guard.verifyContent) {
-        await guard.verifyContent();
-        guard.verify(await this.stat(path, true));
-      }
-      start();
+      const latest = kind === 'file' ? await this.stat(path, true)
+        : this.entries.get(path) ?? this.hiddenEntries.get(path) ?? null;
+      return removeAfterCheckpoint(this, path, guard, latest, () => {
+        start();
+        remove();
+      });
     }
-    if (this.entries.delete(path)) this.emit({ type: 'delete', path, kind, permanentDeleteEcho: true });
-    else {
-      this.hiddenEntries.delete(path);
-      this.changed(path);
-    }
+    remove();
   }
 
   binary(path: string): Uint8Array | null {

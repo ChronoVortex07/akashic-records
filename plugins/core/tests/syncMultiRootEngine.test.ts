@@ -146,6 +146,65 @@ describe('SyncEngine multi-root core', () => {
       expect(await registry.pendingCleanups()).toHaveLength(1);
     });
 
+  it('protects a foreign placement after its ancestor rename is published and accounts switch', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const scope = { userId: USER_ID, serviceUrl: SERVICE_URL };
+    const foreign = { ...scope, userId: ROOT_OTHER };
+    const registry = await openRegistry(f.installId, f.idb, scope);
+    const first = engineFixture({ ...f, registry });
+    const { actions, api } = actionFixture(first, async () => null);
+    first.engine.setRootActions(actions);
+    await first.engine.startAll(); await first.engine.rootsSettled();
+    const other = await openRegistry(f.installId, f.idb, foreign);
+    await other.putRoot({ ...first.engine.rootRecord(ROOT_B)!, rootId: ROOT_W,
+      storeName: 'other-account', path: 'A/Private' });
+    other.close();
+    await f.vault.writeText('A/Private/work.bin', 'unsent');
+
+    await f.vault.renameFolderFromVault('A', 'Moved');
+    await first.engine['changeTail'];
+    expect(api.putPlacement).toHaveBeenCalledExactlyOnceWith(ROOT_A, 'Moved');
+    expect(first.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+    expect(first.engine['arrivals'].size).toBe(0);
+    actions.stop();
+    await first.engine.stop();
+    expect(await registry.deferredVaultChanges()).toEqual([]);
+    registry.close();
+
+    const switched = await openRegistry(f.installId, f.idb, foreign);
+    expect(await switched.roots()).toMatchObject([{ rootId: ROOT_W, state: 'active', path: 'A/Private' }]);
+    expect.soft(await switched.foreignPlacementPaths()).toContain('Moved/Private');
+    switched.close();
+    const reopened = await openRegistry(f.installId, f.idb, scope);
+    registries.push(reopened);
+    const { engine } = engineFixture({ ...f, registry: reopened });
+    await engine.startAll(); await engine.rootsSettled();
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.pathExists('Moved/Note.md')).toBe(false);
+    expect.soft(await f.vault.pathExists('Moved/Private/work.bin')).toBe(true);
+    expect.soft(await reopened.pendingCleanups()).toHaveLength(1);
+    expect(await f.vault.readText('Moved/Private/work.bin')).toBe('unsent');
+
+    // Only the other account has a placement at or below this next rename.
+    await f.vault.renameFolderFromVault('Moved/Private', 'Moved/Elsewhere');
+    await engine['changeTail'];
+    await vi.waitFor(() => expect(engine['arrivals'].size).toBe(0));
+    expect(await reopened.foreignPlacementPaths()).toContain('Moved/Elsewhere');
+    await engine.resumeCleanups();
+    expect(await f.vault.readText('Moved/Elsewhere/work.bin')).toBe('unsent');
+
+    // Once the other root is clear and retired, the pending cleanup can finish.
+    await f.vault.rename('Moved/Elsewhere', 'Saved');
+    const retiring = await openRegistry(f.installId, f.idb, foreign);
+    await retiring.deleteRoot(ROOT_W);
+    retiring.close();
+    await engine.resumeCleanups();
+    expect(await reopened.pendingCleanups()).toEqual([]);
+    expect(await f.vault.pathExists('Moved')).toBe(false);
+    expect(await f.vault.readText('Saved/work.bin')).toBe('unsent');
+  });
+
   it.each(['foreign', 'provisional', 'pending', 'live', 'deferred', 'journal'])(
     'individual removal respects a vault boundary outside the live index (%s)', async (kind) => {
       const f = await twoRootFixture({ roleA: 'editor' });

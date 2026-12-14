@@ -288,7 +288,7 @@ describe('ObsidianVaultAdapter', () => {
       } finally { tree.dispose(); roleGate.dispose(); store.close(); }
     });
 
-  it('checks the unindexed digest after the final physical lookup and before raw removal', async () => {
+  it('checks the unindexed digest after the checkpoint lookup and before raw removal', async () => {
     const { adapter, vault, raw, hidden } = deletionFixture();
     const path = 'Note.md';
     hidden.set(path, 'file');
@@ -308,6 +308,36 @@ describe('ObsidianVaultAdapter', () => {
     expect(states).toEqual(['attempt', 'protect']);
     expect(raw.remove).not.toHaveBeenCalled();
     expect(text).toBe('secret');
+  });
+
+  it('protects an unindexed replacement while the second removal read is outstanding', async () => {
+    const { adapter, vault, raw, hidden } = deletionFixture();
+    const path = 'Note.md';
+    hidden.set(path, 'file');
+    let text = 'shared', reads = 0;
+    const captured = deferred<void>(), resume = deferred<void>();
+    raw.stat.mockImplementation(async () => ({ type: 'file', size: text.length, mtime: 1 }));
+    Object.assign(vault.adapter, { readBinary: async () => {
+      const bytes = new TextEncoder().encode(text);
+      if (++reads === 2) {
+        captured.resolve();
+        await resume.promise;
+      }
+      return bytes.buffer;
+    } });
+    const node = { id: '1'.repeat(32), parentId: null, name: path, path, kind: 'note' as const,
+      revision: 1, mtime: 1, size: 6, syncedSha256: null };
+    const states: string[] = [];
+    const removing = removeSyncedEntries(adapter, [node], 'permanent', undefined, undefined, async (_, state) => {
+      states.push(state);
+    });
+    await captured.promise;
+    text = 'private'; // External replacement, same mtime and no vault event.
+    resume.resolve();
+    await expect.soft(removing).rejects.toThrow('Unverified file replacement');
+    expect.soft(states).toEqual(['attempt', 'protect']);
+    expect.soft(raw.remove).not.toHaveBeenCalled();
+    expect(hidden.has(path)).toBe(true);
   });
 
   it('rechecks exact physical names after the verified removal checkpoint', async () => {

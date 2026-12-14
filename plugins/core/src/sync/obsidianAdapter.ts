@@ -1,7 +1,7 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import { physicalKind, removalSegments, type LocalChange, type LocalDirectoryListing, type LocalEntry,
+import { physicalKind, removalSegments, removeAfterCheckpoint, type LocalChange, type LocalDirectoryListing, type LocalEntry,
   type RawVaultAdapter, type RemovalGuard } from './adapter';
 
 function checkedSegments(path: string): string[] {
@@ -225,12 +225,10 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
         const children = await raw.list(path);
         if (children.files.length || children.folders.length) throw new Error('Folder is not empty');
       }
-      verify(latest);
-      if (guard.verifyContent) {
-        await guard.verifyContent();
-        verify(latest);
-      }
-      start();
+      return removeAfterCheckpoint(this, path, { ...guard, verify }, latest, () => {
+        start();
+        return remove();
+      });
     }
     return remove();
   }

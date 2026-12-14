@@ -3305,11 +3305,18 @@ export class SyncEngine {
       if (change.kind === 'folder') this.receipts.suppressDescendants(change.oldPath, change.path);
       return true;
     }
+    // The parent already carried these boundaries. Avoid rescanning all
+    // account registries for every child echo of the same folder rename.
+    if (change.type === 'rename' && this.receipts.consumeDescendant(change)) return true;
     const routes = routeChange(change, this.index, this.receipts);
-    if (change.type === 'rename' && this.index.hasBoundariesWithin(change.oldPath) &&
+    if (change.type === 'rename' &&
       !routes.some((route) => route.type === 'moveBack') &&
       !routes.some((route) => route.type === 'placement' && pathKey(route.from) === pathKey(change.oldPath))) {
-      await this.queuePlacement(() => this.rebaseBoundaries(change.oldPath, change.path));
+      if (this.index.hasBoundariesWithin(change.oldPath)) {
+        await this.queuePlacement(() => this.rebaseBoundaries(change.oldPath, change.path));
+      } else {
+        await this.registry.protectForeignRename(change.oldPath, change.path);
+      }
     }
     for (const routed of routes) {
       if (routed.type === 'root' || routed.type === 'into') {

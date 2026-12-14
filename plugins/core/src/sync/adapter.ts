@@ -27,6 +27,24 @@ export class RemovalIdentityChanged extends Error {
   constructor() { super('Unverified file replacement'); }
 }
 
+/** The digest covers the bytes read, even if the path changes while hashing.
+ * Recheck the physical file and issue removal in the same continuation. */
+export async function removeAfterCheckpoint(
+  adapter: RawVaultAdapter, path: string, guard: RemovalGuard,
+  current: { size: number; mtime: number } | null, remove: () => void | Promise<void>,
+): Promise<void> {
+  guard.verify(current);
+  if (guard.verifyContent) {
+    if (!current) throw new RemovalIdentityChanged();
+    const { size, mtime } = current;
+    await guard.verifyContent();
+    const latest = await adapter.stat(path, true);
+    if (!latest || latest.size !== size || latest.mtime !== mtime) throw new RemovalIdentityChanged();
+    guard.verify(latest);
+  }
+  return remove();
+}
+
 export type LocalChange =
   | { type: 'create' | 'modify'; path: string; kind: LocalEntry['kind'] }
   /** Only the physical adapter can identify an echo of its verified removal. */
