@@ -308,6 +308,7 @@ describe('Akashic context menus', () => {
     const engine = Object.create(SyncEngine.prototype) as SyncEngine;
     Object.assign(engine as unknown as Record<string, unknown>, {
       index: new PlacementIndex([record], new Map(), '.obsidian'),
+      livePlacements: { refresh: async () => undefined },
       receipts: new MoveBackReceipts(),
       adapter: { rename },
       held: new Map(),
@@ -350,6 +351,7 @@ describe('Akashic context menus', () => {
     const engine = Object.create(SyncEngine.prototype) as SyncEngine;
     Object.assign(engine as unknown as Record<string, unknown>, {
       index: new PlacementIndex([sourceRecord, destinationRecord], new Map(), '.obsidian'),
+      livePlacements: { refresh: async () => undefined },
       receipts: new MoveBackReceipts(),
       adapter: { rename },
       held: new Map(),

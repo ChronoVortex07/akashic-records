@@ -1414,7 +1414,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
   const order: string[] = [];
   const memoryRegistry: Registry = {
     placementRevision: 0, foreignPlacementPaths: async () => [],
-    protectForeignRename: vi.fn(),
+    vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
+    onRegistration: () => () => undefined,
     pendingStops: async () => [],
     retireCleanupPublication: vi.fn(),
     setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),

@@ -1,4 +1,5 @@
 import {
+  indexedIdentity,
   type LocalChange,
   type LocalDirectoryListing,
   type LocalEntry,
@@ -42,6 +43,11 @@ export class MemoryVault implements RawVaultAdapter {
   private readonly revisions = new Map<string, number>();
 
   fileRevision(path: string): number { return this.revisions.get(path) ?? 0; }
+
+  placementIdentity(path: string, kind: LocalEntry['kind']) {
+    const entry = this.entries.get(path);
+    return entry?.kind === kind && entry.path === path ? indexedIdentity(entry, (current) => this.entries.get(current)) : null;
+  }
 
   private changed(path: string): void {
     this.revisions.set(path, this.fileRevision(path) + 1);
@@ -144,14 +150,15 @@ export class MemoryVault implements RawVaultAdapter {
     this.calls.push({ method: 'writeText', path, text });
     const existing = this.entries.get(path);
     if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
-    this.addParents(path);
-    this.entries.set(path, {
+    this.addParents(path, false, true);
+    if (existing) delete existing.binary;
+    this.entries.set(path, Object.assign(existing ?? {}, {
       path,
-      kind: 'file',
+      kind: 'file' as const,
       mtime: this.nextMtime++,
       size: byteLength(text),
       text,
-    });
+    }));
   }
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
@@ -160,13 +167,14 @@ export class MemoryVault implements RawVaultAdapter {
     const existing = this.entries.get(path);
     if (existing?.kind === 'folder') throw new Error(`Expected a file at vault path: ${path}`);
     this.addParents(path);
-    this.entries.set(path, {
+    if (existing) delete existing.text;
+    this.entries.set(path, Object.assign(existing ?? {}, {
       path,
-      kind: 'file',
+      kind: 'file' as const,
       mtime: this.nextMtime++,
       size: copy.byteLength,
       binary: copy,
-    });
+    }));
     this.emit({ type: existing === undefined ? 'create' : 'modify', path, kind: 'file' });
   }
 
@@ -251,13 +259,8 @@ export class MemoryVault implements RawVaultAdapter {
     const existing = this.entries.get(path);
     if (existing?.kind !== 'file') throw new Error(`Expected a file at vault path: ${path}`);
     const text = fn(existing.text ?? '');
-    this.entries.set(path, {
-      path,
-      kind: 'file',
-      mtime: this.nextMtime++,
-      size: byteLength(text),
-      text,
-    });
+    delete existing.binary;
+    Object.assign(existing, { mtime: this.nextMtime++, size: byteLength(text), text });
   }
 
   async createFolder(path: string): Promise<void> {
@@ -297,18 +300,34 @@ export class MemoryVault implements RawVaultAdapter {
     if (this.entries.has(to)) throw new Error(`Vault path already exists: ${to}`);
     this.addParents(to);
 
-    const moved = [...this.entries.entries()]
-      .filter(([path]) => path === from || path.startsWith(`${from}/`));
-    for (const [path] of moved) this.entries.delete(path);
-    for (const [oldPath, entry] of moved) {
-      const path = `${to}${oldPath.slice(from.length)}`;
-      this.changed(oldPath);
-      this.changed(path);
-      this.entries.set(path, {
-        ...entry,
-        path,
-        mtime: entry.kind === 'file' ? this.nextMtime++ : 0,
-      });
+    for (const entries of [this.entries, this.hiddenEntries]) {
+      const moved = [...entries].filter(([path]) => path === from || path.startsWith(`${from}/`));
+      for (const [path] of moved) entries.delete(path);
+      for (const [oldPath, entry] of moved) {
+        entry.path = `${to}${oldPath.slice(from.length)}`;
+        this.changed(oldPath);
+        this.changed(entry.path);
+        if (entry.kind === 'file') entry.mtime = this.nextMtime++;
+        entries.set(entry.path, entry);
+      }
+    }
+  }
+
+  /** The filesystem moved the bytes, but the vault discarded and recreated its index objects. */
+  async renameExternally(from: string, to: string): Promise<void> {
+    if (!this.entries.has(from) || await this.pathExists(to)) throw new Error('Invalid external move');
+    this.addParents(to);
+    for (const entries of [this.entries, this.hiddenEntries]) {
+      const moved = [...entries].filter(([path]) => path === from || path.startsWith(`${from}/`));
+      for (const [path, { kind }] of moved) {
+        entries.delete(path);
+        if (entries === this.entries) this.emit({ type: 'delete', path, kind });
+      }
+      for (const [oldPath, entry] of moved) {
+        const path = to + oldPath.slice(from.length);
+        entries.set(path, { ...entry, path });
+        if (entries === this.entries) this.emit({ type: 'create', path, kind: entry.kind });
+      }
     }
   }
 
@@ -356,7 +375,7 @@ export class MemoryVault implements RawVaultAdapter {
     for (const listener of [...this.listeners]) listener(change);
   }
 
-  private addParents(path: string, hidden = false): void {
+  private addParents(path: string, hidden = false, notify = false): void {
     const parts = path.split('/');
     parts.pop();
     let parent = '';
@@ -370,6 +389,7 @@ export class MemoryVault implements RawVaultAdapter {
         if (!hidden) this.hiddenEntries.delete(parent);
         (hidden ? this.hiddenEntries : this.entries).set(parent,
           { path: parent, kind: 'folder', mtime: 0, size: 0, ctime: this.nextCtime++ });
+        if (notify) this.emit({ type: 'create', path: parent, kind: 'folder' });
       }
     }
   }

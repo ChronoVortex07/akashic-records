@@ -82,20 +82,14 @@ export function overlaps(paths: readonly string[], path: string): boolean {
   return paths.some((other) => containsPath(other, path) || containsPath(path, other));
 }
 
-/** A rename is evidence of a possible location, never authority to sweep it.
- * Carry every possible address forward through subsequent ancestor moves. */
+/** Reserve both endpoints of outstanding placement work. Never infer a new
+ * placement from a sequence of events, which may arrive late or out of order. */
 export function placementRenames(placements: readonly string[], changes: Iterable<LocalChange>): string[] {
-  const addresses = new Set(placements);
   const protectedPaths = new Set<string>();
   for (const change of changes) {
     if (change.type !== 'rename' || change.oldPath === change.path) continue;
-    for (const path of [...addresses]) {
-      if (!containsPath(change.oldPath, path)) continue;
+    if (placements.some((path) => containsPath(change.oldPath, path))) {
       protectedPaths.add(change.oldPath).add(change.path);
-      const suffix = path.split('/').slice(change.oldPath.split('/').length);
-      const destination = [change.path, ...suffix].join('/');
-      addresses.add(destination);
-      protectedPaths.add(destination);
     }
   }
   return [...protectedPaths];

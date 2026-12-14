@@ -107,6 +107,10 @@ export function routeChange(
     if (change.kind === 'folder') receipts.suppressDescendants(change.oldPath, change.path);
     return [{ type: 'local' }];
   }
+  // A foreign top is not an import source or a move-back destination.
+  if (index.foreign(change.path) || change.type === 'rename' && index.foreign(change.oldPath)) {
+    return [{ type: 'local' }];
+  }
 
   const exactTop = placementAt(index, change.type === 'rename' ? change.oldPath : change.path);
   if (change.type === 'delete') {

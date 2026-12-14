@@ -2,7 +2,7 @@ import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-
 
 import { containsPath, overlaps, placementRenames, samePlacement } from './accessCleanup';
 import { pathKey } from './paths';
-import type { LocalChange, RawVaultAdapter } from './adapter';
+import type { LocalChange, PlacementIdentity, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
 import { legacyLocalPaths, openLocalStore, withoutLegacyFields, type Binding, type LocalStore, type SubtreeIdentity } from './store';
 
@@ -22,7 +22,6 @@ const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
 const ADOPTIONS = 'adoptions';
 const CLEANUPS = 'cleanups';
 const CREATED_FOLDERS = 'createdFolders';
-const MOVED_PLACEMENTS = 'movedPlacements';
 const REGISTRY_PREFIX = 'akashic-records-vault:';
 const LEGACY_STORE_PREFIX = 'akashic-records-sync:';
 const BACKUP_FOLDER = 'Akashic Records backups';
@@ -52,6 +51,10 @@ export interface RootRecord {
   leadRootId?: string | null;
   storeName: string;
   path: string;
+  /** Current vault location when different from the account placement.
+   * Null means a bound object was detached. Reusing its name cannot
+   * resurrect its identity, even on restart. Never a sweep target. */
+  physicalPath?: string | null;
   state: RootState;
   mount?: { parentRootId: string; mountNodeId: string };
   /** Task 7 adopts the parent's durable subtree before this runtime may start. */
@@ -143,11 +146,30 @@ export function accountScopeKey(scope: AccountScope): string {
 /** Only the successful claimant can cancel, and only before the destructive call. */
 export type CancelUnusedSeal = () => Promise<void>;
 
+export interface VaultPlacement {
+  own: boolean;
+  root: RootRecord;
+  identity: PlacementIdentity | null;
+  /** Only a new installation may bind to a top created after startup. */
+  awaitingCreation?: boolean;
+}
+
+export interface VaultPlacements {
+  bindings: Map<string, VaultPlacement>;
+  foreignReservations: string[];
+}
+
+type RegistrationListener = (key: string, root: RootRecord, own: boolean) => void;
+
+function placementKey(database: string, root: RootRecord) {
+  return JSON.stringify([database, root.rootId, root.storeName, root.kind]);
+}
+
 export interface Registry {
   readonly placementRevision: number;
+  onRegistration(listener: RegistrationListener): () => void;
+  vaultPlacements(adapter?: RawVaultAdapter, previous?: VaultPlacements): Promise<VaultPlacements>;
   foreignPlacementPaths(): Promise<string[]>;
-  /** A vault rename can carry only another scope's placements. */
-  protectForeignRename(from: string, to: string): Promise<void>;
   setLeavePending(rootId: string, pending: boolean): Promise<void>;
   leavePending(rootId: string): Promise<boolean>;
   pendingCleanups(): Promise<CleanupIntent[]>;
@@ -235,10 +257,15 @@ interface MigrationRegistry extends Registry {
 }
 
 // Scoped connections can outlive sign-out. Share invalidation across them.
-const revisions = new WeakMap<IDBFactory, Map<string, number>>();
+interface VaultState {
+  revision: number;
+  listeners: Set<(name: string, root: RootRecord) => void>;
+}
+const states = new WeakMap<IDBFactory, Map<string, VaultState>>();
 
 class IndexedDbRegistry implements Registry {
   private boundaryTail: Promise<unknown> = Promise.resolve();
+  private readonly state: VaultState;
   folderCreatedAt?: Registry['folderCreatedAt'];
 
   constructor(
@@ -247,102 +274,110 @@ class IndexedDbRegistry implements Registry {
     readonly scope?: AccountScope,
     private readonly migrationVault?: MigrationVault,
     private readonly factory?: IDBFactory,
-  ) {}
+  ) {
+    const vaults = (factory ? states.get(factory) : undefined) ?? new Map<string, VaultState>();
+    this.state = vaults.get(vaultDatabase.name) ?? { revision: 0, listeners: new Set() };
+    vaults.set(vaultDatabase.name, this.state);
+    if (factory) states.set(factory, vaults);
+  }
 
   get placementRevision(): number {
-    return (this.factory && revisions.get(this.factory)?.get(this.vaultDatabase.name)) ?? 0;
+    return this.state.revision;
   }
 
   private invalidatePlacements(): void {
-    if (!this.factory) return;
-    const vaults = revisions.get(this.factory) ?? new Map<string, number>();
-    vaults.set(this.vaultDatabase.name, this.placementRevision + 1);
-    revisions.set(this.factory, vaults);
+    this.state.revision++;
   }
 
-  /** Query the authoritative rows, including unopened scopes. A copied list
-   * in the vault DB could lag a committed placement after a crash. */
-  async foreignPlacementPaths(): Promise<string[]> {
-    const paths = new Set<string>();
-    for (const addresses of (await this.placementBoundaries()).values()) {
-      for (const path of addresses) paths.add(path);
-    }
-    return [...paths];
+  /** Capture a newly registered object before the next vault move, even
+   * when another account made the registration and immediately closed. */
+  onRegistration(listener: RegistrationListener): () => void {
+    const notify = (name: string, root: RootRecord) => listener(placementKey(name, root), root, name === this.database.name);
+    this.state.listeners.add(notify);
+    return () => this.state.listeners.delete(notify);
   }
 
-  /** A move seen under another account is only evidence for protection. Keep
-   * it tied to the live binding or move journal, even across account switches. */
-  private async placementBoundaries(): Promise<Map<string, Set<string>>> {
+  /** Read every installation, including unopened accounts. Sample the live object
+   * inside the row's transaction so a late save cannot resurrect a retired root
+   * or overwrite a newer path. Never rebind a detached object to its replacement. */
+  async vaultPlacements(adapter?: RawVaultAdapter, previous?: VaultPlacements): Promise<VaultPlacements> {
     if (!this.factory) throw new Error('Missing vault registry');
     const vault = this.vaultDatabase.name;
-    const moved = movedPlacements(await this.readMeta(MOVED_PLACEMENTS, this.vaultDatabase));
-    const boundaries = new Map<string, Set<string>>();
-    for (const { name } of await this.factory.databases()) {
+    const bindings = new Map<string, VaultPlacement>();
+    const foreignReservations: string[] = [];
+    const scoped = new Set<string>();
+    const databases = new Set((await this.factory.databases()).flatMap(({ name }) =>
+      name?.startsWith(vault + ':') ? [name] : []));
+    if (this.database.name !== vault) databases.add(this.database.name);
+    for (const name of [...databases, vault]) {
       const own = name === this.database.name;
-      if (!name || own && !moved.size || name !== vault && !name.startsWith(vault + ':')) continue;
-      const source = await openDatabase(name, this.factory);
+      const source = own ? this.database : name === vault ? this.vaultDatabase : await openDatabase(name, this.factory);
       try {
-        const tx = source.transaction([ROOTS, META], 'readonly');
-        const meta = tx.objectStore(META);
+        const tx = source.transaction([ROOTS, META], adapter ? 'readwrite' : 'readonly');
+        const roots = tx.objectStore(ROOTS);
         const [rows, journals, deferred] = await Promise.all([
-          requestResult(tx.objectStore(ROOTS).getAll()), requestResult(meta.get(CLEANUPS)),
-          requestResult(meta.get(DEFERRED_VAULT_CHANGES)),
+          requestResult(roots.getAll()), requestResult(tx.objectStore(META).get(CLEANUPS)),
+          own ? undefined : requestResult(tx.objectStore(META).get(DEFERRED_VAULT_CHANGES)),
         ]);
-        await transactionDone(tx);
         if (!Array.isArray(rows) || !rows.every(isRootRecord)) throw new Error('Invalid vault placements');
-        // importUnscoped leaves original rows behind. Only the very same
-        // local store in our scope can account for such a duplicate.
-        const imported = !own && name === vault && rows.length ? await this.roots() : [];
-        const deferredChanges = ((deferred as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
-        const changes = deferredChanges.map(({ change }) => change);
-        const protect = (key: string, paths: string[]) => {
-          const addresses = new Set(moved.get(key));
-          if (!own) for (const path of paths) addresses.add(path);
-          if (!addresses.size) return;
-          for (const path of placementRenames([...addresses], changes)) addresses.add(path);
-          boundaries.set(key, addresses);
-        };
+        const cleanups = cleanupRecords((journals as MetaRecord | undefined)?.value);
+        const foreignTops: string[] = [];
         for (const root of rows) {
-          const duplicate = imported.some((r) => r.storeName === root.storeName && r.rootId === root.rootId);
-          const addresses = duplicate ? [] : [root.path];
-          if (!duplicate && root.pendingPlacement) addresses.push(root.pendingPlacement.path);
-          protect(JSON.stringify([name, root.rootId, root.storeName]), addresses);
+          // importUnscoped leaves the pre-account row behind for the same local store.
+          const installation = JSON.stringify([root.rootId, root.storeName]);
+          if (name === vault && !own && scoped.has(installation)) continue;
+          if (name !== vault) scoped.add(installation);
+          const key = placementKey(name, root);
+          const path = root.physicalPath === undefined ? root.path : root.physicalPath;
+          const prior = previous?.bindings.get(key);
+          const awaitingCreation = prior?.awaitingCreation === true && !prior.identity;
+          const missing = prior && !prior.identity && !awaitingCreation;
+          const identity = path === null || missing ? null : prior?.identity ?? (path === '' && root.kind === 'folder'
+            ? { currentPath: () => '' } : adapter?.placementIdentity(path, root.kind) ?? null);
+          // Startup can recreate an absent folder for sync. That new object
+          // cannot prove the missing original was not carried into a lost root.
+          if (missing && path !== null && adapter?.loadedKind(path) === root.kind) {
+            root.physicalPath = null;
+            roots.put(root);
+          }
+          const current = identity?.currentPath();
+          if (current !== undefined && current !== path) {
+            // A sealed lost top was deliberately removed. Keep the journal's
+            // original placement intact until retirement.
+            const sealed = current === null && cleanups.some((row) => row.sealed?.includes(root.rootId) &&
+              row.roots.some((saved) => samePlacement(saved, root)) && !row.cleared.includes(root.rootId));
+            if (current === root.path) delete root.physicalPath;
+            else root.physicalPath = current;
+            if (!sealed) roots.put(root);
+          }
+          bindings.set(key, { own, root, identity, awaitingCreation });
+          if (!own) {
+            foreignTops.push(root.path);
+            if (root.pendingPlacement) foreignReservations.push(root.pendingPlacement.path);
+          }
         }
-        for (const journal of cleanupRecords((journals as MetaRecord | undefined)?.value)) {
-          protect(JSON.stringify([name, journal.id]), journal.moves.flatMap((move) => [move.from, move.to]));
+        if (!own) {
+          const changes = ((deferred as MetaRecord | undefined)?.value ?? []) as DeferredVaultChange[];
+          foreignReservations.push(...placementRenames(foreignTops, changes.map(({ change }) => change)));
+          for (const journal of cleanups) {
+            for (const move of journal.moves) foreignReservations.push(move.from, move.to);
+          }
         }
-      } finally { source.close(); }
-    }
-    return boundaries;
-  }
-
-  protectForeignRename(from: string, to: string): Promise<void> {
-    return this.queueBoundary(() => this.protectMovedPlacements(from, to));
-  }
-
-  /** Stage exact descendant addresses before publishing the scoped rebase.
-   * Retain both ends on interruption, without rewriting another account's
-   * placement, creating a publication or giving a cleanup a new target. */
-  private async protectMovedPlacements(from: string, to: string, vacated: readonly string[] = []): Promise<void> {
-    if (!from || !to || from === to) return;
-    const additions = new Map<string, string[]>();
-    for (const [key, paths] of await this.placementBoundaries()) {
-      const destinations: string[] = [];
-      for (const path of paths) {
-        const rel = relativePath(path, from);
-        if (rel !== null && !vacated.some((source) => containsPath(source, path))) destinations.push(joinPath(to, rel));
+        await transactionDone(tx);
+      } finally {
+        if (!own && source !== this.vaultDatabase) source.close();
       }
-      if (destinations.length) additions.set(key, destinations);
     }
-    if (!additions.size) return;
-    const transaction = this.vaultDatabase.transaction(META, 'readwrite');
-    const meta = transaction.objectStore(META);
-    const previous = await requestResult(meta.get(MOVED_PLACEMENTS)) as MetaRecord | undefined;
-    const moved = movedPlacements(previous?.value);
-    for (const [key, paths] of additions) moved.set(key, [...new Set([...(moved.get(key) ?? []), ...paths])]);
-    meta.put({ key: MOVED_PLACEMENTS, value: [...moved] });
-    await transactionDone(transaction);
-    this.invalidatePlacements();
+    return { bindings, foreignReservations };
+  }
+
+  async foreignPlacementPaths(): Promise<string[]> {
+    const { bindings, foreignReservations } = await this.vaultPlacements();
+    const paths = new Set(foreignReservations);
+    for (const { own, root } of bindings.values()) {
+      if (!own) paths.add(root.physicalPath === null ? '' : root.physicalPath ?? root.path);
+    }
+    return [...paths];
   }
 
   private queueBoundary<T>(task: () => Promise<T>): Promise<T> {
@@ -558,9 +593,15 @@ class IndexedDbRegistry implements Registry {
     const clean = withoutLegacyFields(record);
     if (clean !== record) await this.reserveOldLocations(record);
     const transaction = this.database.transaction(ROOTS, 'readwrite');
-    transaction.objectStore(ROOTS).put(clean);
+    const roots = transaction.objectStore(ROOTS);
+    const previous = await requestResult(roots.get(record.rootId));
+    const saved = withLocation(clean, isRootRecord(previous) ? previous : undefined);
+    roots.put(saved);
     await transactionDone(transaction);
     this.invalidatePlacements();
+    if (!isRootRecord(previous) || previous.storeName !== saved.storeName || previous.kind !== saved.kind) {
+      for (const listener of this.state.listeners) listener(this.database.name, saved);
+    }
   }
 
   // Keep the decision on its placement. Retirement deletes it atomically and
@@ -589,9 +630,18 @@ class IndexedDbRegistry implements Registry {
 
   private async deleteRootNow(rootId: string, placementGone: boolean): Promise<void> {
     assertRootId(rootId);
-    if (!placementGone && this.vaultDatabase !== this.database) {
+    if (this.vaultDatabase !== this.database) {
       const record = (await this.roots()).find((root) => root.rootId === rootId);
-      if (record !== undefined) await this.reserveLocalPath(record.path);
+      if (record) {
+        if (!placementGone) await this.reserveLocalPath(record.physicalPath ?? record.path);
+        // Retire an imported installation's duplicate first. Otherwise it
+        // comes back as an unlocated foreign root after scoped retirement.
+        const legacy = this.vaultDatabase.transaction(ROOTS, 'readwrite');
+        const roots = legacy.objectStore(ROOTS);
+        const copy = await requestResult(roots.get(rootId));
+        if (isRootRecord(copy) && copy.storeName === record.storeName) roots.delete(rootId);
+        await transactionDone(legacy);
+      }
     }
     const transaction = this.database.transaction([ROOTS, LOCAL_ITEMS, DOWNLOAD_MODES, META], 'readwrite');
     const record = await requestResult(transaction.objectStore(ROOTS).get(rootId));
@@ -599,7 +649,7 @@ class IndexedDbRegistry implements Registry {
       if (!isRootRecord(record)) throw new Error('Invalid root registry record');
       // A scoped boundary is removed only after the vault reservation commits.
       if (!placementGone && this.vaultDatabase === this.database) {
-        await reserveLocalPathIn(transaction.objectStore(META), record.path);
+        await reserveLocalPathIn(transaction.objectStore(META), record.physicalPath ?? record.path);
       }
     }
     transaction.objectStore(ROOTS).delete(rootId);
@@ -798,6 +848,7 @@ class IndexedDbRegistry implements Registry {
     const pending = (current?.value ?? []) as DeferredVaultChange[];
     store.put({ key: DEFERRED_VAULT_CHANGES, value: pending.filter((entry) => entry.id !== id) });
     await transactionDone(transaction);
+    this.invalidatePlacements();
   }
 
   createdFolders(): Promise<string[]> {
@@ -867,7 +918,6 @@ class IndexedDbRegistry implements Registry {
       const rel = relativePath(path, from);
       return rel === null || vacated(path) ? path : joinPath(to, rel);
     };
-    await this.protectMovedPlacements(from, to, cleanup?.vacated);
     // Never stage ownership at both ends. Only the final vault commit can move it.
     const moveFolders = (rows: CreatedFolder[]) => rows.flatMap((row) => {
       if (relativePath(row.path, from) === null) return relativePath(row.path, to) === null ? [row] : [];
@@ -914,14 +964,14 @@ class IndexedDbRegistry implements Registry {
     }
     const before = new Map(storedRoots.map((record) => [record.rootId, record]));
     const after = new Map(storedRoots.map((record) => {
-      if (record.rootId === updated?.rootId) return [record.rootId, updated] as const;
+      if (record.rootId === updated?.rootId) return [record.rootId, withLocation(updated, record)] as const;
       const path = rebase(record.path);
       if (path === record.path) return [record.rootId, record] as const;
       const pendingPlacement = { ...record.pendingPlacement, intentId: newId(), path,
         baseline: placementBaseline(record) };
       // The ancestor move creates a new publication, even during a previous refresh.
       if (pendingPlacement.reconcile) pendingPlacement.reconcile = 'deferred';
-      return [record.rootId, { ...record, path, pendingPlacement }] as const;
+      return [record.rootId, withLocation({ ...record, path, pendingPlacement }, record)] as const;
     }));
     if (new Set([...after.values()].map(({ path }) => pathKey(path))).size !== after.size) {
       transaction.abort();
@@ -1112,6 +1162,10 @@ export async function openRegistry(
   const vaultDatabase = await openDatabase(name, idb);
   let database = vaultDatabase;
   try {
+    // Discard the obsolete, potentially exponential list from pre-release builds.
+    const obsolete = vaultDatabase.transaction(META, 'readwrite');
+    obsolete.objectStore(META).delete('movedPlacements');
+    await transactionDone(obsolete);
     // Include unopened scopes: signing into B first must still protect A's bytes.
     await migrateVaultReservations(vaultDatabase, name, idb, adapter);
     if (scope !== undefined) database = await openDatabase(`${name}:${accountScopeKey(scope)}`, idb);
@@ -1411,12 +1465,13 @@ function localPathsValue(value: unknown): string[] {
   return value;
 }
 
-function movedPlacements(value: unknown): Map<string, string[]> {
-  if (value === undefined) return new Map();
-  if (!Array.isArray(value) || !value.every((entry): entry is [string, string[]] =>
-    Array.isArray(entry) && typeof entry[0] === 'string' && Array.isArray(entry[1]) &&
-    entry[1].every((path: unknown) => typeof path === 'string'))) throw new Error('Invalid moved placements');
-  return new Map(value);
+/** An account operation may hold a stale copy. Only a live observation changes the location. */
+function withLocation(record: RootRecord, previous?: RootRecord): RootRecord {
+  const next = { ...record };
+  delete next.physicalPath;
+  if (previous?.storeName === record.storeName && previous.kind === record.kind &&
+    previous.physicalPath !== undefined && previous.physicalPath !== next.path) next.physicalPath = previous.physicalPath;
+  return next;
 }
 
 function joinPath(parent: string, rel: string): string {
@@ -1460,6 +1515,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function isRootRecord(value: unknown): value is RootRecord {
   return isObject(value) && isId(value.rootId) && typeof value.name === 'string' &&
+    (value.physicalPath == null || typeof value.physicalPath === 'string') &&
     (value.leadRootId == null || isId(value.leadRootId)) &&
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&

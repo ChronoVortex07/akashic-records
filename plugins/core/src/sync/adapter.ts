@@ -92,8 +92,18 @@ export interface VaultAdapter {
   onChange(cb: (change: LocalChange) => void): () => void;
 }
 
+/** A path lookup is only a binding. Later lookups must prove the same object is still indexed. */
+export interface PlacementIdentity {
+  currentPath(): string | null;
+}
+
+export function indexedIdentity(entry: { path: string }, lookup: (path: string) => unknown): PlacementIdentity {
+  return { currentPath: () => lookup(entry.path) === entry ? entry.path : null };
+}
+
 /** The physical adapter can recheck placement ownership after its asynchronous disk checks. */
 export interface RawVaultAdapter extends VaultAdapter {
+  placementIdentity(path: string, kind: LocalEntry['kind']): PlacementIdentity | null;
   /** Exact physical kind, including occupants absent from the loaded-file index. */
   placementKind(path: string): Promise<LocalEntry['kind'] | null>;
   /** For a new claim, require the exact object returned by exclusive creation. */

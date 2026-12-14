@@ -56,6 +56,21 @@ function deletionFixture() {
 }
 
 describe('ObsidianVaultAdapter', () => {
+  it.each(['production', 'memory'])('follows only the original vault object through ancestor renames (%s)', async (kind) => {
+    const { adapter, vault } = makeAdapter();
+    const raw = kind === 'production' ? adapter : new MemoryVault();
+    await raw.createFolder('A/Private');
+    const top = raw.placementIdentity('A/Private', 'folder')!;
+    expect(raw.placementIdentity('A/Private', 'file')).toBeNull();
+    await raw.rename('A', 'Moved');
+    expect(top.currentPath()).toBe('Moved/Private');
+    if (raw instanceof MemoryVault) await raw.renameExternally('Moved/Private', 'Elsewhere');
+    else await vault.delete(vault.getAbstractFileByPath('Moved/Private')!);
+    await raw.createFolder('Moved/Private');
+    expect(top.currentPath()).toBeNull();
+    expect(raw.placementIdentity('Moved/Private', 'folder')?.currentPath()).toBe('Moved/Private');
+  });
+
   it('invalidates both paths of plugin writes even without a vault echo', async () => {
     const { adapter, vault } = makeAdapter();
     await vault.createBinary('before.bin', new ArrayBuffer(1));

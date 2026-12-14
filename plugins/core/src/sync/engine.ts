@@ -23,6 +23,7 @@ import { selectPlacement } from './accountSync';
 import { FeedHub } from './feedHub';
 import { ownedPlaceholderPath } from './files';
 import type { WebSocketLike } from './feed';
+import { LivePlacements } from './livePlacements';
 import { PlacedRootAdapter } from './placedAdapter';
 import { PlacementIndex } from './placements';
 import { isAlwaysLocal, pathKey } from './paths';
@@ -140,6 +141,7 @@ export class SyncEngine {
   private readonly onStoreReleased: (storeName: string) => void;
   private readonly legacyStoreName?: string;
   private readonly adapter: RawVaultAdapter;
+  private readonly livePlacements: LivePlacements;
   private readonly serviceUrl?: string;
   private readonly accountUserId?: string;
   readonly deviceName: string;
@@ -234,6 +236,7 @@ export class SyncEngine {
     this.onStoreReleased = deps.onStoreReleased ?? (() => undefined);
     this.legacyStoreName = deps.legacyStoreName;
     this.adapter = deps.adapter;
+    this.livePlacements = new LivePlacements(this.registry, this.adapter, this.lifecycle.signal);
     this.registry.folderCreatedAt = deps.adapter.folderCreatedAt?.bind(deps.adapter) ?? (async () => null);
     this.serviceUrl = deps.serviceUrl;
     this.accountUserId = deps.userId;
@@ -911,12 +914,21 @@ export class SyncEngine {
 
   /** The placement queue cannot serialize an incoming vault callback or
    * a different account. Recheck both at the synchronous mutation boundary. */
-  private async placementProtection() {
+  private async placementProtection(loss?: { id: string; visible: ReadonlyMap<string, RootInfo> }) {
     const revision = this.registry.placementRevision;
-    const [foreign, deferred, records, journals] = await Promise.all([
-      this.registry.foreignPlacementPaths(), this.registry.deferredVaultChanges(),
+    const [live, deferred, records, journals] = await Promise.all([
+      this.livePlacements.refresh(), this.registry.deferredVaultChanges(),
       this.registry.roots(), this.registry.pendingCleanups(),
     ]);
+    const intent = journals.find((row) => row.id === loss?.id);
+    // A sweep removes its own top. Its absence must not veto the remaining
+    // work, but a regrant, different binding or another account always wins.
+    const lost = (root: RootRecord) => !!intent && root.state !== 'setting-up' && !loss?.visible.has(root.rootId) &&
+      !intent.retained?.includes(root.rootId) && !intent.cleared.includes(root.rootId) &&
+      intent.roots.some((r) => samePlacement(r, root, root.pendingPlacement?.intentId));
+    const bindings = [...live.bindings.values()];
+    const unlocated = (readingOwn?: string) => bindings.some(({ own, root, identity }) =>
+      (!own || root.rootId !== readingOwn && !lost(root)) && identity?.currentPath() == null);
     const moves = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
     const all = [...records, ...this.records.values()];
     const placements = all.flatMap((r) =>
@@ -924,10 +936,20 @@ export class SyncEngine {
     const pending = all.flatMap((r) => r.pendingPlacement && r.pendingPlacement.path !== r.path
       ? [r.path, r.pendingPlacement.path] : []);
     const changes = deferred.map(({ change }) => change);
-    const addresses = [...placements, ...foreign, ...moves];
-    const paths = () => [...foreign, ...pending, ...placementRenames(addresses, [...changes, ...this.arrivals.keys()])];
-    const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
-    return { paths: paths(), current, records, journals, moves, changes };
+    const paths = () => {
+      const boundaries = [...live.foreignReservations, ...pending];
+      for (const { own, root, identity } of bindings) {
+        const path = identity?.currentPath();
+        // Aligned own roots already participate in the bottom-up placement
+        // walk. A different actual location only grants protection.
+        if (path != null && !own) boundaries.push(path);
+        if (own && path != null && path !== root.path) boundaries.push(root.path, path);
+      }
+      return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...this.arrivals.keys()])];
+    };
+    const current = (path: string, destructive = true) => revision === this.registry.placementRevision &&
+      (!destructive || !unlocated()) && !overlaps(paths(), path);
+    return { paths: paths(), current, unlocated, records, journals, moves, changes };
   }
 
   /** The runtime index can lag provisional registrations, cleanup journals
@@ -939,7 +961,7 @@ export class SyncEngine {
     return () => (!this.lifecycle.signal.aborted || emptyPlaceholder) && own?.state !== 'setting-up' && allows(path);
   }
 
-  private async placementGuard(rootId: string) {
+  private async placementGuard(rootId: string, operation: 'remove' | 'discover' = 'remove') {
     const proof = await this.placementProtection();
     const own = proof.records.find((r) => r.rootId === rootId);
     const boundaries = [...proof.moves];
@@ -948,9 +970,12 @@ export class SyncEngine {
         boundaries.push(root.path);
       }
     }
+    // Discovery in a restored root can read its own new files. It still
+    // requires every other live top, including all foreign ones, to be located.
     const allows = (path: string) => !!own &&
       samePlacement(own, this.records.get(rootId), own.pendingPlacement?.intentId) &&
-      proof.current(path) && !overlaps(boundaries, path);
+      (operation === 'remove' ? proof.current(path) : proof.current(path, false) && !proof.unlocated(rootId)) &&
+      !overlaps(boundaries, path);
     return { allows, own, changes: proof.changes };
   }
 
@@ -962,7 +987,7 @@ export class SyncEngine {
     const moved: RootRecord[] = [];
     const results = await this.queuePlacement(async () => {
       this.checkActive();
-      const { paths, records, journals, moves } = await this.placementProtection();
+      const { paths, records, journals, moves, unlocated } = await this.placementProtection({ id: intent.id, visible });
       const saved = journals.find((row) => row.id === intent.id);
       const remaining = saved?.roots.filter((root) => !saved.cleared.includes(root.rootId) && !saved.swept?.includes(root.rootId));
       if (!saved || saved.restricted || !remaining || [...tracked.keys()].some((id) => !remaining.some((r) => r.rootId === id))) {
@@ -1010,6 +1035,12 @@ export class SyncEngine {
         for (const child of children) {
           if (lost.has(child.rootId) ||
             children.some((other) => other !== child && containsPath(other.path, child.path))) continue;
+          // Keep a retry free of one-shot move reservations until a real move
+          // can be verified. A missing child can still be placed for restore.
+          if (unlocated() && await exactKind(this.adapter, child.path)) {
+            protect(child.path);
+            continue;
+          }
           const survivor = visible.get(child.rootId);
           if (saved.moves.some((move) => move.rootId === child.rootId) ||
             containedRoots(child, remaining).some((root) => !regranted(root) && !vacated.includes(root.path))) {
@@ -1021,7 +1052,7 @@ export class SyncEngine {
               !survivor && saved.reason !== 'stop' || protectedAt(child.path) || overlaps(reservations, child.path) ||
               containedRoots(child, records).some((r) => r.state === 'setting-up') ||
               child.pendingPlacement) throw new Error('Unverified survivor placement');
-            await this.moveSurvivor(child, survivor ?? child, { intent: saved, parentPath: parent.path, vacated, reservations });
+            await this.moveSurvivor(child, survivor ?? child, visible, { intent: saved, parentPath: parent.path, vacated, reservations });
             vacated.push(child.path);
             if (child.state === 'active' && survivor) moved.push(child);
           } catch (error) {
@@ -1051,16 +1082,17 @@ export class SyncEngine {
     return { protectedPaths: [...protectedPaths], results };
   }
 
-  private moveSurvivor(child: RootRecord, surviving: RootInfo | RootRecord, cleanup?: CleanupRebase) {
+  private moveSurvivor(child: RootRecord, surviving: RootInfo | RootRecord,
+    visible: ReadonlyMap<string, RootInfo>, cleanup: CleanupRebase) {
     const { rootId, path: from } = child;
-    const intent = cleanup?.intent;
+    const { intent } = cleanup;
     return this.withPlacementChange(from, async () => {
       const name = `${surviving.ownerName} · ${surviving.name}`;
       const preferred = `Shared with me/${name}`;
       const reserved = [...this.records.values()].filter((r) => r.rootId !== rootId && r.path).map((r) => r.path);
-      if (cleanup) reserved.push(...cleanup.reservations);
-      for (const move of intent?.moves ?? []) reserved.push(move.to);
-      for (const root of intent?.roots ?? []) reserved.push(root.path);
+      reserved.push(...cleanup.reservations);
+      for (const move of intent.moves) reserved.push(move.to);
+      for (const root of intent.roots) reserved.push(root.path);
       if (child.kind !== surviving.kind || validateName(name) !== null ||
         reserved.some((path) => containsPath(path, 'Shared with me'))) {
         throw new Error('Unsafe survivor destination');
@@ -1069,13 +1101,11 @@ export class SyncEngine {
         placementAvailable: (path) => overlaps(reserved, path) ? Promise.resolve(false) : this.placementAvailable(path, rootId),
       }, preferred, preferred, rootId);
       const move = { rootId, from, to };
-      if (intent) {
-        intent.moves.push(move);
-        await this.registry.putCleanup(intent, rootId);
-      }
+      intent.moves.push(move);
+      await this.registry.putCleanup(intent, rootId);
       const source = await exactKind(this.adapter, from);
       if (source && source !== child.kind || await exactKind(this.adapter, to) ||
-        !source && cleanup && nestedLoss(cleanup.intent, cleanup.parentPath) &&
+        !source && nestedLoss(intent, cleanup.parentPath) &&
           await exactKind(this.adapter, cleanup.parentPath) !== 'folder') {
         throw new Error('Ambiguous survivor move');
       }
@@ -1106,14 +1136,14 @@ export class SyncEngine {
       if (await exactKind(this.adapter, from) !== source || await exactKind(this.adapter, to)) {
         throw new Error('Survivor placement changed');
       }
-      const proof = await this.placementProtection();
+      const proof = await this.placementProtection({ id: intent.id, visible });
       const competing = proof.journals.flatMap((row) => row.moves.flatMap((entry) => {
-        if (row.id !== intent?.id) return [entry.from, entry.to];
+        if (row.id !== intent.id) return [entry.from, entry.to];
         if (entry.rootId === rootId && entry.from === from && entry.to === to) return [];
         // A nested survivor may already have moved in this same locked walk.
-        return cleanup?.vacated.includes(entry.from) ? [entry.to] : [entry.from, entry.to];
+        return cleanup.vacated.includes(entry.from) ? [entry.to] : [entry.from, entry.to];
       }));
-      const verified = () => proof.current(from) && proof.current(to) &&
+      const verified = () => proof.current(from, !!source) && proof.current(to, !!source) &&
         !overlaps(competing, from) && !overlaps(competing, to) &&
         samePlacement(child, proof.records.find((root) => root.rootId === rootId)) &&
         !proof.records.some((root) => overlaps([root.path], to) || root.state === 'setting-up' && overlaps([root.path], from));
@@ -1195,9 +1225,13 @@ export class SyncEngine {
     let stillCurrent: (path: string) => boolean = () => false;
     const current = async (pruning = false) => {
       this.checkActive();
-      const [proof, adoptions] = await Promise.all([this.placementProtection(), this.registry.pendingAdoptions()]);
+      const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }), this.registry.pendingAdoptions()]);
       const { journals, records: roots } = proof;
       stillCurrent = proof.current;
+      // A user-deleted top may still be confirmed absent while its missing
+      // survivor awaits restore. Never enter a placement or prune in that case.
+      if (proof.unlocated() && (pruning || saved.restricted || !record.path ||
+        await this.adapter.pathExists(record.path))) blocked.add(record.path);
       for (const path of proof.paths) blocked.add(path);
       const active = journals.find((row) => row.id === id);
       if (!active || active.cleared.includes(rootId) || active.swept?.includes(rootId) ||
@@ -1767,10 +1801,12 @@ export class SyncEngine {
   }
 
   private async renamePlacement(from: string, to: string, current?: () => boolean): Promise<void> {
+    await this.livePlacements.refresh();
     await this.ensurePlacementParents(to, false);
     if (current && !current()) throw new Error('Cleanup boundary changed');
     this.receipts.record(from, to);
     await this.adapter.rename(from, to);
+    await this.livePlacements.refresh();
   }
 
   async placementAvailable(path: string, rootId?: string): Promise<boolean> {
@@ -2323,6 +2359,7 @@ export class SyncEngine {
   }
 
   async stop(): Promise<void> {
+    const listening = this.offVault !== null;
     const retiring = this.retire();
     this.replayGeneration++;
     this.idleState = 'signed-out';
@@ -2332,6 +2369,7 @@ export class SyncEngine {
     await this.registry.deferVaultChanges(deferred);
     await this.changeTail;
     await retiring;
+    if (listening) await this.livePlacements.refresh();
     // Persist before Runtime.stop invalidates queued handlers. Do not await
     // document/transfer network waits: stop must still cancel those promptly.
     this.arrivals.clear();
@@ -2609,8 +2647,6 @@ export class SyncEngine {
     this.checkActive();
     // Removal/sign-out can retire a root while its identity request is pending.
     if (this.held.get(held.record.rootId) !== held || held.runtime.cleanupFrozen) return;
-    await this.ensureRootPlacement(held);
-    if (this.held.get(held.record.rootId) !== held || held.runtime.cleanupFrozen) return;
     await held.runtime.start(binding, this.lifecycle.signal, held.record.restorePending);
     this.checkActive();
     await this.restorePendingRoot(held);
@@ -2675,6 +2711,7 @@ export class SyncEngine {
     const hub = this.ensureHub(this.serviceUrl ?? binding.serviceUrl);
     let held!: HeldRoot;
     const runtime = new RootRuntime({
+      ensurePlacement: () => this.ensureRootPlacement(held),
       topDeleted: () => {
         const path = held.record.path;
         return !!path && (this.coveredByTopDecision(path) || [...this.arrivals.keys()].some((event) =>
@@ -2705,7 +2742,7 @@ export class SyncEngine {
       },
       treeHost: {
         diskAdoption: async () => {
-          const { allows, own, changes } = await this.placementGuard(record.rootId);
+          const { allows, own, changes } = await this.placementGuard(record.rootId, 'discover');
           return (rel, kind) => {
             if (!own || this.lifecycle.signal.aborted || held.runtime.cleanupFrozen || this.held.get(own.rootId) !== held ||
               own.state === 'leaving' || own.state !== held.record.state) return false;
@@ -2864,6 +2901,7 @@ export class SyncEngine {
     if (this.serviceUrl === undefined || this.accountUserId === undefined) {
       throw new Error('Root local store has no binding');
     }
+    this.livePlacements.installing(record);
     return {
       serviceUrl: this.serviceUrl,
       vaultId: record.rootId,
@@ -3009,6 +3047,10 @@ export class SyncEngine {
       window.addEventListener?.('offline', () => this.pauseNetwork(), { signal: this.lifecycle.signal });
     }
     this.offVault = this.adapter.onChange((change) => {
+      if (change.type === 'create') this.livePlacements.created(change);
+      if (change.type === 'rename' || change.type === 'delete') {
+        void this.livePlacements.refresh().catch((error: unknown) => this.recordHostError(error));
+      }
       if (change.kind === 'folder' && change.type === 'delete' &&
         nameKey(change.path.split('/')[0]!) !== '.trash' && change.path.split('/').every((part) => validateName(part) === null)) {
         void this.registry.setCreatedFolder(change.path, false).catch((error: unknown) => this.recordHostError(error));
@@ -3285,6 +3327,7 @@ export class SyncEngine {
   private async routeVaultChange(change: Parameters<typeof routeChange>[0], waitForWork = false,
     replayGeneration?: number, syntheticSource?: () => boolean): Promise<boolean> {
     if (this.placementPending > 0) await this.placementTail;
+    await this.livePlacements.refresh();
     if (replayGeneration !== undefined && replayGeneration !== this.replayGeneration) return false;
     // Classification can wait on another top's prompt or a placement move.
     // Recheck physical absence and the arrival order at actual admission.
@@ -3305,17 +3348,13 @@ export class SyncEngine {
       if (change.kind === 'folder') this.receipts.suppressDescendants(change.oldPath, change.path);
       return true;
     }
-    // The parent already carried these boundaries. Avoid rescanning all
-    // account registries for every child echo of the same folder rename.
-    if (change.type === 'rename' && this.receipts.consumeDescendant(change)) return true;
     const routes = routeChange(change, this.index, this.receipts);
     if (change.type === 'rename' &&
+      !this.index.foreign(change.path) && !this.index.foreign(change.oldPath) &&
       !routes.some((route) => route.type === 'moveBack') &&
       !routes.some((route) => route.type === 'placement' && pathKey(route.from) === pathKey(change.oldPath))) {
       if (this.index.hasBoundariesWithin(change.oldPath)) {
         await this.queuePlacement(() => this.rebaseBoundaries(change.oldPath, change.path));
-      } else {
-        await this.registry.protectForeignRename(change.oldPath, change.path);
       }
     }
     for (const routed of routes) {
@@ -3465,6 +3504,7 @@ export class SyncEngine {
   }
 
   private async buildIndex(records: ReadonlyMap<string, RootRecord>): Promise<PlacementIndex> {
+    await this.livePlacements.refresh();
     const localItems = new Map<string, readonly string[]>();
     await Promise.all([...records.keys()].map(async (rootId) => {
       localItems.set(rootId, await this.registry.localItems(rootId));
@@ -3474,7 +3514,8 @@ export class SyncEngine {
         const node = this.fileNodes.get(rootId);
         if (node === undefined) return null;
         return { id: node.id, path: this.runtime(rootId)?.trackedPath(node.id) ?? node.path };
-      }, await this.registry.pendingLocalItems(), await this.registry.includePaths());
+      }, await this.registry.pendingLocalItems(), await this.registry.includePaths(),
+      (path, candidate) => this.livePlacements.excludes(path, candidate));
   }
 
   private translateStatus(rootId: string, status: SyncStatus): SyncStatus {

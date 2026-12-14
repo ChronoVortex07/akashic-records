@@ -160,6 +160,8 @@ describe('SyncEngine multi-root core', () => {
       storeName: 'other-account', path: 'A/Private' });
     other.close();
     await f.vault.writeText('A/Private/work.bin', 'unsent');
+    await first.engine['changeTail'];
+    await vi.waitFor(() => expect(first.engine['arrivals'].size).toBe(0));
 
     await f.vault.renameFolderFromVault('A', 'Moved');
     await first.engine['changeTail'];
@@ -172,11 +174,13 @@ describe('SyncEngine multi-root core', () => {
     registry.close();
 
     const switched = await openRegistry(f.installId, f.idb, foreign);
-    expect(await switched.roots()).toMatchObject([{ rootId: ROOT_W, state: 'active', path: 'A/Private' }]);
-    expect.soft(await switched.foreignPlacementPaths()).toContain('Moved/Private');
+    expect.soft(await switched.roots()).toMatchObject([{ rootId: ROOT_W, state: 'active', path: 'A/Private',
+      physicalPath: 'Moved/Private' }]);
+    expect.soft(await switched.foreignPlacementPaths()).not.toContain('Moved/Private');
     switched.close();
     const reopened = await openRegistry(f.installId, f.idb, scope);
     registries.push(reopened);
+    expect.soft(await reopened.foreignPlacementPaths()).toEqual(['Moved/Private']);
     const { engine } = engineFixture({ ...f, registry: reopened });
     await engine.startAll(); await engine.rootsSettled();
     f.visibleRoots = f.visibleRoots.slice(1);
@@ -205,6 +209,236 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText('Saved/work.bin')).toBe('unsent');
   });
 
+  async function withForeignTop(path = 'A/Private') {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.vault.createFolder(path);
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    await other.putRoot({ ...(await f.registry.roots())[1]!, rootId: ROOT_W, storeName: 'foreign', path });
+    other.close();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    return f;
+  }
+
+  it('locates a queued child rename carried by an account placement before the quiet window ends', async () => {
+    const f = await withForeignTop();
+    await f.vault.writeText('A/Private/work.bin', 'unsent');
+    f.vault.emit({ type: 'delete', kind: 'file', path: 'A/Delayed.md' });
+    await f.vault.renameFolderFromVault('A/Private', 'A/Elsewhere');
+    expect(await f.engine.moveRootLocally(ROOT_A, 'Moved')).toBe(true);
+    f.clock.advance(250);
+    await f.engine['changeTail'];
+    await vi.waitFor(() => expect(f.engine['arrivals'].size).toBe(0));
+    await f.engine.stop();
+    // A fresh occupant of the old name must not become the restart binding.
+    await f.vault.createFolder('A/Private');
+    const registry = await openRegistry(f.installId, f.idb);
+    registries.push(registry);
+    const { engine } = engineFixture({ ...f, registry });
+    await engine.startAll(); await engine.rootsSettled();
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.readText('Moved/Elsewhere/work.bin')).toBe('unsent');
+    expect(await f.vault.pathExists('Moved/Note.md')).toBe(false);
+    expect(await registry.pendingCleanups()).toHaveLength(1);
+    expect(await registry.foreignPlacementPaths()).toEqual(['Moved/Elsewhere']);
+  });
+
+  it('protects an independent child after a failed plugin rename consumes the manual retry receipt', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const path = 'B/Private';
+    await f.vault.createFolder(path);
+    const child = { ...(await f.registry.roots())[1]!, rootId: ROOT_W, name: 'Private', storeName: 'private', path };
+    await f.registry.putRoot(child);
+    f.visibleRoots.push({ ...f.visibleRoots[1]!, id: ROOT_W, name: child.name });
+    f.nodes.set(ROOT_W, []);
+    const store = await openLocalStore(child.storeName, f.idb);
+    await store.setBinding(rootBinding(ROOT_W, child.name));
+    store.close();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    await f.vault.writeText('B/Private/work.bin', 'unsent');
+    vi.spyOn(f.vault, 'rename').mockRejectedValueOnce(new Error('rename failed'));
+    await expect(f.engine.moveRootLocally(ROOT_B, 'A/Moved')).rejects.toThrow('rename failed');
+    await f.vault.renameFolderFromVault('B', 'A/Moved');
+    await f.engine['changeTail'];
+    const parent = f.engine.runtime(ROOT_A);
+    expect.soft(f.engine.rootForPath('A/Moved/Note.md') === parent).toBe(false);
+    expect.soft(f.engine.rootForPath('A/Moved/Private/work.bin') === parent).toBe(false);
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.readText('A/Moved/Private/work.bin')).toBe('unsent');
+    expect(await f.vault.readText('A/Moved/Note.md')).toBe('bravo');
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+  });
+
+  it('does not veto its own cleanup after a round trip while another account is active', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const scope = { userId: ROOT_OTHER, serviceUrl: SERVICE_URL };
+    const registry = await openRegistry(f.installId, f.idb, scope);
+    registries.push(registry);
+    const other = engineFixture({ ...f, registry, scope });
+    await other.engine.startAll();
+    for (const [from, to] of [['A', 'Temp'], ['Temp', 'A']] as const) {
+      await f.vault.renameFolderFromVault(from, to);
+      await other.engine['changeTail'];
+    }
+    await other.engine.stop();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    await f.engine.resumeCleanups();
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
+  it('suspends all cleanup after an external foreign rename even when the old path is reused', async () => {
+    const f = await withForeignTop('Outside');
+    await f.vault.writeText('Outside/work.bin', 'unsent');
+    await f.vault.renameExternally('Outside', 'A/Elsewhere');
+    await f.vault.createFolder('Outside');
+    f.clock.advance(250);
+    await f.engine['changeTail'];
+    expect(f.api.applyOps).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    await f.engine.resumeCleanups();
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([]);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    expect(await f.vault.readText('A/Elsewhere/work.bin')).toBe('unsent');
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+    await f.engine.stop();
+    const restart = engineFixture(f);
+    await restart.engine.startAll();
+    expect(await f.vault.readText('A/Elsewhere/work.bin')).toBe('unsent');
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([]);
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+  });
+
+  it('waits for a missing foreign top before resuming a cold cleanup and binds it on restart', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const [lost, otherRoot] = await f.registry.roots();
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    await other.putRoot({ ...otherRoot!, rootId: ROOT_W, storeName: 'foreign', path: 'Outside' });
+    other.close();
+    await f.registry.putCleanup({ id: OP_A, leadRootId: ROOT_A, reason: 'removed', roots: [lost!],
+      count: 0, moves: [], cleared: [], noticeClaimed: false });
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.vault.calls.filter((call) => call.method === 'removePermanent')).toEqual([]);
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+    await f.engine.stop();
+    await f.vault.writeText('Outside/Work', 'private');
+    const next = engineFixture(f);
+    await next.engine.startAll();
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText('Outside/Work')).toBe('private');
+  });
+
+  it('waits to move a survivor while a foreign top is missing, then retries the whole sweep', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    const [, child] = await f.registry.roots();
+    await f.vault.rename('B', 'A/Keep');
+    await f.registry.putRoot({ ...child!, path: 'A/Keep' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    registries.push(other);
+    await other.putRoot({ ...child!, rootId: ROOT_W, storeName: 'foreign', path: 'Outside' });
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.readText('A/Keep/Note.md')).toBe('bravo');
+    expect((await f.registry.pendingCleanups())[0]?.moves).toEqual([]);
+    await other.deleteRoot(ROOT_W);
+    await f.engine.resumeCleanups();
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(await f.vault.readText(`${f.engine.rootRecord(ROOT_B)!.path}/Note.md`)).toBe('bravo');
+  });
+
+  it('does not mistake a recreated missing sibling for the original top at startup', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.vault.trash('B/Note.md');
+    f.nodes.set(ROOT_B, []);
+    const store = await openLocalStore('store-b', f.idb);
+    await store.mutate({ deleteNodeIds: [NOTE_B] });
+    store.close();
+    f.vault.addHiddenFile('B/.private', 'bravo');
+    await f.vault.renameExternally('B', 'A/Elsewhere');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.readText('A/Elsewhere/.private')).toBe('bravo');
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+  });
+
+  it('never routes a live write inside a moved foreign top into the active account upload queue', async () => {
+    const f = await withForeignTop();
+    await f.engine.moveRootLocally(ROOT_A, 'Moved');
+    const handle = vi.spyOn(f.engine.runtime(ROOT_A)!, 'handleChange');
+    await f.vault.writeBinary('Moved/Private/private.bin', new TextEncoder().encode('secret'));
+    await f.engine['changeTail'];
+    await vi.waitFor(() => expect(f.engine['arrivals'].size).toBe(0));
+    await f.engine.rootsSettled();
+    expect.soft(f.api.startUpload).not.toHaveBeenCalled();
+    expect.soft(f.api.applyOps).not.toHaveBeenCalled();
+    expect(handle).not.toHaveBeenCalled();
+    expect(f.engine.rootForPath('Moved/Private/private.bin')).toBeNull();
+    expect(f.engine.rootForPath('Moved/Note.md')).toBe(f.engine.runtime(ROOT_A));
+  });
+
+  it('rechecks the foreign object after the last disk wait without a rename callback', async () => {
+    const f = await withForeignTop('Outside');
+    await f.vault.writeText('Outside/work.bin', 'unsent');
+    await f.vault.writeText('A/Target/work.bin', 'lost');
+    const remove = f.vault.removePermanent.bind(f.vault);
+    let changed = false;
+    vi.spyOn(f.vault, 'removePermanent').mockImplementation(async (...args) => {
+      if (args[0] === 'A/Target/work.bin') {
+        await f.vault.rename('A/Target', 'Replaced');
+        await f.vault.rename('Outside', 'A/Target');
+        changed = true;
+      }
+      await remove(...args);
+    });
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed').catch((error: Error) => {
+      expect(error.message).toContain('boundary changed');
+    });
+    expect(changed).toBe(true);
+    expect(await f.vault.readText('A/Target/work.bin')).toBe('unsent');
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+  });
+
+  it('replaces the foreign handle on a new installation with the same root and store name', async () => {
+    const f = await withForeignTop('Outside');
+    await f.vault.createFolder('A/Private');
+    const other = await openRegistry(f.installId, f.idb, { userId: ROOT_OTHER, serviceUrl: SERVICE_URL });
+    const [old] = await other.roots();
+    await other.deleteRoot(ROOT_W);
+    await other.putRoot({ ...old!, path: 'A/Private' });
+    other.close();
+    await f.vault.writeText('A/Private/work.bin', 'private');
+    f.visibleRoots = f.visibleRoots.slice(1);
+    await f.engine.cleanupRoot(ROOT_A, 'removed');
+    expect(await f.vault.readText('A/Private/work.bin')).toBe('private');
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toHaveLength(1);
+  });
+
+  it('keeps only the actual foreign top through repeated overlapping moves', async () => {
+    const f = await withForeignTop('P/Private');
+    for (let i = 0; i < 10; i++) {
+      for (const [from, to] of [['P', `X/T${i}`], ['X', 'P'], ['P', 'X'], [`X/T${i}`, 'P']] as const) {
+        await f.vault.renameFolderFromVault(from, to);
+        await f.engine['changeTail'];
+      }
+      expect(await f.registry.foreignPlacementPaths()).toEqual(['P/Private']);
+      await f.vault.trash('X');
+    }
+    expect(f.engine.rootForPath('A/Note.md')).toBe(f.engine.runtime(ROOT_A));
+  });
+
   it.each(['foreign', 'provisional', 'pending', 'live', 'deferred', 'journal'])(
     'individual removal respects a vault boundary outside the live index (%s)', async (kind) => {
       const f = await twoRootFixture({ roleA: 'editor' });
@@ -231,7 +465,7 @@ describe('SyncEngine multi-root core', () => {
         }
       }
       await expect(f.engine.runtime(ROOT_A)!.roleGate!.adapter.removePermanent('Keep/Private.md', 'file'))
-        .rejects.toThrow('Unverified root placement');
+        .rejects.toThrow(kind === 'foreign' ? 'Path is outside this root' : 'Unverified root placement');
       expect(await f.vault.readText(path)).toBe('private');
     });
 
@@ -1628,10 +1862,12 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.readText(`${to}/Lost/Secret`)).toBe('unrelated');
   });
 
-  it('can sweep the original parent when a missing survivor is placed for restore in the same operation', async () => {
+  it('defers deleting the original parent while a missing survivor awaits restore', async () => {
     const f = await cleanupFixture();
     await f.vault.trash(f.keep.path);
-    expect(await f.relocateAndSweep(f.lost)).toMatchObject([{ gone: true }]);
+    expect(await f.relocateAndSweep(f.lost)).toMatchObject([{ gone: false }]);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    expect(f.vault.calls.filter((c) => c.method === 'removePermanent')).toEqual([]);
     expect(f.engine.rootRecord(ROOT_OTHER)).toMatchObject({ path: 'Shared with me/Me · Keep', restorePending: true });
     expect(await f.vault.pathExists('Shared with me/Me · Keep')).toBe(false);
   });

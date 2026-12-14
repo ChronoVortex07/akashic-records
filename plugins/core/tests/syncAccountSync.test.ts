@@ -534,7 +534,8 @@ function setup(
   let accountError: string | null = null;
   const registry: Registry = {
     placementRevision: 0, foreignPlacementPaths: async () => [],
-    protectForeignRename: vi.fn(),
+    vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
+    onRegistration: () => () => undefined,
     pendingStops: async () => [],
     retireCleanupPublication: vi.fn(),
     setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),

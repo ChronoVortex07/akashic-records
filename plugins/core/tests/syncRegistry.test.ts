@@ -930,6 +930,7 @@ it('P2b F13 imports only legacy bindings with proven scope and does not resurrec
   own.close();
   const again = await openRegistry(INSTALL_ID, idb, scope);
   expect(await again.roots()).toEqual([]);
+  expect(await again.foreignPlacementPaths()).toEqual([]);
   expect(await again.stopped(ROOT_ID)).toBe(true);
   again.close();
 });

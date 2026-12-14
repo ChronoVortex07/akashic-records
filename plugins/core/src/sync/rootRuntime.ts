@@ -97,6 +97,7 @@ export interface RootRuntimeDeps {
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
   onConfirmedLoss?: (reason: 'removed' | 'left') => void;
+  ensurePlacement?: () => Promise<void>;
   api: RootRuntimeApi;
   store: LocalStore;
   adapter: VaultAdapter;
@@ -156,6 +157,7 @@ export class RootRuntime {
   /** Completion of a role transition. Loss completion belongs to the host. */
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onConfirmedLoss: RootRuntimeDeps['onConfirmedLoss'];
+  private readonly ensurePlacement: RootRuntimeDeps['ensurePlacement'];
   private frozen = false;
   private frozenSnapshot?: UploadSnapshot;
   private frozenFiles?: FilesStatus;
@@ -253,6 +255,7 @@ export class RootRuntime {
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
     this.onConfirmedLoss = deps.onConfirmedLoss;
+    this.ensurePlacement = deps.ensurePlacement;
     this.api = deps.api;
     this.activateFeed = deps.activateFeed;
     this.store = deps.store;
@@ -1271,6 +1274,11 @@ export class RootRuntime {
         }));
       }
       if (generation !== this.generation) return { committed, connected: false };
+      // Do not recreate a missing shared top before discovering it was lost.
+      if (!initial && this.ensurePlacement) {
+        await this.startupStep(this.ensurePlacement());
+        if (generation !== this.generation) return { committed, connected: false };
+      }
       roleGate.restoring = roleGate.role() === 'viewer';
       roleGate.upgradePending = binding.upgradeEpoch !== undefined;
       this.store.setAdmission({ role: roleGate.role(), epoch: binding.upgradeEpoch === undefined

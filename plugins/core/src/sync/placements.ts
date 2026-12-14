@@ -33,6 +33,7 @@ export class PlacementIndex {
     private readonly fileNode: (rootId: string) => { id: string; path: string } | null = () => null,
     pendingItems: readonly PendingLocalItem[] = [],
     includePaths: readonly string[] = [],
+    readonly foreign: (path: string, candidate?: RootRecord) => boolean = () => false,
   ) {
     this.localPaths = localPaths.map((path) => checkedPath(path, true));
     this.includePaths = includePaths.map((path) => checkedPath(path, false));
@@ -88,6 +89,7 @@ export class PlacementIndex {
     for (const placement of this.byDepth) {
       const { record, parts } = placement;
       if (!hasPrefix(vaultParts, parts)) continue;
+      if (this.foreign(vaultParts.join('/'), record)) return null;
       if (this.includePaths.some((path) => hasPrefix(vaultParts, path) &&
         !this.includes.some((item) => item.rootId === record.rootId && sameParts(item.parts, path)))) return null;
       if (this.includes.some((item) => hasPrefix(vaultParts, item.parts) && item.rootId !== record.rootId)) return null;

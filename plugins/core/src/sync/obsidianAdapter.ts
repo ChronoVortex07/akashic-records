@@ -1,7 +1,7 @@
 import { nameKey, validateName } from '@akashic-records/sync-shared';
 import { type App, type EventRef, type TAbstractFile, TFile, TFolder } from 'obsidian';
 
-import { physicalKind, removalSegments, removeAfterCheckpoint, type LocalChange, type LocalDirectoryListing, type LocalEntry,
+import { indexedIdentity, physicalKind, removalSegments, removeAfterCheckpoint, type LocalChange, type LocalDirectoryListing, type LocalEntry,
   type RawVaultAdapter, type RemovalGuard } from './adapter';
 
 function checkedSegments(path: string): string[] {
@@ -23,6 +23,13 @@ export class ObsidianVaultAdapter implements RawVaultAdapter {
   constructor(private readonly app: App) {}
 
   get configDir(): string { return this.app.vault.configDir; }
+
+  placementIdentity(path: string, kind: LocalEntry['kind']) {
+    const vault = this.app.vault;
+    const entry = vault.getAbstractFileByPath(path);
+    if (entry?.path !== path || !(kind === 'folder' ? entry instanceof TFolder : entry instanceof TFile)) return null;
+    return indexedIdentity(entry, (current) => vault.getAbstractFileByPath(current));
+  }
 
   fileRevision(path: string): number | null {
     return this.writing.has(path) ? null : this.revisions.get(path) ?? 0;
