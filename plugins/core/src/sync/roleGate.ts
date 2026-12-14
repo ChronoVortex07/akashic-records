@@ -29,6 +29,11 @@ interface Receipt {
 
 const NOTICE_WINDOW_MS = 10_000;
 
+/** A concurrent write invalidated this sample. No decision about the bytes is possible yet. */
+export class AdmissionChanged extends Error {
+  constructor() { super('Attachment changed during verification'); }
+}
+
 /** One binding's local-write policy, shared by events, startup and transfer admission. */
 export class RoleGate {
   readonly adapter: VaultAdapter;
@@ -244,7 +249,17 @@ export class RoleGate {
    * Never allocate an unbounded file for that possibility. An unprovable retry stays read-only. */
   async oversizedReceipt(path: string, stat: { size: number; mtime: number }): Promise<UnsyncableRecord['disk']> {
     if (!this.upgradePending || stat.size > INTERLEAVED_READ_LIMIT) return stat;
-    return { ...stat, sha256: await this.admissionHash(path, stat) };
+    const sha256 = await this.tryAdmissionHash(path, stat);
+    return sha256 === undefined ? undefined : { ...stat, sha256 };
+  }
+
+  /** Optional evidence. A saved conflict copy or a final handover needs the strict check instead. */
+  async tryAdmissionHash(path: string, stat: { size: number; mtime: number }): Promise<string | undefined> {
+    try { return await this.admissionHash(path, stat); }
+    catch (error) {
+      if (error instanceof AdmissionChanged) return undefined;
+      throw error;
+    }
   }
 
   async admissionHash(path: string, stat: { size: number; mtime: number }): Promise<string> {
@@ -252,13 +267,19 @@ export class RoleGate {
     const stable = async () => {
       const current = await this.adapter.stat(path, true);
       if (revision === null || this.adapter.fileRevision(path) !== revision ||
-        current?.size !== stat.size || current.mtime !== stat.mtime) throw new Error('Attachment changed during verification');
+        current?.size !== stat.size || current.mtime !== stat.mtime) throw new AdmissionChanged();
     };
     const release = await this.byteBudget.read(stat.size);
     try {
       await stable();
-      const bytes = await this.adapter.readBinary(path);
-      if (bytes.length !== stat.size) throw new Error('Attachment changed during verification');
+      let bytes: Uint8Array;
+      try { bytes = await this.adapter.readBinary(path); }
+      catch (error) {
+        // A concurrent removal can fail the read itself. Preserve genuine I/O errors.
+        await stable();
+        throw error;
+      }
+      if (bytes.length !== stat.size) throw new AdmissionChanged();
       const hash = await sha256Bytes(bytes);
       await stable();
       return hash;
@@ -280,7 +301,10 @@ export class RoleGate {
         throw new Error('Cannot verify an oversized attachment during access recovery');
       }
     }
-    const sha256 = await this.admissionHash(row.path, stat);
+    // A tracked editor copy must survive a retry. Untracked bytes can only
+    // inherit a receipt if they still match its digest.
+    const sha256 = 'id' in row ? await this.admissionHash(row.path, stat) : await this.tryAdmissionHash(row.path, stat);
+    if (sha256 === undefined) return undefined;
     if ('id' in row && row.recoverySha256 && sha256 !== row.recoverySha256) {
       throw new Error('Conflict-copy attachment changed during recovery');
     }
@@ -320,7 +344,8 @@ export class RoleGate {
     for (const [path, { sha256, size }] of expected) {
       const revision = this.adapter.fileRevision(path);
       const stat = await this.adapter.stat(path, true);
-      if (revision === null || !stat || (size === undefined ? stat.size > maxFileBytes : stat.size !== size) ||
+      if (revision === null) throw new AdmissionChanged();
+      if (!stat || (size === undefined ? stat.size > maxFileBytes : stat.size !== size) ||
         await this.admissionHash(path, stat) !== sha256) {
         throw new Error(size === undefined ? 'Conflict-copy attachment changed during recovery' :
           'Oversized attachment changed during recovery');
@@ -329,7 +354,7 @@ export class RoleGate {
     }
     return () => {
       for (const [path, revision] of revisions) {
-        if (this.adapter.fileRevision(path) !== revision) throw new Error('Attachment changed during recovery');
+        if (this.adapter.fileRevision(path) !== revision) throw new AdmissionChanged();
       }
       this.retainedOversized.clear();
     };

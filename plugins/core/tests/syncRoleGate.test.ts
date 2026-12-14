@@ -30,6 +30,45 @@ async function fixture(role: Binding['role'] = 'viewer') {
 }
 
 describe('RoleGate', () => {
+  it('does not stamp or retain oversized bytes that change during admission', async () => {
+    const { gate, vault, store } = await fixture('editor');
+    await gate.initialize({ ...(await store.getBinding())!, upgradeEpoch: 2, roleEpoch: 2 });
+    gate.upgradePending = true;
+    const path = 'large.bin';
+    await vault.writeText(path, 'own');
+    const stat = (await vault.stat(path))!;
+    const disk = await gate.oversizedReceipt(path, stat);
+    expect(disk?.sha256).toBeDefined();
+    const read = vault.readBinary.bind(vault);
+    vi.spyOn(vault, 'readBinary').mockImplementation(async (path) => {
+      const bytes = await read(path);
+      await vault.writeText(path, 'new');
+      return bytes;
+    });
+    expect((await gate.oversizedReceipt(path, stat))?.sha256).toBeUndefined();
+    expect(await gate.retainedFileAdmission({ path, disk, reason: 'too-large', nodeId: '4'.repeat(32),
+      kind: 'file', admission: { role: 'editor', epoch: 2 } }, await vault.stat(path))).toBeUndefined();
+  });
+
+  it('recognizes a file removed during the admission read', async () => {
+    const { gate, vault } = await fixture();
+    const stat = (await vault.stat('Note.md'))!;
+    const read = vault.readBinary.bind(vault);
+    vi.spyOn(vault, 'readBinary').mockImplementationOnce(async (path) => {
+      await vault.trash(path);
+      return read(path);
+    });
+    expect(await gate.tryAdmissionHash('Note.md', stat)).toBeUndefined();
+  });
+
+  it('propagates an adapter failure even with the same message as an unstable hash', async () => {
+    const { gate, vault } = await fixture('editor');
+    gate.upgradePending = true;
+    const failure = new Error('Attachment changed during verification');
+    vi.spyOn(vault, 'readBinary').mockRejectedValueOnce(failure);
+    await expect(gate.oversizedReceipt('Note.md', (await vault.stat('Note.md'))!)).rejects.toBe(failure);
+  });
+
   it('restores a visible viewer edit under .trash inside a placed root', async () => {
     const f = await fixture();
     const binding = (await f.store.getBinding())!;

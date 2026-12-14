@@ -22,6 +22,7 @@ import { FileManager, type FileManagerDeps, type FileManagerStartState } from '.
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type CleanupIntent, type Registry, type RootRecord } from '../src/sync/registry';
+import { RoleGate } from '../src/sync/roleGate';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions } from '../src/sync/rootActions';
 import { RootRuntime } from '../src/sync/rootRuntime';
@@ -258,6 +259,44 @@ describe('SyncEngine multi-root core', () => {
     f.visibleRoots = f.visibleRoots.slice(0, 1);
     await f.engine.cleanupRoot(ROOT_B, 'removed');
     expect(await f.vault.pathExists('B')).toBe(false);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+  });
+
+  it('binds a user-restored top on Move back through restart and cleanup elsewhere', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    // Revocation sweeps untracked content only for a shared placement.
+    await f.registry.putRoot({ ...(await f.registry.roots())[1]!, role: 'editor', ownerName: 'Owner' });
+    f.visibleRoots = f.visibleRoots.map((root) => ({ ...root, role: 'editor', ownerName: 'Owner' }));
+    const store = await openLocalStore('store-a', f.idb);
+    await seedSyncedNote(store, NOTE_A, 'alpha');
+    store.close();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions } = actionFixture(f, async () => {
+      // The user recreates the folder while the prompt is open. No plugin creation hook.
+      await f.vault.createFolder('A');
+      f.vault.emit({ type: 'create', kind: 'folder', path: 'A' });
+      expect(await liveTop(f.engine, ROOT_A)).toBeNull();
+      expect((await f.registry.roots())[0]?.rejectedFolderCtime).toBe(await f.vault.folderCreatedAt('A'));
+      return 'move-back';
+    });
+    f.engine.setRootActions(actions);
+    await f.vault.trash('A');
+    emitDeletes(f.vault, ['A', 'A/Note.md']);
+    f.clock.advance(250);
+    await f.engine['changeTail'];
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    expect.soft((await f.registry.roots())[0]?.rejectedFolderCtime).toBeUndefined();
+    expect.soft(await liveTop(f.engine, ROOT_A)).toBe('A');
+    actions.stop();
+    await f.engine.stop();
+
+    const { engine } = engineFixture(f);
+    await engine.startAll(); await engine.rootsSettled();
+    expect.soft(await liveTop(engine, ROOT_A)).toBe('A');
+    await f.vault.writeText('B/Untracked.bin', 'extra');
+    f.visibleRoots = f.visibleRoots.slice(0, 1);
+    await engine.cleanupRoot(ROOT_B, 'removed');
+    expect.soft(await f.vault.pathExists('B')).toBe(false);
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
@@ -3016,6 +3055,37 @@ describe('SyncEngine multi-root core', () => {
     expect(getTree).toHaveBeenCalledWith(ROOT_B);
     expect(await vault.pathExists(`${path}/Daily.md`)).toBe(true);
     expect(await f.engine.nodeIdForPath(`${path}/Daily.md`)).toBe(NOTE_B);
+  });
+
+  it.each(['first', 'every'])('restores a viewer note changed during hashing (%s attempt)', async (when) => {
+    const f = await twoRootFixture({ roleA: 'viewer' });
+    const store = await openLocalStore('store-a', f.idb);
+    await seedSyncedNote(store, NOTE_A, 'alpha');
+    store.close();
+    const read = f.vault.readBinary.bind(f.vault);
+    let attempts = 0;
+    let verifying = false;
+    const hash = RoleGate.prototype.admissionHash;
+    vi.spyOn(RoleGate.prototype, 'admissionHash').mockImplementation(async function (this: RoleGate, ...args) {
+      verifying = true;
+      try { return await hash.apply(this, args); } finally { verifying = false; }
+    });
+    vi.spyOn(f.vault, 'readBinary').mockImplementation(async (path) => {
+      const bytes = await read(path);
+      if (verifying && path === 'A/Note.md') {
+        attempts++;
+        // Change revision and mtime after the bytes are read, before the second stability check.
+        if (attempts === 1 || when === 'every') await f.vault.writeText(path, 'edit' + attempts);
+      }
+      return bytes;
+    });
+    const restore = vi.spyOn(DocManager.prototype, 'restoreSynced');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    expect(f.engine.status().roots.get(ROOT_A)?.state).toBe('live');
+    expect(attempts).toBe(when === 'first' ? 2 : 3);
+    expect(restore).toHaveBeenCalledWith(NOTE_A);
+    expect(await f.vault.readText('A/Note.md')).toBe('alpha');
+    expect(await f.engine.runtime(ROOT_A)!.store.noteUploads()).toEqual([]);
   });
 
   it('accepting an invitation to a mounted nested root keeps it at its mount', async () => {

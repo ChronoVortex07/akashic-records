@@ -2683,6 +2683,7 @@ export class SyncEngine {
           held.runtime.cleanupFrozen || !isCurrent()) return;
       const restored = { ...current };
       delete restored.restorePending;
+      this.livePlacements.restored(current);
       await this.updateRootRecord(restored, isCurrent);
     });
   }

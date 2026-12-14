@@ -2738,6 +2738,31 @@ describe('TreeSync file adoption recovery', () => {
     }
   });
 
+  it('skips adoption of an unstable oversized receipt until the bytes can be verified', async () => {
+    const store = await makeStore();
+    const path = 'scan.pdf';
+    const adapter = new MemoryVault({ [path]: 'data' });
+    const disk = { ...(await adapter.stat(path))!, sha256: await sha256Bytes(await adapter.readBinary(path)) };
+    await store.mutate({ putUnsyncable: [{ path, disk, nodeId: NOTE_ID, kind: 'file', reason: 'too-large' }] });
+    const roleGate = new RoleGate({ adapter, store, clock: { now: () => 0 }, notice: vi.fn(),
+      tree: { trackedNodes: () => new Map(), restore: vi.fn() } });
+    const api = fileApi();
+    const tree = new TreeSync({ store, adapter, roleGate, api, docs: new RecordingDocs(), files: new RecordingFiles(),
+      vaultId: VAULT_ID, deviceName: 'Phone', maxFileBytes: () => 10 });
+    const read = adapter.readBinary.bind(adapter);
+    vi.spyOn(adapter, 'readBinary').mockImplementationOnce(async (path) => {
+      const bytes = await read(path);
+      await adapter.writeText(path, 'data');
+      return bytes;
+    });
+    try {
+      expect((await tree.adoptUntrackedFiles()).created).toBe(0);
+      expect(api.applyOps).not.toHaveBeenCalled();
+      expect(await store.unsyncable()).toMatchObject([{ path, disk }]);
+      expect((await tree.adoptUntrackedFiles()).created).toBe(1);
+    } finally { tree.dispose(); roleGate.dispose(); store.close(); }
+  });
+
   it('preserves an oversized untracked occupant without allocating its bytes', async () => {
     const store = await makeStore();
     const adapter = new MemoryVault({ 'scan.pdf': 'oversized' });

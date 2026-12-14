@@ -1,5 +1,5 @@
 import { containsPath } from './accessCleanup';
-import type { LocalChange, RawVaultAdapter } from './adapter';
+import type { LocalChange, PlacementIdentity, RawVaultAdapter } from './adapter';
 import { replacementAt, type Registry, type RootRecord, type VaultPlacements } from './registry';
 
 /** One engine lifetime. A fresh engine binds from disk before recovering
@@ -21,19 +21,30 @@ export class LivePlacements {
       const identity = this.adapter.placementIdentity(root.path, root.kind);
       this.snapshot.bindings.set(key, { root, own, identity, awaitingCreation: !identity });
     });
-    const offCreated = this.adapter.onPlacementCreated((path, kind, identity) => {
-      // The plugin created a missing top during startup, Move back or survivor
-      // restore. Never displace a live object that is already somewhere else.
-      for (const binding of this.snapshot.bindings.values()) {
-        if (!binding.own || binding.root.kind !== kind || binding.root.path !== path ||
-          binding.identity?.currentPath() != null) continue;
-        binding.identity = identity;
-        delete binding.replacement;
-        this.generation++;
-      }
-    });
+    const offCreated = this.adapter.onPlacementCreated((path, kind, identity) => this.bind(path, kind, identity));
     this.signal.addEventListener('abort', this.unregister, { once: true });
     this.signal.addEventListener('abort', offCreated, { once: true });
+  }
+
+  /** Move back also confirms a folder the user put back before we could create it. */
+  restored(record: RootRecord): void {
+    if (record.kind !== 'folder') return;
+    const identity = this.adapter.placementIdentity(record.path, record.kind);
+    if (identity) this.bind(record.path, record.kind, identity, record);
+  }
+
+  private bind(path: string, kind: RootRecord['kind'], identity: PlacementIdentity, restored?: RootRecord): void {
+    for (const binding of this.snapshot.bindings.values()) {
+      const { root } = binding;
+      // Never displace a live object that is already somewhere else.
+      if (!binding.own || root.kind !== kind || root.path !== path || binding.identity?.currentPath() != null ||
+        restored && (root.rootId !== restored.rootId || root.storeName !== restored.storeName)) continue;
+      binding.identity = identity;
+      delete binding.replacement;
+      this.generation++;
+      // A concurrent refresh may still be recording the replacement's creation time.
+      if (restored) this.revision = -1;
+    }
   }
 
   /** An installation can have committed its row before its first local binding. */

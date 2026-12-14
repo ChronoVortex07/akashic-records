@@ -28,7 +28,7 @@ import { isSharedBinding, type Binding, type LocalNode, type LocalStore } from '
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { ThumbnailService } from './thumbnails';
 import { TransferLane } from './transferLane';
-import { RoleGate } from './roleGate';
+import { AdmissionChanged, RoleGate } from './roleGate';
 import { TreeSync, ownedTreeNodes, type TreeApi, type TreeRefusal, type TreeSyncHost } from './tree';
 import { collectUploads, discardSuffix, uploadRows, type ObservedPaths, type UploadEntry, type UploadHashes, type UploadSnapshot } from './uploadStatus';
 
@@ -439,7 +439,9 @@ export class RootRuntime {
         const binding = this.binding;
         if (binding === null) return;
         const generation = ++this.generation;
-        this.beginAttachmentsReady(generation);
+        // A deferred handover still owns the original startup waiters.
+        if (this.attachmentsReadyState?.phase === 'pending') this.attachmentsReadyState.generation = generation;
+        else this.beginAttachmentsReady(generation);
         await this.startNow(binding, generation);
         return;
       }
@@ -1118,10 +1120,13 @@ export class RootRuntime {
 
   /** A note file matching its last synced text, or a text the plugin knows the file is behind on, holds no own edit. */
   private async noteFileUnchanged(gate: RoleGate, node: LocalNode): Promise<boolean> {
-    const stat = await this.adapter.stat(node.path, true);
-    if (!stat) return false;
-    const hash = await gate.admissionHash(node.path, stat);
-    return hash === node.syncedSha256 || node.fileBehind?.includes(hash) === true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const stat = await this.adapter.stat(node.path, true);
+      if (!stat) return false;
+      const hash = await gate.tryAdmissionHash(node.path, stat);
+      if (hash !== undefined) return hash === node.syncedSha256 || node.fileBehind?.includes(hash) === true;
+    }
+    return false;
   }
 
   private followLifecycle(signal: AbortSignal): void {
@@ -1930,6 +1935,14 @@ export class RootRuntime {
       return { committed, connected };
     } catch (error) {
       if (generation !== this.generation) return { committed, connected: false };
+      if (error instanceof AdmissionChanged && initial === undefined) {
+        // A tracked editor copy needs proof before handover. Retire the managers
+        // before disposal so their interruption cannot fail status or readiness.
+        const retired = ++this.generation;
+        await this.startupStep(this.stopComponents());
+        if (retired === this.generation) this.scheduleAccessRetry();
+        return { committed, connected: false };
+      }
       this.rejectAttachmentsReady(generation, error);
       const message = error instanceof Error ? error.message : 'Note synchronization failed';
       const state = error instanceof SyncApiError && (error.kind === 'network' || error.kind === 'unavailable')

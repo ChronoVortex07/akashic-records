@@ -16,6 +16,7 @@ import { FileManager, type FileManagerDeps } from '../src/sync/files';
 import { DocManager } from '../src/sync/docs';
 import { sha256Bytes } from '../src/sync/hash';
 import { migrateLegacyBinding, openRegistry, type Registry, type RootRecord } from '../src/sync/registry';
+import { AdmissionChanged, RoleGate } from '../src/sync/roleGate';
 import type { ThumbnailRenderer } from '../src/sync/thumbnailRenderer';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TreeSync } from '../src/sync/tree';
@@ -2590,6 +2591,33 @@ describe('SyncEngine lifecycle', () => {
     return { f, path, original, apply, upgrade };
   }
 
+  it('waits for stable handover bytes and retries without failing startup or releasing writes', async () => {
+    const { f, path, apply, upgrade, original } = await tooLargeRetry();
+    const verify = RoleGate.prototype.verifyHandover;
+    vi.spyOn(RoleGate.prototype, 'verifyHandover').mockImplementationOnce(async function (this: RoleGate, limit) {
+      const read = f.vault.readBinary.bind(f.vault);
+      const writing = vi.spyOn(f.vault, 'readBinary').mockImplementation(async (file) => {
+        const bytes = await read(file);
+        if (file === path) await f.vault.writeText(path, new TextDecoder().decode(original));
+        return bytes;
+      });
+      try { return await verify.call(this, limit); } finally { writing.mockRestore(); }
+    });
+    await f.start(upgrade);
+    // Include the status refresh queued when the old attachment manager was disposed.
+    await runtimeOf(f.engine)['refreshing'];
+    expect(f.engine.isReadOnly(path)).toBe(true);
+    expect(f.engine.getStatus().state).toBe('starting');
+    expect((await f.store.getBinding())?.accessReset).toBe(true);
+    const ready = runtimeOf(f.engine).attachmentsReady();
+    (f.clock as FakeClock).advance(1_000);
+    await ready;
+    expect(f.engine.isReadOnly(path)).toBe(false);
+    expect(await f.vault.readBinary(path)).toEqual(original);
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.api.startUpload).not.toHaveBeenCalled();
+  });
+
   it.each(['bad', 'different size'])('keeps oversized admission bound to its digest through the last viewer removal (%s)', async (replacement) => {
     const { f, path, apply, upgrade } = await tooLargeRetry();
     const read = vi.spyOn(f.vault, 'readBinary');
@@ -2795,7 +2823,9 @@ describe('SyncEngine lifecycle', () => {
     expect(f.engine.isReadOnly(path)).toBe(false);
   });
 
-  it.each(['node', 'transfer', 'replaced copy', 'checkpoint copy'])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
+  it.each([
+    'node', 'transfer', 'replaced copy', 'checkpoint copy', 'unstable source', 'unstable copy',
+  ])('keeps the editor file when a remote create reuses its path on upgrade retry (%s)', async (stamp) => {
     const server = { ...fileNodeView(), id: 'b'.repeat(32),
       content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('remote'), size: 6 } };
     const copy = 'scan (from Laptop).pdf';
@@ -2853,7 +2883,24 @@ describe('SyncEngine lifecycle', () => {
       expect(created).toBeUndefined();
       return;
     }
+    const unstable = stamp === 'unstable source' ? server.name : stamp === 'unstable copy' ? copy : undefined;
+    if (unstable) {
+      const hash = RoleGate.prototype.admissionHash;
+      const sample = vi.spyOn(RoleGate.prototype, 'admissionHash').mockImplementation(async function (this: RoleGate, path, stat) {
+        if (path !== unstable) return hash.call(this, path, stat);
+        sample.mockRestore();
+        throw new AdmissionChanged();
+      });
+    }
     await f.start({ ...binding(f.server), role: 'editor', roleEpoch: 2, upgradeEpoch: 2, accessReset: true });
+    if (unstable) {
+      await runtimeOf(f.engine)['refreshing'];
+      expect(f.engine.getStatus().state).toBe('starting');
+      expect(f.engine.isReadOnly(unstable)).toBe(true);
+      expect(f.vault.binary(unstable)).toEqual(editor);
+      expect(f.api.startUpload).not.toHaveBeenCalled();
+      (f.clock as FakeClock).advance(1_000);
+    }
     await runtimeOf(f.engine).attachmentsReady();
     expect(f.vault.binary(server.name)).toEqual(shared);
     expect(f.vault.binary(copy)).toEqual(editor);

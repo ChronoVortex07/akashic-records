@@ -695,9 +695,12 @@ export class TreeSync {
       const stats = await this.adapter.stat(path, true);
       if (stats === null) return null;
       if (recoverySha256) {
-        if (stats.size !== receipt?.disk?.size || await this.roleGate?.admissionHash(path, stats) !== recoverySha256) {
+        if (stats.size !== receipt?.disk?.size || !this.roleGate) {
           throw new Error('Oversized attachment changed during recovery');
         }
+        const hash = await this.roleGate.tryAdmissionHash(path, stats);
+        if (hash === undefined) return null;
+        if (hash !== recoverySha256) throw new Error('Oversized attachment changed during recovery');
         if (stats.size > this.maxFileBytes()) {
           if (receipt.disk.mtime !== stats.mtime) {
             const updated = { ...receipt, disk: { ...stats, sha256: recoverySha256 } };
@@ -710,7 +713,7 @@ export class TreeSync {
       }
       if (stats.size > this.maxFileBytes()) {
         const status: UnsyncableRecord = {
-          path, kind, reason: 'too-large', disk: await this.roleGate?.oversizedReceipt(path, stats) ?? stats,
+          path, kind, reason: 'too-large', disk: this.roleGate ? await this.roleGate.oversizedReceipt(path, stats) : stats,
           ...(admission && { admission }),
           nodeId: options?.nodeId ?? this.unsyncableByPath.get(path)?.nodeId ?? newId(),
         };
