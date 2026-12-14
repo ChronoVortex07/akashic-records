@@ -16,14 +16,30 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
 - Server roll needed when shipped: **schema 10** (companion coverage) + sync-server internal `POST /documents/flush-dirty`
   (runbook section added). Bundle guard raised to **900 KB** (owner, 2026-12-13).
 - Gate: `ch run scripts/check.sh` all green at `5bb063b`. CPU-limited e2e: `E2E_CPUS=0.5 E2E_SUITES="sharing nesting"`.
-- **Open after the final review + one fix wave:** 2 Critical (server: a skipped waiting selection can retain an unearned
-  manager role; cleanup: a removal uses stale physical metadata after async content verification) and ~12 Important.
-  Every ruling, parked finding and the residual list: git-ignored SDD ledger
-  `.superpowers/sdd/2026-12-13-no-trace-access/progress.md` (+ `final-*-review.out`, `final-*-rereview.out`). Keep it.
+- **Residual Criticals round DONE 2026-12-14 (owner: fix first, before piece 2), fast-forwarded into local `main` at
+  `142fb44`; full gate `ch run scripts/check.sh` "all gates passed".** Ledger `.superpowers/sdd/2026-12-14-piece1-criticals/progress.md`
+  (rulings R0–R5). Fixed + reviewed:
+  - server `ddefc0b`: a coverage contribution never exceeds the role its supplier granted (+3 sibling paths) — review clean;
+  - plugin `90e0870`: removal re-proves identity from a fresh stat AFTER the digest;
+  - plugin `c4c8c7d` → `afe1ab5` (C2, was mis-tallied as Important): live roots located by vault object identity at
+    deletion time (R1); an unlocated root only defers sweeping UNTRACKED leftovers, never tracked removal or ordinary
+    sync (R3); stale pre-account registry copies retired on open; also blocks a stale foreign record routing another
+    account's file into the active root as an upload (pre-existing, confirmed);
+  - plugin `142fb44`: the role-change pass no longer fails the root start when a note changes while hashed (root cause of
+    the intermittent `keeps it at its mount` test, ~12–28% of nine-suite runs, also on old main; now 0/65); Move back
+    rebinds a user-restored folder.
+  - Documented residual (R4, covered by the owner's "anything else put inside it" call): a folder moved INTO a shared
+    folder with a file manager (Obsidian closed or not) is indistinguishable from new files there and is removed on
+    revocation. Parked Minor (R5): `verifyHandover` checks `revision === null` before `!stat` → a contrived upgrade-retry
+    case retries quietly instead of a hard error (fix: check `!stat` first).
+  - Codex refused two reviews of this material on its content filter; reviews of C2 rounds went to Claude Opus.
+- Still open from the piece 1 final review: ~12 Important (list in `.superpowers/sdd/2026-12-13-no-trace-access/progress.md`).
 - DocManager persistence-under-faults hardening is a separate follow-up (Task 6b fault matrix reverted; design in the ledger).
-- Piece 2 (managed media in `Akashic Media/`) is mid-brainstorm: decided = attachments belong to the note, reserved
-  folder, "Tidy up media" on request, unused media gone after 24 h; OPEN = folder naming (id folder + title label vs
-  frozen title vs renamed with the note).
+- **Piece 2 (managed media) DESIGNED + PLANNED, branch `managed-media` (rebased on `142fb44`):** spec
+  `docs/superpowers/specs/2026-12-14-managed-media-design.md` (owner-approved as written), plan
+  `docs/superpowers/plans/2026-12-14-managed-media.md` (44 tasks, schema 11, bundle guard → 1 MB in Task 1). Owner:
+  run in TWO STAGES, subagent-driven with Astra — stage 1 = Tasks 1–34 + Task 42 + whole-branch review; stage 2 =
+  Tasks 35–41, 43, 44 + second review.
 
 ## State (Phase 0, 2026-12-01)
 
