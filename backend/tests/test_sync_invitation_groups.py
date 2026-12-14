@@ -58,6 +58,9 @@ class InvitationGroupCase:
         with self.database.connect() as conn:
             return [tuple(row) for row in conn.execute(sql, parameters)]
 
+    def roles(self, user_id: str) -> dict[str, VaultRole]:
+        return {root.id: root.role for root in self.roots.list_roots(user_id, 7)}
+
     def coverage(self) -> list[tuple]:
         return self.rows(
             """SELECT c.lead_share_id, member.vault_id FROM companion_coverage AS c
@@ -742,6 +745,127 @@ def test_surviving_selection_cannot_regain_a_role_it_never_had_or_lost(
     assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[IMAGE] == "viewer"
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
     assert case.roots.list_roots(ANA, 7) == []
+
+
+def test_skipped_waiting_selection_cannot_keep_a_temporary_manager_role(invitation_group_case):
+    case = invitation_group_case
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager")
+    note_b, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, note_b.id)
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "viewer")
+    image, = case.shares.my_invitations(ANA)
+
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE])
+    accepted = case.shares.accept(ANA, SESSION, image.id)
+    assert accepted.role is VaultRole.VIEWER
+
+    note_a = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=note_a, name="A.md", kind="file")
+    case.shares.invite(OWNER, SESSION, note_a, "ana@example.com", "manager", [IMAGE])
+    temporary, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, temporary.id)
+    assert case.roles(ANA)[IMAGE] == "manager"
+    contributions = case.rows("SELECT * FROM companion_coverage ORDER BY 1")
+
+    case.shares.remove(OWNER, SESSION, note_a, ANA)
+
+    assert case.roles(ANA) == {LEAD: "manager", IMAGE: "viewer"}
+    assert contributions == sorted([(note_b.id, image.id, "viewer"), (temporary.id, image.id, "manager")])
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["raise-after-accept", "merge-at-accept"])
+def test_skipped_selection_respects_a_waiting_role_reduced_before_acceptance(
+    invitation_group_case, merge,
+):
+    case = invitation_group_case
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [ATTACHMENT])
+    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "manager", [IMAGE])
+    group, = case.shares.my_invitations(ANA)
+    (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (ATTACHMENT,))
+    make_share(case.database, OUTER, ANA, "viewer")
+    case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "viewer", [IMAGE])
+    other = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=other, name="Other.md", kind="file")
+    case.shares.invite(OWNER, SESSION, other, "ana@example.com", "manager", [IMAGE])
+    skipped, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == other]
+
+    # The waiting image can itself select a file already held at manager.
+    file = "16" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=file, name="File.pdf", kind="file")
+    held = make_share(case.database, file, ANA, "manager")
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [file])
+
+    # The other invitation still waits. Only the active viewer supports the image.
+    case.shares.withdraw(OWNER, SESSION, ATTACHMENT, middle)
+    assert case.rows("SELECT role FROM vault_shares WHERE vault_id = ?", (IMAGE,)) == [("viewer",)]
+
+    make_share(case.database, ATTACHMENT, ANA, "manager")
+    if merge:
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    case.shares.accept(ANA, SESSION, group.id)
+    case.shares.accept(ANA, SESSION, skipped.id)
+    if not merge:
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    assert case.roles(ANA)[IMAGE] == "manager"
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    assert case.rows(
+        "SELECT role FROM companion_coverage WHERE companion_share_id = ?", (held,),
+    ) == [("viewer",)]
+
+
+@pytest.mark.parametrize("downgrade", ["set_role", "remove"])
+def test_skipped_selection_respects_a_direct_downgrade_while_the_note_waits(
+    invitation_group_case, downgrade,
+):
+    case = invitation_group_case
+    make_share(case.database, IMAGE, ANA, "viewer")
+    make_share(case.database, ATTACHMENT, ANA, "manager")
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE])
+    skipped, = case.shares.my_invitations(ANA)
+    if downgrade == "set_role":
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    else:
+        case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+        make_share(case.database, ATTACHMENT, ANA, "manager")
+    case.shares.accept(ANA, SESSION, skipped.id)
+    assert case.roles(ANA)[IMAGE] == "viewer"
+
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    assert case.roles(ANA)[IMAGE] == "manager"
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+
+    assert case.roles(ANA)[IMAGE] == "viewer"
+
+
+@pytest.mark.parametrize("operation", ["invite", "grant_companions"])
+def test_skipped_selection_cannot_copy_an_inherited_role_to_a_direct_share(
+    invitation_group_case, operation,
+):
+    case = invitation_group_case
+    with case.database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (OUTER, IMAGE))
+    supplier = make_share(case.database, LEAD, ANA, "manager")
+    image = make_share(case.database, IMAGE, ANA, "editor")
+    make_share(case.database, OUTER, ANA, "manager")
+
+    if operation == "invite":
+        case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE])
+    else:
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    case.shares.remove(OWNER, SESSION, OUTER, ANA)
+    assert case.roles(ANA)[IMAGE] == "editor"
+
+    temporary = make_share(case.database, ATTACHMENT, ANA, "manager")
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    assert case.roles(ANA)[IMAGE] == "manager"
+    contributions = case.rows("SELECT * FROM companion_coverage ORDER BY 1")
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+
+    assert case.roles(ANA)[IMAGE] == "editor"
+    assert contributions == sorted([(supplier, image, "editor"), (temporary, image, "manager")])
 
 
 @pytest.mark.parametrize("operation", ["invite", "grant_companions"])

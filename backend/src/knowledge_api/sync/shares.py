@@ -176,8 +176,15 @@ class ShareService:
 
     @staticmethod
     def _record_coverage(
-        conn: sqlite3.Connection, lead_share_id: str, companion_share_id: str, role: VaultRole,
+        conn: sqlite3.Connection, lead_share_id: str, companion_share_id: str, offered_role: VaultRole,
     ) -> None:
+        # A skipped invitation or inherited access can leave the direct share
+        # below the offer. A later raise by another supplier cannot count here.
+        member = conn.execute(
+            "SELECT role FROM vault_shares WHERE id = ?", (companion_share_id,),
+        ).fetchone()
+        role = min(offered_role, VaultRole(member["role"]), key=policy._ROLE_RANK.__getitem__)
+
         # Merging two invitations can collapse two selections onto the same pair.
         conn.execute(
             """INSERT INTO companion_coverage(lead_share_id, companion_share_id, role)
@@ -185,6 +192,21 @@ class ShareService:
                ON CONFLICT(lead_share_id, companion_share_id) DO UPDATE SET role = excluded.role
                WHERE excluded.role = 'manager' OR companion_coverage.role = 'viewer'""",
             (lead_share_id, companion_share_id, role),
+        )
+
+    @staticmethod
+    def _limit_pending_coverage(conn: sqlite3.Connection, share_id: str, role: VaultRole) -> None:
+        # A selection is provisional while either membership waits. If either
+        # offer falls before acceptance, a later raise cannot restore it.
+        conn.execute(
+            """UPDATE companion_coverage AS c SET role = :role
+               WHERE (c.companion_share_id = :share OR c.lead_share_id = :share)
+                 AND (:role = 'viewer' OR c.role = 'manager')
+                 AND EXISTS (
+                     SELECT 1 FROM vault_shares
+                     WHERE id IN (c.lead_share_id, c.companion_share_id) AND status = 'waiting'
+                 )""",
+            {"share": share_id, "role": role},
         )
 
     @staticmethod
@@ -597,19 +619,10 @@ class ShareService:
                              AND status = 'active'""",
                         (root_id, grantee["user_id"]),
                     ).fetchone()
-                    if existing is not None:
-                        self._record_coverage(conn, grantee["id"], existing["id"], role)
                     held = policy.vault_role(conn, grantee["user_id"], root_id)
-                    held_roles = ([] if held is None else [held]) + (
-                        [] if existing is None else [VaultRole(existing["role"])]
-                    )
-                    if (
-                        held_roles
-                        and max(policy._ROLE_RANK[item] for item in held_roles)
-                        >= policy._ROLE_RANK[role]
-                    ):
-                        continue
                     if existing is None:
+                        if self._holds_at_least(held, None, role):
+                            continue
                         member_id = secrets.token_hex(16)
                         conn.execute(
                             """INSERT INTO vault_shares
@@ -628,9 +641,11 @@ class ShareService:
                                 format_utc(now_value + INVITATION_TTL),
                             ),
                         )
-                        self._record_coverage(conn, grantee["id"], member_id, role)
                     else:
-                        self._raise_share(conn, existing["id"], role, now)
+                        member_id = existing["id"]
+                        if not self._holds_at_least(held, existing["role"], role):
+                            self._raise_share(conn, member_id, role, now)
+                    self._record_coverage(conn, grantee["id"], member_id, role)
             notifications = apply_access_change(
                 conn,
                 before,
@@ -674,6 +689,7 @@ class ShareService:
                 self._audit_change(conn, "withdrawn", actor_id, session_id, member)
             else:
                 if role != member["role"]:
+                    self._limit_pending_coverage(conn, member["id"], role)
                     member = conn.execute(
                         "UPDATE vault_shares SET role = ?, updated_at = ? WHERE id = ? RETURNING *",
                         (role, now, member["id"]),
@@ -771,6 +787,7 @@ class ShareService:
                 # Lower the existing contributions as well as their materialized
                 # maximum. A later, temporary raise must not revive the old role.
                 if policy._ROLE_RANK[granted_role] < policy._ROLE_RANK[VaultRole(row["role"])]:
+                    self._limit_pending_coverage(conn, row["id"], granted_role)
                     conn.execute(
                         """UPDATE companion_coverage SET role = :role
                            WHERE companion_share_id = :member AND (:role = 'viewer' OR role = 'manager')
@@ -853,6 +870,7 @@ class ShareService:
         before = capture_access(conn, root_ids)
         for member, role in changes:
             if role is not None:
+                self._limit_pending_coverage(conn, member["id"], role)
                 conn.execute(
                     "UPDATE vault_shares SET role = ?, updated_at = ? WHERE id = ?",
                     (role, now, member["id"]),
@@ -1028,11 +1046,11 @@ class ShareService:
                         (member["vault_id"], user_id),
                     ).fetchone()
                 if active is not None:
-                    self._merge_coverage(conn, member["id"], active["id"])
                     active_role = VaultRole(active["role"])
                     invited_role = VaultRole(member["role"])
                     if policy._ROLE_RANK[active_role] < policy._ROLE_RANK[invited_role]:
                         self._raise_share(conn, active["id"], invited_role, now)
+                    self._merge_coverage(conn, member["id"], active["id"])
                     if member["id"] == lead["id"] and active["grant_origin"] != "companion":
                         independent_role = max(
                             independent_role, VaultRole(active["independent_role"] or active["role"]),
