@@ -31,7 +31,6 @@ import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { EmbedIndexes, verifiedLinks } from './sync/embedIndexes';
 import { NotDownloadedIndex, registerDownloadButtons } from './sync/embeds';
-import { resolvePlaceholdersBeforeUnbind } from './sync/files';
 import { SyncEngine, type EngineStatus, type OpenNotesSource, type SyncStatus } from './sync/engine';
 import { ObsidianVaultAdapter } from './sync/obsidianAdapter';
 import { classify } from './sync/paths';
@@ -1507,16 +1506,13 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (binding === null) return;
     const confirmed = await confirmAction(
       this.app,
-      isSharedBinding(binding)
-        ? `Stop syncing ‘${binding.vaultName}’ on this device? Its files will be removed from this vault.`
-        : 'Sync stops on this device. Your files stay here and on the server.',
+      `Stop syncing ‘${binding.vaultName}’ on this device?`,
     );
     if (!confirmed || this.disposed || this.syncBinding !== binding) return;
     this.closeSyncModals();
     if (this.syncEngine !== null) await this.syncEngine.stopRoot(binding.vaultId, 'stop');
-    else if (isSharedBinding(binding)) {
-      // Use the same journal and placement protections without starting a feed,
-      // opening editors or requiring a connection. Retirement still cancels it.
+    else {
+      // Retire the same registration and store without starting a feed or opening editors.
       const legacyStoreName = `akashic-records-sync:${this.installId}`;
       const engine = new SyncEngine({
         api: this.createSyncApi(), registry: this.syncRegistry, adapter: this.vaultAdapter, legacyStoreName,
@@ -1526,19 +1522,11 @@ export default class AkashicRecordsPlugin extends Plugin {
         createThumbnailRenderer: () => createBrowserThumbnailRenderer(this.app),
       });
       this.syncEngine = engine;
-      try { await engine.stopLegacyShare(binding); }
+      try { await engine.stopLegacyBinding(binding); }
       finally {
         if (this.syncEngine === engine) this.syncEngine = null;
         await engine.stop();
       }
-    } else {
-      const store = await this.openSyncStore();
-      const check = () => {
-        if (this.disposed || this.syncBinding !== binding) throw new Error('Sync binding changed during turn-off');
-      };
-      await resolvePlaceholdersBeforeUnbind(store, this.vaultAdapter, check);
-      check();
-      await store.clear();
     }
     if (this.disposed || this.syncBinding !== binding) return;
     this.filesSummaryNoticeShown = false;

@@ -39,7 +39,6 @@ export interface RootActionEngine extends CompanionEngine {
   leaveOnline(rootId: string): boolean;
   postLeave(rootId: string, send: () => Promise<void>): Promise<LeaveOutcome | 'changed'>;
   rollbackRootSetup(rootId: string): Promise<void>;
-  placeholderCount(rootId: string): number;
   refreshPlacements(): Promise<void>;
   prepareLocalSubtree(rootId: string, rel: string): Promise<void>;
   commitLocalSubtree(rootId: string, rel: string, preparing: boolean): Promise<boolean | 'refused'>;
@@ -523,11 +522,8 @@ export class RootActions {
 
   async stopSyncing(rootId: string): Promise<void> {
     const root = this.requiredRoot(rootId);
-    const count = this.engine.placeholderCount(rootId);
-    const suffix = root.role !== 'owner' ? ' Its files will be removed from this vault.' : count === 0 ? ''
-      : ` ${count} ${count === 1 ? 'file' : 'files'} not downloaded here will be removed.`;
     const choice = await this.prompt({
-      message: `Stop syncing ‘${root.name}’ on this device?${suffix}`,
+      message: `Stop syncing ‘${root.name}’ on this device?`,
       actions: [
         { id: 'stop', label: 'Stop syncing', warning: true },
         { id: 'cancel', label: 'Cancel' },

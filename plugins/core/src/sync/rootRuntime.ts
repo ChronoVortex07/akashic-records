@@ -18,7 +18,7 @@ import { resolveDownloadMode, type DownloadModeTarget } from './downloadModes';
 import { cachedText, DocManager, DocumentTransportReset, type DocManagerDeps } from './docs';
 import { RootFeed, type FeedApi, type FeedClientStatus } from './feed';
 import type { FeedHub } from './feedHub';
-import { FileManager, ownedPlaceholderPath, resolvePlaceholdersBeforeUnbind, persistStoppedOwnership, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
+import { FileManager, ownedPlaceholderPath, persistStoppedOwnership, recoverStoppedPlaceholders, type FileManagerStartState, type FileNotice, type FilesApi, type FilesStatus } from './files';
 import type { PassApi } from './passes';
 import { Presence } from './presence';
 import { PathIndex } from './paths';
@@ -353,7 +353,7 @@ export class RootRuntime {
     });
   }
 
-  async clearBinding(): Promise<void> {
+  async clearBinding(beforeClear: () => Promise<void>): Promise<void> {
     const stopping = this.stop();
     const generation = this.generation;
     await stopping;
@@ -364,7 +364,7 @@ export class RootRuntime {
       check();
       await this.drainRetiredFiles(check);
       check();
-      await resolvePlaceholdersBeforeUnbind(this.store, this.adapter, check);
+      await beforeClear();
       check();
       await this.store.clear();
     });
@@ -518,7 +518,9 @@ export class RootRuntime {
 
   ownerEdit(nodeId: string) { return this.ownerEdits.get(nodeId); }
 
-  freezeForCleanup(): Promise<UploadSnapshot> {
+  freezeForCleanup(mode: 'stop'): Promise<void>;
+  freezeForCleanup(): Promise<UploadSnapshot>;
+  freezeForCleanup(mode?: 'stop'): Promise<UploadSnapshot | void> {
     this.closeForCleanup();
     const generation = this.generation;
     const check = () => {
@@ -533,6 +535,7 @@ export class RootRuntime {
       await this.stopComponents();
       await this.drainRetiredFiles(check);
       check();
+      if (mode === 'stop') return;
       const snapshot = await this.collectCurrentUploads(this.frozenFiles ?? emptyFilesStatus(), undefined, this.frozenChanges);
       check();
       this.frozenSnapshot = snapshot;
@@ -1158,6 +1161,7 @@ export class RootRuntime {
     let listingFailed = false;
     await this.startupStep(this.stopComponents());
     await this.startupStep(this.drainRetiredFiles());
+    await this.startupStep(recoverStoppedPlaceholders(this.store, this.registry, this.adapter, binding.vaultId));
     if (generation !== this.generation) return { committed, connected: false };
     this.filesSummary = null;
     this.maxFileBytes = DEFAULT_MAX_FILE_BYTES;

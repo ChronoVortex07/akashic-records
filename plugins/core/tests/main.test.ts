@@ -683,7 +683,6 @@ describe('plugin account wiring', () => {
       leaveOnline: vi.fn(), postLeave: vi.fn(),
       prepareLeave: vi.fn(), finishLeave: vi.fn(),
       rollbackRootSetup: vi.fn(),
-      placeholderCount: () => 0,
       refreshPlacements: vi.fn(),
       includeLocalSubtree: vi.fn(),
       hasPendingLocalDelete: vi.fn(async () => false),
@@ -1235,17 +1234,16 @@ describe('plugin account wiring', () => {
       message = el.children[0]!.text;
       (el.settings[0]!.controls[1] as unknown as { handler: () => void }).handler();
     });
-    const remove = vault.removePermanent.bind(vault);
-    vi.spyOn(vault, 'removePermanent').mockImplementation(async (...args) => {
+    const clearStore = store.clear.bind(store);
+    const clear = vi.spyOn(store, 'clear').mockImplementation(async () => {
       expect(await plugin.syncRegistry.pendingCleanups()).toMatchObject([{ reason: 'stop' }]);
       expect(await store.getBinding()).toEqual(binding);
-      await remove(...args);
+      await clearStore();
     });
-    const clear = vi.spyOn(store, 'clear');
     const stop = plugin.turnOffSync();
     if (state !== 'uncommitted') {
       await stop;
-      expect(await vault.pathExists('Note.md')).toBe(false);
+      expect(await vault.readText('Note.md')).toBe('draft');
       expect(await plugin.syncRegistry.stopped(binding.vaultId)).toBe(true);
       expect(await plugin.syncRegistry.roots()).toEqual([]);
       expect(await plugin.syncRegistry.pendingCleanups()).toEqual([]);
@@ -1255,17 +1253,19 @@ describe('plugin account wiring', () => {
       expect(clear).not.toHaveBeenCalled();
       expect(await store.getPendingBinding()).toEqual(binding);
     }
-    expect(message).not.toContain('files stay');
+    expect(message).toBe('Stop syncing ‘Team’ on this device?');
     expect(await vault.readText('Private.md')).toBe('keep');
     expect(vault.calls.some((c) => c.method === 'trash')).toBe(false);
     plugin.onunload();
   });
 
-  it('turn-off resolves owned placeholders before clearing their metadata', async () => {
+  it('turn-off retains owned placeholders while clearing their metadata', async () => {
     const { app, plugin } = setup();
     await plugin.onload();
     const store = (plugin as unknown as { syncStore: syncStore.LocalStore }).syncStore;
     const binding: Binding = { serviceUrl: BASE, vaultId: 'a'.repeat(32), vaultName: 'Vault', userId: USER.id, boundAt: 1 };
+    await store.setBinding(binding);
+    await migrateLegacyBinding(plugin.syncRegistry, store, INSTALL_ID, async () => undefined);
     Object.assign(plugin as unknown as Record<string, unknown>, { syncBinding: binding });
     await app.vault.createBinary('owned.png', new ArrayBuffer(0));
     await app.vault.createBinary('filled.png', new Uint8Array([1]).buffer);
@@ -1281,10 +1281,12 @@ describe('plugin account wiring', () => {
       confirm.handler();
     });
     await plugin.turnOffSync();
-    expect(app.vault.getAbstractFileByPath('owned.png')).toBeNull();
+    expect(app.vault.getAbstractFileByPath('owned.png')).not.toBeNull();
     expect(app.vault.getAbstractFileByPath('filled.png')).not.toBeNull();
     expect(app.vault.getAbstractFileByPath('user-empty.png')).not.toBeNull();
-    expect(await store.fileStates()).toEqual([]);
+    expect(await plugin.syncRegistry.roots()).toEqual([]);
+    expect(await plugin.syncRegistry.stopped(binding.vaultId)).toBe(true);
+    expect((await indexedDB.databases()).some(({ name }) => name === `akashic-records-sync:${INSTALL_ID}`)).toBe(false);
     plugin.onunload();
   });
 

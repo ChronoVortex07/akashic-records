@@ -977,12 +977,12 @@ describe('RootActions', () => {
     store.close();
   });
 
-  it.each(['stop', 'cancel'])('shared Stop confirms removal of local files (%s)', async (choice) => {
+  it.each(['stop', 'cancel'])('shared Stop confirms only stopping sync on this device (%s)', async (choice) => {
     const f = setup({ ...record(), role: 'manager' });
     f.prompt.mockResolvedValue(choice);
     await f.actions.stopSyncing(ROOT);
     expect(f.prompt).toHaveBeenCalledWith({
-      message: 'Stop syncing ‘Projects’ on this device? Its files will be removed from this vault.',
+      message: 'Stop syncing ‘Projects’ on this device?',
       actions: [{ id: 'stop', label: 'Stop syncing', warning: true }, { id: 'cancel', label: 'Cancel' }],
     });
     if (choice === 'stop') expect(f.engine.stopRoot).toHaveBeenCalledWith(ROOT, 'stop');
@@ -997,14 +997,14 @@ describe('RootActions', () => {
     await fixture.actions.stopSyncing(ROOT);
 
     expect(fixture.prompt).toHaveBeenCalledWith({
-      message: "Stop syncing ‘Projects’ on this device? 1 file not downloaded here will be removed.",
+      message: 'Stop syncing ‘Projects’ on this device?',
       actions: [{ id: 'stop', label: 'Stop syncing', warning: true }, { id: 'cancel', label: 'Cancel' }],
     });
     expect(await fixture.registry.localPaths()).toContain('Projects');
     expect(await fixture.registry.stopped(ROOT)).toBe(true);
     expect(await fixture.vault.readText('Projects/Note.md')).toBe('note stays');
     expect(await fixture.vault.readText('Projects/download.bin')).toBe('download stays');
-    expect(await fixture.vault.pathExists('Projects/cold.bin')).toBe(false);
+    expect(await fixture.vault.readBinary('Projects/cold.bin')).toEqual(new Uint8Array());
     expect(await fixture.vault.readText('Other/Note.md')).toBe('other stays');
     expect(fixture.engine.runtime(ROOT)).toBeNull();
     expect(fixture.engine.runtime(OTHER)).not.toBeNull();
@@ -1417,6 +1417,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
     onRegistration: () => () => undefined,
     pendingStops: async () => [],
+    stoppedPlaceholders: async () => [],
+    setStoppedPlaceholders: vi.fn(),
     retireCleanupPublication: vi.fn(),
     setLeavePending: vi.fn(), leavePending: vi.fn(async () => false),
     pendingCleanups: vi.fn(async () => []),
@@ -1500,7 +1502,6 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
       await registry.deleteRoot(rootId);
       order.push(`rollback:${rootId}`);
     }),
-    placeholderCount: vi.fn(() => 0),
     prepareLocalSubtree: vi.fn(async () => undefined),
     hasPendingLocalDelete: vi.fn(async () => false),
     includeLocalSubtree: vi.fn(async (_rootId: string, rel: string) => { order.push(`include:${rel}`); }),

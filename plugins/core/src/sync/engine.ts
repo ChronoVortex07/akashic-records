@@ -21,7 +21,7 @@ import { DownloadModeController } from './downloadModes';
 import { folderChain } from './downloadModes';
 import { selectPlacement } from './accountSync';
 import { FeedHub } from './feedHub';
-import { ownedPlaceholderPath } from './files';
+import { ownedPlaceholderPath, reserveStoppedFiles } from './files';
 import type { WebSocketLike } from './feed';
 import { LivePlacements } from './livePlacements';
 import { PlacedRootAdapter } from './placedAdapter';
@@ -97,8 +97,6 @@ export interface SyncEngineDeps {
 interface CleanupRequest {
   rootId: string;
   reason: CleanupReason;
-  /** A mounted child released with its owner has no separate Stop preference. */
-  releasingMount?: boolean;
 }
 
 interface HeldRoot {
@@ -371,9 +369,11 @@ export class SyncEngine {
   private async mountRootNow(root: RootInfo): Promise<void> {
     this.checkActive();
     if (root.parent === null || !this.records.has(root.parent.rootId)) return;
-    if ((await this.registry.pendingStops()).some((r) => r.rootId === root.id)) return;
+    const parentId = root.parent.rootId;
+    if (await this.registry.stopped(root.id) || (await this.registry.pendingStops()).some((r) => r.rootId === parentId)) return;
     const previousRole = this.records.get(root.id)?.role;
-    const parent = this.records.get(root.parent.rootId)!;
+    const parent = this.records.get(parentId);
+    if (!parent) return;
     const parentStore = this.held.get(parent.rootId)?.store;
     const local = await parentStore?.nodes() ?? [];
     const unsyncable = await parentStore?.unsyncable() ?? [];
@@ -500,10 +500,11 @@ export class SyncEngine {
     const { rootId, reason } = request;
     const pending = (await this.registry.pendingCleanups()).find((row) =>
       !row.cleared.includes(rootId) && row.roots.some((r) => r.rootId === rootId));
+    // A durable loss keeps its own authority and retry. Stop never drives a
+    // destructive retry or waits for a listing. A regrant can still release it.
+    if (pending && reason === 'stop' && pending.reason !== 'stop') return;
     if (pending) await this.finishCleanup(pending);
-    // A regrant can resolve an older loss while an explicit Stop is still queued.
-    if (pending && reason === 'stop' && pending.reason !== 'stop' && !pending.cleared.includes(rootId)) return;
-    if (!pending || reason === 'stop' && pending.retained?.includes(rootId)) await this.beginCleanup(request);
+    else await this.beginCleanup(request);
     this.cleanupRequests.delete(request);
   }
 
@@ -562,9 +563,9 @@ export class SyncEngine {
     this.cleanupRetryMs = Math.min(MAX_DOC_RETRY_MS, this.cleanupRetryMs * 2);
   }
 
-  private async visibleRoots(reason: CleanupReason): Promise<Map<string, RootInfo>> {
+  private async visibleRoots(): Promise<Map<string, RootInfo>> {
     this.checkActive();
-    const roots = reason === 'stop' ? [] : await listAccessRoots(this.api);
+    const roots = await listAccessRoots(this.api);
     this.checkActive();
     return new Map(roots.map((root) => [root.id, root]));
   }
@@ -575,8 +576,8 @@ export class SyncEngine {
     const registered = records.find((root) => root.rootId === rootId);
     const target = registered ?? this.held.get(rootId)?.record;
     if (!target || target.state === 'setting-up') return;
-    if (target.role === 'owner' && reason === 'stop') return;
-    const visible = await this.visibleRoots(reason);
+    if (reason === 'stop') return this.beginStop(target, records);
+    const visible = await this.visibleRoots();
     const retained = visible.get(rootId);
     if (retained) {
       if (registered) await this.retainRoot(target, retained);
@@ -589,12 +590,6 @@ export class SyncEngine {
     for (const record of missing.roots) {
       const binding = await this.withCleanupStore(null, record, async (_, saved) => saved);
       if (binding) committed.set(record.rootId, binding);
-    }
-    const stop = reason === 'stop' ? (await this.registry.pendingStops()).find((row) => row.rootId === rootId) : undefined;
-    // A new binding can explicitly clear Stop while a pre-journal retry is in memory.
-    if (reason === 'stop' && !request.releasingMount && !stop) return;
-    if (stop && (stop.storeName !== target.storeName || stop.boundAt !== committed.get(rootId)?.boundAt)) {
-      throw new Error('Stop binding changed');
     }
     if (!committed.has(rootId)) return;
     const group = lossGroup(target, reason, missing.roots.filter((r) => committed.has(r.rootId)), visible);
@@ -659,7 +654,7 @@ export class SyncEngine {
       ...(!registered && { restricted: true }),
     };
     this.checkActive();
-    await this.registry.putCleanup(intent, undefined, undefined, stop);
+    await this.registry.putCleanup(intent);
     for (const participant of requests) this.cleanupRequests.delete(participant);
     await this.finishCleanup(intent);
   }
@@ -723,14 +718,17 @@ export class SyncEngine {
     const opened = this.held.get(root.rootId) ?? await this.storeFor(root);
     try {
       const binding = await opened.store.getBinding();
-      // Discovery excludes uncommitted rows. Once journaled, only retirement
-      // may resume after the store was already cleared.
-      if (root.state === 'setting-up' || intent && !binding && (!intent.swept?.includes(root.rootId) ||
-        await opened.store.getPendingBinding())) throw new Error('Cleanup requires a committed binding');
+      // Stop can retire a cold registration. A destructive cleanup needs a
+      // committed binding until it has checkpointed the sweep.
+      const retiring = intent?.reason === 'stop' || intent?.swept?.includes(root.rootId);
+      if (root.state === 'setting-up' || intent && !binding && (!retiring || await opened.store.getPendingBinding())) {
+        throw new Error('Cleanup requires a committed binding');
+      }
       if (binding) {
         this.validateBinding(binding);
         const boundAt = intent?.boundAt?.[root.rootId];
-        if (binding.vaultId !== root.rootId || boundAt !== undefined && binding.boundAt !== boundAt) {
+        const pinned = boundAt !== undefined || intent?.reason === 'stop' && intent.boundAt !== undefined;
+        if (binding.vaultId !== root.rootId || pinned && binding.boundAt !== boundAt) {
           throw new Error('Root binding changed during cleanup');
         }
       }
@@ -740,7 +738,8 @@ export class SyncEngine {
   }
 
   private async finishCleanup(intent: CleanupIntent): Promise<void> {
-    const visible = await this.visibleRoots(intent.reason);
+    if (intent.reason === 'stop') return this.finishStop(intent);
+    const visible = await this.visibleRoots();
     const records = await this.registry.roots();
     const lead = intent.roots.find((root) => root.rootId === intent.leadRootId);
     if (!lead) throw new Error('Invalid cleanup lead');
@@ -854,7 +853,7 @@ export class SyncEngine {
         intent.swept = [id];
         await this.registry.putCleanup(intent);
       }
-      if ((await this.visibleRoots(intent.reason)).has(id)) return;
+      if ((await this.visibleRoots()).has(id)) return;
       await check();
       await this.clearCleanupRoot(intent, root, false);
       intent.cleared.push(id);
@@ -865,7 +864,7 @@ export class SyncEngine {
   private retireCleanupRoot(intent: CleanupIntent, root: RootRecord): Promise<void> {
     return this.queuePlacement(async () => {
       const id = root.rootId;
-      if ((await this.visibleRoots(intent.reason)).has(id)) throw new Error('Root access changed during cleanup');
+      if ((await this.visibleRoots()).has(id)) throw new Error('Root access changed during cleanup');
       const current = (await this.registry.roots()).find((r) => r.rootId === id);
       if (current?.state === 'setting-up' || !samePlacement(root, current) || !samePlacement(root, this.records.get(id))) {
         throw new Error('Cleanup placement changed');
@@ -898,7 +897,10 @@ export class SyncEngine {
     this.checkActive();
     const held = this.held.get(id);
     if (held) await this.removeHeldRoot(held, false);
-    await this.withCleanupStore(intent, root, (store) => store.clear());
+    await this.withCleanupStore(intent, root, async (store) => {
+      if (intent.reason === 'stop') await reserveStoppedFiles(store, this.registry, root);
+      await store.clear();
+    });
     this.checkActive();
     await this.registry.completeAdoption(id);
     this.checkActive();
@@ -921,12 +923,14 @@ export class SyncEngine {
       this.registry.roots(), this.registry.pendingCleanups(),
     ]);
     const intent = journals.find((row) => row.id === loss?.id);
-    // A sweep removes its own top. Its absence must not veto the remaining
-    // work, but a regrant, different binding or another account always wins.
+    // A lost sibling may already be gone. Check the target's own identity
+    // separately so an absent sibling cannot block the rest of the group.
     const lost = (root: RootRecord) => !!intent && root.state !== 'setting-up' && !loss?.visible.has(root.rootId) &&
       !intent.retained?.includes(root.rootId) && !intent.cleared.includes(root.rootId) &&
       intent.roots.some((r) => samePlacement(r, root, root.pendingPlacement?.intentId));
     const bindings = [...live.bindings.values()];
+    const located = (record: RootRecord) => bindings.some(({ own, root, identity }) =>
+      own && samePlacement(record, root) && identity?.currentPath() === record.path);
     const unlocated = () => bindings.some(({ own, root, identity }) =>
       (!own || !lost(root)) && identity?.currentPath() == null);
     const moves = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
@@ -948,16 +952,15 @@ export class SyncEngine {
       return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...this.arrivals.keys()])];
     };
     const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
-    return { paths: paths(), current, unlocated, records, journals, moves, changes };
+    return { paths: paths(), current, located, unlocated, records, journals, moves, changes };
   }
 
   /** The runtime index can lag provisional registrations, cleanup journals
    * and foreign placements. Use the same physical boundaries for a single
    * remote delete or viewer discard as for a whole-placement sweep. */
-  private async removalProof(rootId: string, path: string, emptyPlaceholder: boolean) {
+  private async removalProof(rootId: string, path: string) {
     const { allows, own } = await this.placementGuard(rootId);
-    // A legacy unbind explicitly drains empty placeholder receipts after stop.
-    return () => (!this.lifecycle.signal.aborted || emptyPlaceholder) && own?.state !== 'setting-up' && allows(path);
+    return () => !this.lifecycle.signal.aborted && own?.state !== 'setting-up' && allows(path);
   }
 
   private async placementGuard(rootId: string) {
@@ -986,7 +989,7 @@ export class SyncEngine {
       const { paths, records, journals, moves } = await this.placementProtection();
       const saved = journals.find((row) => row.id === intent.id);
       const remaining = saved?.roots.filter((root) => !saved.cleared.includes(root.rootId) && !saved.swept?.includes(root.rootId));
-      if (!saved || saved.restricted || !remaining || [...tracked.keys()].some((id) => !remaining.some((r) => r.rootId === id))) {
+      if (!saved || saved.reason === 'stop' || saved.restricted || !remaining || [...tracked.keys()].some((id) => !remaining.some((r) => r.rootId === id))) {
         throw new Error('Cleanup is no longer pending');
       }
       const reservations = [...paths, ...moves];
@@ -997,7 +1000,7 @@ export class SyncEngine {
       protect(...paths);
       const protectedAt = (path: string) => [...protectedPaths].some((p) => containsPath(p, path));
       for (const root of records) if (root.state === 'setting-up') protect(root.path);
-      const regranted = (root: RootRecord) => saved.reason !== 'stop' && visible.has(root.rootId);
+      const regranted = (root: RootRecord) => visible.has(root.rootId);
       for (const move of saved.moves) protect(move.from, move.to);
       const relevant = (path: string) => remaining.some((r) => containsPath(r.path, path));
       for (const root of this.records.values()) {
@@ -1039,12 +1042,12 @@ export class SyncEngine {
           }
           try {
             if (!parent.path || !samePlacement(parent, this.records.get(parent.rootId)) ||
-              !survivor && saved.reason !== 'stop' || protectedAt(child.path) || overlaps(reservations, child.path) ||
+              !survivor || protectedAt(child.path) || overlaps(reservations, child.path) ||
               containedRoots(child, records).some((r) => r.state === 'setting-up') ||
               child.pendingPlacement) throw new Error('Unverified survivor placement');
-            await this.moveSurvivor(child, survivor ?? child, { intent: saved, parentPath: parent.path, vacated, reservations });
+            await this.moveSurvivor(child, survivor, { intent: saved, parentPath: parent.path, vacated, reservations });
             vacated.push(child.path);
-            if (child.state === 'active' && survivor) moved.push(child);
+            if (child.state === 'active') moved.push(child);
           } catch (error) {
             const pending = saved.moves.find((m) => m.rootId === child.rootId);
             protect(child.path);
@@ -1072,7 +1075,7 @@ export class SyncEngine {
     return { protectedPaths: [...protectedPaths], results };
   }
 
-  private moveSurvivor(child: RootRecord, surviving: RootInfo | RootRecord, cleanup: CleanupRebase) {
+  private moveSurvivor(child: RootRecord, surviving: RootInfo, cleanup: CleanupRebase) {
     const { rootId, path: from } = child;
     const { intent } = cleanup;
     return this.withPlacementChange(from, async () => {
@@ -1175,11 +1178,13 @@ export class SyncEngine {
     paths: Iterable<string>, vacated: readonly string[] = []) {
     const saved = (await this.registry.pendingCleanups()).find((row) => row.id === id);
     const record = saved?.roots.find((root) => root.rootId === rootId);
-    if (!saved || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) throw new Error('Cleanup is no longer pending');
-    const visible = await this.visibleRoots(saved.reason);
+    if (!saved || saved.reason === 'stop' || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) {
+      throw new Error('Cleanup is no longer pending');
+    }
+    const visible = await this.visibleRoots();
     let ownerNotes: Map<string, LocalNode> | undefined;
     const placeholders = new Set<string>();
-    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete' || saved.reason === 'stop') {
+    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete') {
       if (saved.reason === 'owner-trash') ownerNotes = new Map();
       await this.withCleanupStore(saved, record, async (store) => {
         const receipts = new Map((await store.fileStates()).map((row) => [row.nodeId, ownedPlaceholderPath(row)]));
@@ -1212,12 +1217,14 @@ export class SyncEngine {
       if (saved.cleared.includes(child.rootId) || saved.swept?.includes(child.rootId)) skipped.push(child.path);
     }
     let stillCurrent: (path: string) => boolean = () => false;
+    let located: (root: RootRecord) => boolean = () => false;
     let unlocated: () => boolean = () => true;
     const current = async (pruning = false) => {
       this.checkActive();
       const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }), this.registry.pendingAdoptions()]);
       const { journals, records: roots } = proof;
       stillCurrent = proof.current;
+      located = proof.located;
       unlocated = proof.unlocated;
       for (const path of proof.paths) blocked.add(path);
       const active = journals.find((row) => row.id === id);
@@ -1263,12 +1270,13 @@ export class SyncEngine {
     const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
       sealed, sealTop, placeholders, stillCurrent: (path) => stillCurrent(path),
       partial: {
+        located: () => located(record),
         unlocated: () => unlocated(),
         removeFiles: async (authorize) => {
           for (const node of ownedTreeNodes([...tracked])) {
             if (node.kind === 'folder' || node.removalAttempted || node.removalProtected) continue;
             const path = `${record.path}/${node.path}`;
-            const owns = await authorize(path);
+            const owns = await authorize(path, node);
             if (!owns) continue;
             // Producers are frozen. Use the same identity, digest and durable
             // attempt/absence checkpoints as a permanent remote deletion. A
@@ -1693,25 +1701,76 @@ export class SyncEngine {
     if (cleanupError !== undefined) throw cleanupError;
   }
 
-  private async stopRootNow(rootId: string, releasingMount = false): Promise<void> {
+  private async stopRootNow(rootId: string): Promise<void> {
     const held = this.held.get(rootId);
     const record = held?.record ?? (await this.registry.roots()).find((r) => r.rootId === rootId);
-    if (record && record.role !== 'owner' && record.state !== 'setting-up') {
-      if (releasingMount) return this.requestCleanup({ rootId, reason: 'stop', releasingMount });
-      const boundAt = held?.boundAt ?? await this.withCleanupStore(null, record, async (_, binding) => binding?.boundAt);
-      if (boundAt === undefined) throw new Error('Stop requires a committed binding');
-      await this.registry.setStopped(rootId, true, { rootId, storeName: record.storeName, boundAt });
-      return this.cleanupRoot(rootId, 'stop');
+    if (!record || record.state === 'setting-up') return this.registry.setStopped(rootId, true);
+    // Registration can precede the first local binding, including on an offline start.
+    const boundAt = await this.withCleanupStore(null, record, async (_, binding) => binding?.boundAt);
+    if (held && boundAt !== undefined && boundAt !== held.boundAt) throw new Error('Stop binding changed');
+    await this.registry.setStopped(rootId, true, { rootId, storeName: record.storeName, boundAt });
+    await this.cleanupRoot(rootId, 'stop');
+  }
+
+  /** Only the selected root gets a Stop preference. Its mounts retire in place,
+   * children first. Independent placements and pending losses keep their stores. */
+  private async beginStop(target: RootRecord, records: RootRecord[]): Promise<void> {
+    const stop = (await this.registry.pendingStops()).find((row) => row.rootId === target.rootId);
+    if (!stop) return; // Explicitly re-added before the request reached the queue.
+    const pending = new Set((await this.registry.pendingCleanups()).flatMap((row) =>
+      row.roots.filter((root) => !row.cleared.includes(root.rootId)).map((root) => root.rootId)));
+    const roots = [target];
+    const ids = new Set([target.rootId]);
+    for (const parent of roots) {
+      for (const child of records) {
+        if (child.mount?.parentRootId !== parent.rootId || child.state === 'setting-up' ||
+          pending.has(child.rootId) || ids.has(child.rootId)) continue;
+        ids.add(child.rootId);
+        roots.push(child);
+      }
     }
-    if (!releasingMount) await this.registry.setStopped(rootId, true);
-    if (!record || record.role !== 'owner') return;
-    for (const child of [...this.records.values()].filter((root) => root.mount?.parentRootId === rootId)) {
-      await this.stopRootNow(child.rootId, true);
+    const boundAt: Record<string, number> = {};
+    for (const root of roots) {
+      const binding = await this.withCleanupStore(null, root, async (_, saved) => saved);
+      if (binding) boundAt[root.rootId] = binding.boundAt;
     }
-    if (held) {
-      await held.runtime.clearBinding();
-      await this.removeHeldRoot(held, true);
-    } else await this.deleteRootStorage(record);
+    if (stop.storeName !== target.storeName || stop.boundAt !== boundAt[target.rootId]) {
+      throw new Error('Stop binding changed');
+    }
+    const runtimes = roots.map((root) => this.runtime(root.rootId)).filter((runtime) => runtime !== null);
+    for (const runtime of runtimes) runtime.closeForCleanup();
+    await Promise.all(runtimes.map((runtime) => runtime.freezeForCleanup('stop')));
+    this.checkActive();
+    const intent: CleanupIntent = { id: newId(), leadRootId: target.rootId, reason: 'stop',
+      roots: roots.reverse(), boundAt, count: 0, moves: [], cleared: [], noticeClaimed: false,
+      ...(!records.some((r) => r.rootId === target.rootId) && { restricted: true }) };
+    await this.registry.putCleanup(intent, undefined, undefined, stop);
+    await this.finishStop(intent);
+  }
+
+  /** Stop has no authority over vault contents, even on journal recovery. */
+  private async finishStop(intent: CleanupIntent): Promise<void> {
+    await this.queuePlacement(async () => {
+      for (const root of intent.roots) {
+        const id = root.rootId;
+        if (intent.cleared.includes(id)) continue;
+        const records = await this.registry.roots();
+        const current = records.find((r) => r.rootId === id);
+        if (records.some((r) => r.rootId !== id && r.storeName === root.storeName) ||
+          current && (intent.restricted || current.storeName !== root.storeName || current.state === 'setting-up')) {
+          throw new Error('Stop binding changed');
+        }
+        if (current || intent.restricted) {
+          await this.withCleanupStore(intent, root, async () => undefined);
+          await this.clearCleanupRoot(intent, current ?? root, false);
+        }
+        intent.cleared.push(id);
+        await this.registry.putCleanup(intent);
+      }
+      await this.registry.completeCleanup(intent.id);
+    });
+    this.onAccessLost();
+    this.emitStatus();
   }
 
   bindRoot(
@@ -1840,12 +1899,6 @@ export class SyncEngine {
     const adapter = new PlacedRootAdapter(this.adapter, record, index);
     const local = await inventoryLocalNotes(adapter);
     return planBinding(local, server, adapter.configDir);
-  }
-
-  placeholderCount(rootId: string): number {
-    const files = this.held.get(rootId)?.runtime.getStatus().files;
-    if (files === undefined) return 0;
-    return new Set([...files.placeholders, ...files.incoming].map(({ path }) => path)).size;
   }
 
   async refreshPlacements(): Promise<void> {
@@ -2402,9 +2455,8 @@ export class SyncEngine {
     this.emitStatus();
   }
 
-  /** Cold legacy turn-off has no producers. A missing registration grants
-   * only the host's restricted, independently verified tracked-file sweep. */
-  async stopLegacyShare(binding: Binding): Promise<void> {
+  /** Cold legacy turn-off can retire an unregistered store after verifying its binding. */
+  async stopLegacyBinding(binding: Binding): Promise<void> {
     const id = binding.vaultId;
     const records = await this.registry.roots();
     const registered = records.find((root) => root.rootId === id);
@@ -2412,12 +2464,12 @@ export class SyncEngine {
       throw new Error('Legacy store belongs to another root');
     }
     const record = registered ?? rootRecord(binding, this.legacyStoreName);
-    if (record.storeName !== this.legacyStoreName || record.role === 'owner' || record.state === 'setting-up') {
-      throw new Error('Legacy share binding changed');
+    if (record.storeName !== this.legacyStoreName || record.state === 'setting-up') {
+      throw new Error('Legacy binding changed');
     }
     const saved = await this.withCleanupStore(null, record, async (_, current) => current);
-    if (!saved || saved.boundAt !== binding.boundAt || !saved.role || saved.role === 'owner') {
-      throw new Error('Shared Stop requires a committed binding');
+    if (!saved || saved.boundAt !== binding.boundAt) {
+      throw new Error('Stop requires a committed binding');
     }
     if (!registered) {
       this.records.set(id, record);
@@ -2428,8 +2480,14 @@ export class SyncEngine {
 
   async clearBinding(): Promise<void> {
     this.idleState = 'off';
-    const rootId = this.held.keys().next().value;
-    if (rootId !== undefined) await this.stopRoot(rootId, 'stop');
+    const held = this.held.values().next().value;
+    if (!held) return;
+    if (!this.lifecycle.signal.aborted) return this.stopRoot(held.record.rootId, 'stop');
+    // A retired legacy host can still own a file operation that must settle
+    // before its last store handle is cleared.
+    await this.registry.setStopped(held.record.rootId, true);
+    await held.runtime.clearBinding(() => reserveStoppedFiles(held.store, this.registry, held.record));
+    await this.removeHeldRoot(held, true);
   }
 
   private pauseNetwork(): void {
@@ -2646,7 +2704,7 @@ export class SyncEngine {
     } catch (error) {
       // An uncached file can be refused before the runtime has an AccessMonitor.
       if (!(error instanceof SyncApiError) || error.kind !== 'not_found' || held.record.role === 'owner' ||
-          (await this.visibleRoots('removed')).has(held.record.rootId)) throw error;
+          (await this.visibleRoots()).has(held.record.rootId)) throw error;
       if (this.held.get(held.record.rootId) === held) {
         held.runtime.closeForCleanup();
         void this.cleanupRoot(held.record.rootId, 'removed');
@@ -2799,7 +2857,7 @@ export class SyncEngine {
         this.pluginDeletes,
         () => this.placementChanges.get(record.rootId) ?? Promise.resolve(),
         () => this.placementVersions.get(record.rootId),
-        (path, empty) => this.removalProof(record.rootId, path, empty),
+        (path) => this.removalProof(record.rootId, path),
       ),
       feedHub: hub,
       activateFeed: () => this.activateHub(hub),

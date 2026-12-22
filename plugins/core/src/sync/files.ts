@@ -8,7 +8,7 @@ import { ByteBudget, INTERLEAVED_READ_LIMIT } from './byteBudget';
 import type { CommitResponse, FileContent, StartUploadResponse, StorageInfo } from './contract';
 import { folderChain, type DownloadModeTarget } from './downloadModes';
 import { sha256Bytes } from './hash';
-import type { DownloadMode } from './registry';
+import type { DownloadMode, Registry, RootRecord } from './registry';
 import type { RoleGate } from './roleGate';
 import type { FileState, LocalNode, LocalStore, Transfer } from './store';
 import { TransferLane, type TransferPriority, type TransferSignal } from './transferLane';
@@ -2304,40 +2304,47 @@ export class FileManager implements FileHooks, DownloadModeTarget {
   }
 }
 
-/** Called only after sync stops, while its ownership receipts still exist. */
-export async function resolvePlaceholdersBeforeUnbind(
-  store: LocalStore, adapter: VaultAdapter, check: () => void,
+/** Keep local-only copies and orphaned placeholders out of discovery if the
+ * same folder is later synced again without the original store. */
+export async function reserveStoppedFiles(
+  store: LocalStore, registry: Pick<Registry, 'reserveLocalPath' | 'setStoppedPlaceholders'>,
+  root: Pick<RootRecord, 'rootId' | 'path' | 'kind'>,
 ): Promise<void> {
   const [states, nodes, preserved] = await Promise.all([store.fileStates(), store.nodes(), store.unsyncable()]);
   const paths = new Map(nodes.filter((node) => node.kind === 'file').map((node) => [node.id, node.path]));
-  const artifacts = new Set<string>();
+  const absolute = (path: string) => root.kind === 'file' ? root.path : root.path ? `${root.path}/${path}` : path;
+  const placeholders = new Set<string>();
+  for (const row of preserved) {
+    if (row.reason !== 'preserved-local') continue;
+    if (row.placeholderArtifact) placeholders.add(absolute(row.path));
+    else await registry.reserveLocalPath(absolute(row.path));
+  }
   for (const state of states as OwnedFileState[]) {
     if (state.userContent || state.placeholderRevoked || state.status !== 'placeholder' && state.status !== 'placeholder-pending') continue;
     const path = state.placeholderPath ?? paths.get(state.nodeId);
-    if (path !== undefined) artifacts.add(path);
+    if (path !== undefined) placeholders.add(absolute(path));
   }
-  for (const record of preserved) {
-    if (record.reason !== 'preserved-local') continue;
-    if (record.placeholderArtifact) artifacts.add(record.path);
-    else {
-      // Older local-only copies have no artifact provenance. Keep their exclusion
-      // after metadata is cleared without deleting potentially user-created files.
-      if (await adapter.stat(record.path) === null) continue;
-      check();
-      const folder = `Akashic Records backups/preserved-${newId()}`;
-      await adapter.createFolder(folder);
-      check();
-      await adapter.rename(record.path, `${folder}/${record.path.split('/').at(-1)!}`);
+  if (placeholders.size) await registry.setStoppedPlaceholders(root.rootId, [...placeholders]);
+}
+
+/** An old placeholder path can only veto an upload. It never grants
+ * ownership of the occupant, even if it is still empty. */
+export async function recoverStoppedPlaceholders(store: LocalStore, registry: Registry, adapter: VaultAdapter, rootId: string) {
+  const paths = await registry.stoppedPlaceholders(rootId);
+  if (!paths.length) return;
+  const root = (await registry.roots()).find((r) => r.rootId === rootId);
+  if (!root) return;
+  const prefix = root.path ? `${root.path}/` : '';
+  const local = [];
+  for (const absolute of paths) {
+    const path = root.kind === 'file' ? absolute === root.path && root.name :
+      absolute.startsWith(prefix) && absolute.slice(prefix.length);
+    if (path && (await adapter.stat(path, true))?.size === 0) {
+      local.push({ nodeId: newId(), path, kind: 'file' as const, reason: 'preserved-local', placeholderArtifact: true });
     }
   }
-  for (const path of artifacts) {
-    check();
-    const stat = await adapter.stat(path);
-    check();
-    // No await between the final guard and deletion. Filled placeholders stay.
-    if (stat?.size === 0) await adapter.deleteFile(path);
-  }
-  check();
+  if (local.length) await store.mutate({ putUnsyncable: local });
+  await registry.setStoppedPlaceholders(rootId, []);
 }
 
 /** Persist only ownership observations, never a disposed manager's content baseline. */

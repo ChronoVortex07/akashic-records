@@ -68,7 +68,7 @@ export interface RootRecord {
 }
 
 export type CleanupReason = 'removed' | 'left' | 'stop' | 'remote-delete' | 'owner-trash';
-export interface StopRequest { rootId: string; storeName: string; boundAt: number }
+export interface StopRequest { rootId: string; storeName: string; boundAt?: number }
 export interface SurvivorMove {
   rootId: string;
   from: string;
@@ -200,6 +200,8 @@ export interface Registry {
   adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void>;
   readonly scope?: AccountScope;
   stopped(rootId: string): Promise<boolean>;
+  stoppedPlaceholders(rootId: string): Promise<string[]>;
+  setStoppedPlaceholders(rootId: string, paths: string[]): Promise<void>;
   pendingStops(): Promise<StopRequest[]>;
   setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void>;
   close(): void;
@@ -1075,6 +1077,16 @@ class IndexedDbRegistry implements Registry {
     return ((await this.readMeta(STOPPED_ROOTS) ?? []) as string[]).includes(rootId);
   }
 
+  async stoppedPlaceholders(rootId: string): Promise<string[]> {
+    assertRootId(rootId);
+    return localPathsValue(await this.readMeta(`stoppedPlaceholders:${rootId}`));
+  }
+
+  async setStoppedPlaceholders(rootId: string, paths: string[]): Promise<void> {
+    assertRootId(rootId);
+    await this.writeMeta(`stoppedPlaceholders:${rootId}`, localPathsValue(paths));
+  }
+
   async pendingStops(): Promise<StopRequest[]> {
     return stopRequests(await this.readMeta(STOP_REQUESTS));
   }
@@ -1085,10 +1097,9 @@ class IndexedDbRegistry implements Registry {
     const store = transaction.objectStore(META);
     if (request) {
       const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
-      // An unregistered cold legacy binding can request a tracked-only sweep.
-      // This marker never supplies a path or substitutes for a registration.
+      // An unregistered cold legacy binding can also request retirement.
       if (!stopped || request.rootId !== rootId || root !== undefined && (!isRootRecord(root) ||
-        root.role === 'owner' || root.state === 'setting-up' || root.storeName !== request.storeName)) {
+        root.state === 'setting-up' || root.storeName !== request.storeName)) {
         throw new Error('Stop binding changed');
       }
     }
@@ -1603,7 +1614,7 @@ function isRootRecord(value: unknown): value is RootRecord {
 function stopRequests(value: unknown): StopRequest[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || !value.every((row): row is StopRequest => isObject(row) && isId(row.rootId) &&
-    typeof row.storeName === 'string' && isCursor(row.boundAt))) throw new Error('Invalid Stop requests');
+    typeof row.storeName === 'string' && (row.boundAt === undefined || isCursor(row.boundAt)))) throw new Error('Invalid Stop requests');
   return value;
 }
 

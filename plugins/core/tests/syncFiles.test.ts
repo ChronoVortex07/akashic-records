@@ -6,7 +6,7 @@ import { ByteBudget } from '../src/sync/byteBudget';
 import { ThumbnailService } from '../src/sync/thumbnails';
 import { TransferLane } from '../src/sync/transferLane';
 import type { CommitResponse, FileContent, StartUploadRequest, StartUploadResponse, StorageInfo } from '../src/sync/contract';
-import { FileManager, resolvePlaceholdersBeforeUnbind, type FileManagerStartState, type FileNotice, type FilesApi } from '../src/sync/files';
+import { FileManager, reserveStoppedFiles, type FileManagerStartState, type FileNotice, type FilesApi } from '../src/sync/files';
 import { sha256Bytes } from '../src/sync/hash';
 import * as hashing from '../src/sync/hash';
 import type { DownloadMode } from '../src/sync/registry';
@@ -692,12 +692,17 @@ describe('FileManager', () => {
     });
   });
 
-  it('N1 unbind preserves a confirmed user empty file with a failed upload', async () => {
+  const stoppedRoot = { rootId: VAULT, path: 'A', kind: 'folder' } as const;
+
+  it('N1 Stop never marks a confirmed user empty file with a failed upload as a placeholder', async () => {
     const f = await fixture({ local: '' });
     f.api.startUpload.mockRejectedValue(networkError());
     await f.manager.start();
     f.manager.dispose();
-    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    await f.manager.settled();
+    const registry = { reserveLocalPath: vi.fn(), setStoppedPlaceholders: vi.fn() };
+    await reserveStoppedFiles(f.store, registry, stoppedRoot);
+    expect(registry.setStoppedPlaceholders).not.toHaveBeenCalled();
     expect(await f.vault.readBinary('asset.bin')).toEqual(bytes(''));
   });
 
@@ -719,10 +724,7 @@ describe('FileManager', () => {
     expect(await f.store.transfers()).toEqual([]);
     expect(f.vault.binary('renamed.bin')).toEqual(bytes(''));
     manager.dispose();
-    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
-    await f.store.clear();
-    expect(await f.vault.stat('renamed.bin')).toBeNull();
-    expect(await f.vault.stat('asset.bin')).toBeNull();
+    expect(f.vault.binary('asset.bin')).toEqual(bytes(''));
   });
 
   it.each([false, true])('an incoming file becomes a placeholder on desktop and mobile (mobile=%s)', async (mobile) => {
@@ -1014,27 +1016,15 @@ describe('FileManager', () => {
     expect(f.splitOccupied).not.toHaveBeenCalled();
   });
 
-  it('S11 unbind deletes a still-empty interrupted creation artifact', async () => {
+  it('S11 Stop records the interrupted placeholder path and leaves its empty file in place', async () => {
     const f = await fixture({ local: '', remote: 'large', mobile: true, threshold: 0 });
     await f.baseline('large', { status: 'placeholder-pending' });
     f.manager.dispose();
-    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
+    const registry = { reserveLocalPath: vi.fn(), setStoppedPlaceholders: vi.fn() };
+    await reserveStoppedFiles(f.store, registry, stoppedRoot);
     await f.store.clear();
-    expect(await f.vault.stat('asset.bin')).toBeNull();
-    const saved = (await f.vault.list()).filter((entry) => entry.kind === 'file');
-    expect(saved).toEqual([]);
-    expect(f.vault.calls.some((call) => call.method === 'deleteFile')).toBe(true);
-  });
-
-  it('failed unbind cleanup retains the ownership receipt for retry', async () => {
-    const f = await fixture({ remote: 'large', mobile: true, threshold: 0 });
-    await f.manager.start();
-    f.manager.dispose();
-    vi.spyOn(f.vault, 'deleteFile').mockRejectedValueOnce(new Error('disk unavailable'));
-    await expect(resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined)).rejects.toThrow('disk unavailable');
-    expect(await f.store.fileStates()).toMatchObject([{ status: 'placeholder', placeholderPath: 'asset.bin' }]);
-    await resolvePlaceholdersBeforeUnbind(f.store, f.vault, () => undefined);
-    expect(await f.vault.stat('asset.bin')).toBeNull();
+    expect(registry.setStoppedPlaceholders).toHaveBeenCalledWith(VAULT, ['A/asset.bin']);
+    expect(await f.vault.readBinary('asset.bin')).toEqual(bytes(''));
   });
 
   it('placeholder-pending survives a crash and is materialised at start', async () => {

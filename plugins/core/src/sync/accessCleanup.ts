@@ -9,9 +9,8 @@ import type { CancelUnusedSeal, CleanupReason, Registry, RootRecord } from './re
 import type { LocalNode } from './store';
 
 // Resolve the whole missing component, regardless of which kick or account row arrived first.
-export function lossGroup(trigger: RootRecord, reason: CleanupReason, records: readonly RootRecord[],
+export function lossGroup(trigger: RootRecord, reason: Exclude<CleanupReason, 'stop'>, records: readonly RootRecord[],
   visible: ReadonlyMap<string, Pick<RootRecord, 'role'>>) {
-  if (reason === 'stop') return { lead: trigger, roots: [trigger], reason };
   const missing = records.filter((root) => root.state !== 'setting-up' && !visible.has(root.rootId) &&
     (root.role === 'owner') === (trigger.role === 'owner'));
   const byId = new Map(missing.map((root) => [root.rootId, root]));
@@ -53,10 +52,11 @@ export interface SweepInput {
   /** Synchronous veto for changes during adapter verification. */
   stillCurrent?: (path: string) => boolean;
   /** With an unresolved top, use the frozen tree's one-shot removal proofs
-   * for files. The ordinary walk can still prune physically empty folders. */
+   * for files. Only a located placement can prune empty folders. */
   partial?: {
+    located(): boolean;
     unlocated(): boolean;
-    removeFiles(authorize: (path: string) => Promise<(() => boolean) | null>): Promise<void>;
+    removeFiles(authorize: (path: string, node: LocalNode) => Promise<(() => boolean) | null>): Promise<void>;
   };
   protectedPaths: readonly string[];
   /** Never enter a returned source. Its absence still permits removing an empty parent. */
@@ -123,6 +123,23 @@ export function exactKind(adapter: VaultAdapter, path: string): Promise<RootReco
     path, removalSegments(path, adapter.configDir));
 }
 
+/** Without the original placement, a tracked name alone proves nothing about its occupant. */
+async function matchingRevision(input: SweepInput, path: string, node: LocalNode): Promise<number | null> {
+  if (!node.syncedSha256) return null;
+  const { adapter } = input;
+  const revision = adapter.fileRevision(path);
+  const stat = await adapter.stat(path, true);
+  if (revision === null || !stat || stat.size !== node.size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
+    adapter.fileRevision(path) !== revision) return null;
+  // Never wait for a transfer while holding the placement queue.
+  const release = input.byteBudget.tryRead(stat.size);
+  if (!release) return null;
+  try {
+    const data = await adapter.readBinary(path);
+    return data.length === stat.size && await sha256Bytes(data) === node.syncedSha256 ? revision : null;
+  } finally { release(); }
+}
+
 /** The caller serializes this walk with placement publication. Re-read its proof after disk waits. */
 export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean; keptLocal?: boolean; protectedPaths: string[] }> {
   const { adapter, protectedPaths, receipts, current } = input;
@@ -142,13 +159,14 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   };
   // Restricted fallback and owner trash already operate on tracked items only.
   const wholeFolder = !fallback && record.kind === 'folder' && !input.ownerTrash;
+  const detached = () => wholeFolder && input.partial?.located() === false;
   let partial = false;
   const remove = async (path: string, kind: RootRecord['kind'], revision?: number) => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (!await verify() || overlaps(protectedPaths, path)) return;
     if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
     // The unrestricted walk can lose its authority during adapter verification.
-    const allowed = () => kind === 'folder' || !wholeFolder || !input.partial?.unlocated();
+    const allowed = () => !detached() && (kind === 'folder' || !wholeFolder || !input.partial?.unlocated());
     if (!allowed()) return;
     const check = () => allowed() && input.stillCurrent?.(path) !== false &&
       (revision === undefined || adapter.fileRevision(path) === revision);
@@ -263,19 +281,9 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
         const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
         if (node.kind === 'folder' || node.mount || !safe(path)) continue;
         if (!missing) await remove(path, 'file');
-        else if (node.syncedSha256) {
-          const revision = adapter.fileRevision(path);
-          const stat = await adapter.stat(path, true);
-          if (revision === null || !stat || stat.size !== node.size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
-            adapter.fileRevision(path) !== revision) continue;
-          // Never wait for a transfer while holding the placement queue.
-          const release = input.byteBudget.tryRead(stat.size);
-          if (!release) continue;
-          try {
-            const data = await adapter.readBinary(path);
-            if (data.length !== stat.size || await sha256Bytes(data) !== node.syncedSha256) continue;
-          } finally { release(); }
-          await remove(path, 'file', revision);
+        else {
+          const revision = await matchingRevision(input, path, node);
+          if (revision !== null) await remove(path, 'file', revision);
         }
       }
       // A retry may find different bytes after an interrupted owner write.
@@ -293,16 +301,19 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (kind && kind !== record.kind) throw new Error('Unexpected placement kind');
     if (!kind && !overlaps(protectedPaths, top) && await verify()) await input.sealTop?.();
     if (kind && await verify()) {
-      if (wholeFolder && input.partial?.unlocated()) {
+      if (wholeFolder && input.partial && (detached() || input.partial.unlocated())) {
         partial = true;
-        await input.partial.removeFiles(async (path) => {
+        await input.partial.removeFiles(async (path, node) => {
           if (!path.startsWith(`${top}/`) || vacated(path) || overlaps(protectedPaths, path)) return null;
           if (await exactKind(adapter, path) === 'folder' || !await verify()) return null;
-          const check = () => !input.signal?.aborted && !overlaps(protectedPaths, path) && input.stillCurrent?.(path) !== false;
+          const revision = detached() ? await matchingRevision(input, path, node) : undefined;
+          if (revision === null) return null;
+          const check = () => !input.signal?.aborted && !overlaps(protectedPaths, path) && input.stillCurrent?.(path) !== false &&
+            (revision === undefined ? !detached() : adapter.fileRevision(path) === revision);
           return check() ? check : null;
         });
       }
-      await walk(top, kind);
+      if (!detached()) await walk(top, kind);
     }
     gone = !invalid && await exactKind(adapter, top) === null && await verify() && !overlaps(protectedPaths, top);
   }

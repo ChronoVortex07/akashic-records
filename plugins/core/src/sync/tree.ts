@@ -1740,6 +1740,12 @@ export class TreeSync {
       contentMissing = node.kind === 'note';
       knownPaths?.set(desiredPath, kind);
     } else if (existing === undefined) {
+      // Stop kept this empty occupant. Rebinding may place the server file
+      // beside it but must never publish the orphan as a conflict copy.
+      if (node.kind === 'file' && this.unsyncableByPath.get(desiredPath)?.placeholderArtifact) {
+        await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey, { localOnly: true, snapshot: relist?.snapshot });
+        return;
+      }
       linkedFile = node.kind === 'file' && this.index.byPath(desiredPath) === null;
       if (node.kind === 'note' && adoptedSha256 === undefined || linkedFile && !await this.canLinkFile(node, desiredPath)) {
         await this.preserveRemoteCreateConflict(node, desiredPath, deferredKey);
@@ -1914,6 +1920,7 @@ export class TreeSync {
       if (journal.localOnly) {
         const record: UnsyncableRecord = {
           path: journal.conflictPath, nodeId: journal.conflictNodeId, kind: 'file', reason: 'preserved-local',
+          ...(this.unsyncableByPath.get(journal.conflictPath)?.placeholderArtifact && { placeholderArtifact: true }),
         };
         await this.store.mutate({ putUnsyncable: [record] });
         this.unsyncableByPath.set(record.path, record);

@@ -3215,7 +3215,7 @@ describe('SyncEngine lifecycle', () => {
   });
 
   it.each(['rename', 'empty replacement'] as const)(
-    'N2 unbind uses current ownership when %s persistence is still queued', async (change) => {
+    'N2 unbind leaves the file in place when %s persistence is still queued', async (change) => {
       const f = await offlinePlaceholderFixture();
       if (change === 'rename') {
         await MemoryVault.prototype.rename.call(f.vault, 'scan.pdf', 'renamed.pdf');
@@ -3227,8 +3227,7 @@ describe('SyncEngine lifecycle', () => {
       }
       await f.engine.clearBinding();
       expect(await f.store.fileStates()).toEqual([]);
-      if (change === 'rename') expect(await f.vault.stat('renamed.pdf')).toBeNull();
-      else expect(f.vault.binary('scan.pdf')).toEqual(new Uint8Array());
+      expect(f.vault.binary(change === 'rename' ? 'renamed.pdf' : 'scan.pdf')).toEqual(new Uint8Array());
     },
   );
 
@@ -3252,7 +3251,7 @@ describe('SyncEngine lifecycle', () => {
     const clearing = f.engine.clearBinding();
     release.resolve();
     await Promise.all([moved, clearing]);
-    expect(await f.vault.stat('renamed.pdf')).toBeNull();
+    expect(f.vault.binary('renamed.pdf')).toEqual(new Uint8Array());
     expect(await f.store.fileStates()).toEqual([]);
   });
 
@@ -3281,11 +3280,11 @@ describe('SyncEngine lifecycle', () => {
     release.resolve();
     await cleared;
     expect(clearedEarly).toBe(false);
-    expect(await f.vault.stat('scan.pdf')).toBeNull();
+    expect(f.vault.binary('scan.pdf')).toEqual(new Uint8Array());
     expect(await f.store.fileStates()).toEqual([]);
   });
 
-  it('N4 recovered crash artifacts are deleted before unbind drops their exclusion', async () => {
+  it('N4 unbind keeps recovered crash artifacts in place', async () => {
     const f = await offlinePlaceholderFixture();
     await f.engine.stop();
     const [state] = await f.store.fileStates();
@@ -3293,9 +3292,11 @@ describe('SyncEngine lifecycle', () => {
     f.api.capabilities = f.capabilities;
     await f.start(binding(f.server));
     await waitForAsync(async () => (await f.store.unsyncable()).some((row) => row.reason === 'preserved-local'), 'crash artifact was not recovered');
+    const before = await f.vault.list();
     await f.engine.clearBinding();
-    expect((await f.vault.list()).filter((entry) => entry.kind === 'file' && entry.path.endsWith('.pdf'))).toEqual([]);
+    expect(await f.vault.list()).toEqual(before);
     await f.start(binding(f.server));
+    await f.engine.rootsSettled();
     await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'rebind incomplete');
     expect(f.api.startUpload).not.toHaveBeenCalled();
   });
@@ -3529,14 +3530,25 @@ describe('SyncEngine lifecycle', () => {
     if (filled) await fixture.vault.writeBinary('scan.pdf', new TextEncoder().encode('user content'));
     await fixture.engine.clearBinding();
     if (filled) expect(fixture.vault.binary('scan.pdf')).toEqual(new TextEncoder().encode('user content'));
-    else expect(await fixture.vault.stat('scan.pdf')).toBeNull();
+    else expect(fixture.vault.binary('scan.pdf')).toEqual(new Uint8Array());
     await fixture.start(binding(fixture.server));
+    await fixture.engine.rootsSettled();
     await waitForAsync(async () => (await fixture.store.fileStates()).length > 0, 'rebind did not reconcile files');
     const requests = vi.mocked(fixture.api.startUpload).mock.calls;
     expect(requests.every(([, request]) => request.size > 0)).toBe(true);
     if (!filled) {
       expect(requests).toHaveLength(0);
-      expect((await fixture.vault.list()).some((entry) => entry.path.startsWith('scan (from'))).toBe(false);
+      const [kept] = await fixture.store.unsyncable();
+      expect(kept).toMatchObject({ reason: 'preserved-local' });
+      expect(fixture.vault.binary(kept!.path)).toEqual(new Uint8Array());
+      expect(fixture.engine.isPlaceholder('scan.pdf')).toBe(true);
+      const before = await fixture.vault.list();
+      await fixture.engine.clearBinding();
+      expect(await fixture.vault.list()).toEqual(before);
+      await fixture.start(binding(fixture.server));
+      await fixture.engine.rootsSettled();
+      expect(fixture.engine.isPlaceholder('scan.pdf')).toBe(true);
+      expect(fixture.api.startUpload).not.toHaveBeenCalled();
     }
   });
 
