@@ -1273,6 +1273,129 @@ def test_accepting_a_standalone_file_keeps_it_independent_when_the_note_is_remov
     ) == [(survivor, IMAGE, "viewer")]
 
 
+def _pending_standalone_with_promoted_companion(case, offered, *, skipped=False):
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", offered)
+    standalone, = case.shares.my_invitations(ANA)
+    if skipped:
+        # This selection points at the waiting offer until acceptance.
+        case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "manager", [IMAGE])
+        other, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == ATTACHMENT]
+        case.shares.accept(ANA, SESSION, other.id)
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "viewer")
+    note, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == LEAD]
+    case.shares.accept(ANA, SESSION, note.id)
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    return standalone
+
+
+def test_standalone_invitation_collision_probe(invitation_group_case):
+    case = invitation_group_case
+    standalone = _pending_standalone_with_promoted_companion(case, "viewer")
+    accepted = case.shares.accept(ANA, SESSION, standalone.id)
+    assert accepted.role is VaultRole.EDITOR
+    (image_share, origin, saved), = case.rows(
+        """SELECT id, grant_origin, independent_role FROM vault_shares
+           WHERE vault_id = ? AND user_id = ? AND status = 'active'""", (IMAGE, ANA),
+    )
+    second = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, second, "ana@example.com", "viewer", [IMAGE])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    assert case.roles(ANA)[IMAGE] == "editor"
+    cursor = case.feed.page(ANA, 0).cursor
+    (kick,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
+    (audit,), = case.rows("SELECT max(seq) FROM audit_events")
+
+    case.shares.remove(OWNER, SESSION, second, ANA)
+
+    assert case.roles(ANA) == {LEAD: "viewer", IMAGE: "editor"}
+    assert (origin, saved) == ("companion", "editor")
+    assert case.rows(
+        "SELECT action FROM audit_events WHERE seq > ? AND target_id = ?", (audit, image_share),
+    ) == []
+    assert case.rows(
+        "SELECT kind FROM kick_outbox WHERE id > ? AND target_id = ?", (kick, f"{ANA}:{IMAGE}"),
+    ) == []
+    assert [e for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE] == []
+    image = next(r for r in case.roots.list_roots(ANA, 7) if r.id == IMAGE)
+    assert image.lead_root_id == LEAD
+
+    # The explicit promotion needs a supplier. Only the original viewer offer
+    # survives independently once the last note goes away.
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert case.roles(ANA) == {IMAGE: "viewer"}
+    assert case.rows(
+        "SELECT grant_origin, independent_role FROM vault_shares WHERE id = ?", (image_share,),
+    ) == [("independent", "viewer")]
+    events = [e for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE]
+    assert [(e.kind, e.root.role, e.root.lead_root_id) for e in events] == [("root.updated", "viewer", None)]
+
+
+@pytest.mark.parametrize("demote", [False, True])
+def test_standalone_invitation_keeps_only_its_offer_through_a_cycle(invitation_group_case, demote):
+    case = invitation_group_case
+    standalone = _pending_standalone_with_promoted_companion(case, "viewer")
+    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    # A temporary manager role at acceptance belongs to the other supplier.
+    case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "manager")
+    other, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == OUTER]
+    case.shares.accept(ANA, SESSION, other.id)
+    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    assert case.shares.accept(ANA, SESSION, standalone.id).role is VaultRole.MANAGER
+    if demote:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    case.shares.remove(OWNER, SESSION, OUTER, ANA)
+    assert case.roles(ANA)[IMAGE] == ("viewer" if demote else "editor")
+
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+
+    assert case.roles(ANA) == {IMAGE: "viewer", ATTACHMENT: "viewer"}
+    case.shares.remove(OWNER, SESSION, IMAGE, ANA)
+    assert case.roles(ANA) == {}
+
+
+@pytest.mark.parametrize("explicit", [VaultRole.EDITOR, VaultRole.VIEWER])
+def test_older_standalone_invitation_cannot_undo_a_newer_role_decision(invitation_group_case, explicit):
+    case = invitation_group_case
+    standalone = _pending_standalone_with_promoted_companion(case, "manager")
+    if explicit is VaultRole.VIEWER:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    waiting, = case.shares.my_invitations(ANA)
+    assert waiting.role is VaultRole.MANAGER
+
+    accepted = case.shares.accept(ANA, SESSION, standalone.id)
+
+    assert accepted.role is explicit
+    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "manager", [IMAGE])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    assert case.roles(ANA)[IMAGE] == "manager"
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert case.roles(ANA)[IMAGE] == explicit
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA) == {IMAGE: explicit}
+
+
+def test_standalone_invitation_merge_caps_skipped_selections_at_the_newer_role(invitation_group_case):
+    case = invitation_group_case
+    standalone = _pending_standalone_with_promoted_companion(case, "manager", skipped=True)
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    temporary = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=temporary, name="Temp.md", kind="file")
+    case.shares.invite(OWNER, SESSION, temporary, "ana@example.com", "manager")
+    note, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == temporary]
+    case.shares.accept(ANA, SESSION, note.id)
+    case.shares.grant_companions(OWNER, SESSION, temporary, [IMAGE])
+    assert case.shares.accept(ANA, SESSION, standalone.id).role is VaultRole.MANAGER
+
+    case.shares.remove(OWNER, SESSION, temporary, ANA)
+
+    assert case.roles(ANA)[IMAGE] == "viewer"
+
+
 def test_accepting_a_standalone_file_preserves_its_existing_companion(invitation_group_case):
     case = invitation_group_case
     case.invite(with_roots=[])

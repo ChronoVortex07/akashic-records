@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from functools import cache
 from itertools import batched
 from time import monotonic
 from typing import Literal, NamedTuple
@@ -230,6 +231,7 @@ class ShareService:
         shares = {member["id"]: member for member in members}
         pending = list(shares)
         supplies: dict[str, list[tuple[str, VaultRole]]] = {}
+        standalone: dict[str, VaultRole] = {}
         while pending:
             member_id = pending.pop()
             for supplier in conn.execute(
@@ -241,6 +243,11 @@ class ShareService:
                 (member_id, excluding, user_id, waiting_group),
             ):
                 source = supplier["id"]
+                if source == member_id:
+                    # A file cannot select itself. This is the standalone offer
+                    # accepted alongside a higher, supplier-dependent promotion.
+                    standalone[source] = VaultRole(supplier["contribution"])
+                    continue
                 supplies.setdefault(source, []).append((member_id, VaultRole(supplier["contribution"])))
                 if source not in shares:
                     shares[source] = supplier
@@ -253,25 +260,41 @@ class ShareService:
             key: VaultRole(row["independent_role"] or row["role"])
             for key, row in shares.items() if row["grant_origin"] != "companion"
         }
-        pending = list(roles)
-        while pending:
-            source = pending.pop()
+
+        @cache
+        def can_supply(source: str) -> bool:
             row = shares[source]
-            if source not in supplies:
-                continue
-            if row["status"] == "active" and policy.vault_role(conn, row["user_id"], row["vault_id"]) is None:
-                continue
-            for target, contribution in supplies[source]:
-                member = shares[target]
-                role = min(roles[source], contribution, key=rank)
-                # An explicit file role counts only once a surviving path reaches
-                # the file. It cannot sustain a disconnected companion cycle.
-                if member["grant_origin"] == "companion" and member["independent_role"]:
-                    role = max(role, VaultRole(member["independent_role"]), key=rank)
-                role = min(role, VaultRole(member["role"]), key=rank)
+            return row["status"] != "active" or policy.vault_role(conn, row["user_id"], row["vault_id"]) is not None
+
+        def propagate(supported: dict[str, VaultRole], *, origin: str | None = None) -> None:
+            pending = list(supported)
+            while pending:
+                source = pending.pop()
+                if source not in supplies or not can_supply(source):
+                    continue
+                for target, contribution in supplies[source]:
+                    if target == origin:
+                        continue  # A cycle back to the offer cannot support its own promotion.
+                    member = shares[target]
+                    role = min(supported[source], contribution, key=rank)
+                    # An explicit file role counts only once a surviving path reaches
+                    # the file. It cannot sustain a disconnected companion cycle.
+                    if member["grant_origin"] == "companion" and member["independent_role"]:
+                        role = max(role, VaultRole(member["independent_role"]), key=rank)
+                    role = min(role, VaultRole(member["role"]), key=rank)
+                    if target not in supported or rank(role) > rank(supported[target]):
+                        supported[target] = role
+                        pending.append(target)
+
+        propagate(roles)
+        # A live path already sustains more than the standalone offer. For
+        # each other offer, propagate its own role to downstream files only.
+        for origin in standalone.keys() - roles.keys():
+            supported = {origin: standalone[origin]}
+            propagate(supported, origin=origin)
+            for target, role in supported.items():
                 if target not in roles or rank(role) > rank(roles[target]):
                     roles[target] = role
-                    pending.append(target)
         return roles
 
     @classmethod
@@ -754,6 +777,19 @@ class ShareService:
             (vault_id, user_id),
         ).fetchone()
 
+    @staticmethod
+    def _settle_standalone(conn: sqlite3.Connection, share_id: str, role: VaultRole) -> None:
+        # A new explicit decision after acceptance, or loss of the last
+        # supplier, leaves just one direct role on the surviving membership.
+        if conn.execute(
+            "DELETE FROM companion_coverage WHERE lead_share_id = ? AND companion_share_id = ?",
+            (share_id, share_id),
+        ).rowcount:
+            conn.execute(
+                "UPDATE vault_shares SET grant_origin = 'independent', independent_role = ? WHERE id = ?",
+                (role, share_id),
+            )
+
     def set_role(self, actor_id: str, session_id: str, vault_id: str, user_id: str, role: str) -> Person:
         granted_role = self._role(role)
         now = format_utc(self._clock.now())
@@ -790,6 +826,8 @@ class ShareService:
                     details={"vault_id": vault_id, "user_id": user_id, "old_role": str(inherited), "role": str(granted_role)},
                 )
             elif row["role"] != granted_role:
+                if row["grant_origin"] == "companion" and row["independent_role"]:
+                    self._settle_standalone(conn, row["id"], granted_role)
                 # Lower the existing contributions as well as their materialized
                 # maximum. A later, temporary raise must not revive the old role.
                 if policy._ROLE_RANK[granted_role] < policy._ROLE_RANK[VaultRole(row["role"])]:
@@ -875,6 +913,9 @@ class ShareService:
         before = capture_access(conn, root_ids)
         for member, role in changes:
             if role is not None:
+                saved = member["independent_role"]
+                if saved and policy._ROLE_RANK[role] < policy._ROLE_RANK[VaultRole(saved)]:
+                    self._settle_standalone(conn, member["id"], role)
                 self._limit_pending_coverage(conn, member["id"], role)
                 conn.execute(
                     "UPDATE vault_shares SET role = ?, updated_at = ? WHERE id = ?",
@@ -1017,6 +1058,34 @@ class ShareService:
                 active_id if member == waiting_id else member, VaultRole(role),
             )
 
+    @classmethod
+    def _merge_standalone(
+        cls, conn: sqlite3.Connection, lead: sqlite3.Row, active: sqlite3.Row | None,
+    ) -> VaultRole | None:
+        """Return the independent role, or keep the higher promotion conditional."""
+        offered = VaultRole(lead["role"])
+        if active is None:
+            return offered
+        rank = policy._ROLE_RANK.__getitem__
+        if not active["independent_role"]:
+            if active["grant_origin"] == "companion":
+                return offered
+            return max(offered, VaultRole(active["role"]), key=rank)
+
+        # A standalone invitation cannot be sent over an active membership.
+        # The explicit decision on the survivor therefore came after the offer.
+        explicit = VaultRole(active["independent_role"])
+        if rank(offered) > rank(explicit):
+            # Limit skipped selections before reconciliation and remapping,
+            # even if another supplier temporarily raised the active role.
+            cls._limit_pending_coverage(conn, lead["id"], explicit)
+        elif rank(offered) < rank(explicit) and active["grant_origin"] == "companion":
+            # A self-edge records the standalone contribution on this share
+            # without replacing its explicit role or granting it independently.
+            cls._record_coverage(conn, active["id"], active["id"], offered)
+            return None
+        return explicit
+
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:
         now = format_utc(self._clock.now())
@@ -1026,41 +1095,43 @@ class ShareService:
             row = conn.execute(_INVITATIONS + " AND s.id = ?", (user_id, now, invitation_id)).fetchone()
             if row is None or not _chain_live(conn, row["vault_id"]):
                 raise NotVisible()
-            if row["group_id"] is None:
-                rows = [row]
-                lead = row
-            else:
+            lead = row
+            if row["group_id"] is not None and row["id"] != row["group_id"]:
                 lead = conn.execute(
                     _INVITATIONS + " AND s.id = ?", (user_id, now, row["group_id"]),
                 ).fetchone()
                 if lead is None or not _chain_live(conn, lead["vault_id"]):
                     raise NotVisible()
+
+            def survivor(member: sqlite3.Row) -> sqlite3.Row | None:
+                if status != "active":
+                    return None
+                return conn.execute(
+                    """SELECT id, role, independent_role, grant_origin FROM vault_shares
+                       WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+                    (member["vault_id"], user_id),
+                ).fetchone()
+
+            active_lead = survivor(lead)
+            independent_role = self._merge_standalone(conn, lead, active_lead)
+            if row["group_id"] is None:
+                rows = [row]
+            else:
                 # Answer every waiting member, including trashed chains: the batch restores it already
                 # answered. The access diff stays silent for those chains until they become visible.
                 rows = self._reconcile_waiting(conn, lead["id"], user_id, session_id, now)
-            independent_role = VaultRole(lead["role"])
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
             for member in rows:
                 member_status = status
-                active = None
-                if status == "active":
-                    active = conn.execute(
-                        """SELECT id, role, independent_role, grant_origin FROM vault_shares
-                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
-                        (member["vault_id"], user_id),
-                    ).fetchone()
+                is_lead = member["id"] == lead["id"]
+                active = active_lead if is_lead else survivor(member)
                 if active is not None:
                     active_role = VaultRole(active["role"])
-                    invited_role = VaultRole(member["role"])
-                    if policy._ROLE_RANK[active_role] < policy._ROLE_RANK[invited_role]:
+                    invited_role = independent_role if is_lead else VaultRole(member["role"])
+                    if invited_role is not None and policy._ROLE_RANK[active_role] < policy._ROLE_RANK[invited_role]:
                         self._raise_share(conn, active["id"], invited_role, now)
                     self._merge_coverage(conn, member["id"], active["id"])
-                    if member["id"] == lead["id"] and active["grant_origin"] != "companion":
-                        independent_role = max(
-                            independent_role, VaultRole(active["independent_role"] or active["role"]),
-                            key=policy._ROLE_RANK.__getitem__,
-                        )
                     member_status = "removed"
                 conn.execute(
                     """UPDATE vault_shares
@@ -1078,11 +1149,12 @@ class ShareService:
             if status == "active":
                 # Only the invitation's lead was accepted in its own right. The
                 # unique active grant may be a survivor with its own coverage.
-                conn.execute(
-                    """UPDATE vault_shares SET grant_origin = 'independent', independent_role = ?
-                       WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
-                    (independent_role, lead["vault_id"], user_id),
-                )
+                if independent_role is not None:
+                    conn.execute(
+                        """UPDATE vault_shares SET grant_origin = 'independent', independent_role = ?
+                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+                        (independent_role, lead["vault_id"], user_id),
+                    )
                 policy.require(conn, user_id, lead["vault_id"], Permission.READ)
                 role = policy.vault_role(conn, user_id, lead["vault_id"])
                 assert role is not None  # required above, in the same transaction
