@@ -388,7 +388,8 @@ describe.skipIf(!URL_)('live Akashic folders on two devices', () => {
       sourceStore.fileStates(),
       sourceStore.cursor(),
     ]);
-    expect(sourceRuntime.getStatus().files.transfer).toBeNull();
+    // The finished download's progress entry clears just after its file state settles.
+    await waitFor(() => sourceRuntime.getStatus().files.transfer === null, 'finished transfer did not clear');
     await stopRuntime(fixture.b);
     removeRuntime(fixture.b);
 
