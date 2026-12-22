@@ -40,10 +40,10 @@ export class LivePlacements {
       if (!binding.own || root.kind !== kind || root.path !== path || binding.identity?.currentPath() != null ||
         restored && (root.rootId !== restored.rootId || root.storeName !== restored.storeName)) continue;
       binding.identity = identity;
+      delete binding.folderCtime;
       delete binding.replacement;
       this.generation++;
-      // A concurrent refresh may still be recording the replacement's creation time.
-      if (restored) this.revision = -1;
+      this.revision = -1;
     }
   }
 
@@ -63,9 +63,20 @@ export class LivePlacements {
       if (binding.awaitingCreation && !binding.identity &&
         root.kind === change.kind && (root.physicalPath ?? root.path) === change.path) {
         binding.identity = this.adapter.placementIdentity(change.path, change.kind);
+        delete binding.folderCtime;
+        this.revision = -1;
         this.generation++;
       }
     }
+  }
+
+  /** The host does not know the loss group until its next authenticated listing. */
+  folderCtimes(): Record<string, number> {
+    const times: Record<string, number> = {};
+    for (const { own, root, identity, folderCtime } of this.snapshot.bindings.values()) {
+      if (own && folderCtime !== undefined && identity?.currentPath() === root.path) times[root.rootId] = folderCtime;
+    }
+    return times;
   }
 
   private changed(): boolean {

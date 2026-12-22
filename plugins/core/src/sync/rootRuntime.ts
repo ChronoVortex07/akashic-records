@@ -96,7 +96,7 @@ export interface RootRuntimeDeps {
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
-  onConfirmedLoss?: (reason: 'removed' | 'left') => void;
+  onConfirmedLoss?: (reason: 'removed' | 'left') => Binding['lossFolderCtimes'];
   ensurePlacement?: () => Promise<void>;
   api: RootRuntimeApi;
   store: LocalStore;
@@ -1256,7 +1256,10 @@ export class RootRuntime {
         roleChangeActive: () => roleChangeGeneration === this.generation && this.binding !== null
           && this.binding.serviceUrl === binding.serviceUrl && this.binding.userId === binding.userId
           && this.binding.vaultId === binding.vaultId,
-        persist: () => initial === undefined ? this.store.setBinding(binding) : this.store.setPendingBinding(binding),
+        // The setup monitor stays live after commit. A subsequent loss
+        // belongs to the binding that Stop and recovery will inspect.
+        persist: () => initial === undefined || committed && binding.accessLost
+          ? this.store.setBinding(binding) : this.store.setPendingBinding(binding),
         changed: () => {
           if (!accessReady) return;
           this.changeAccess(binding, roleGate);
@@ -1265,7 +1268,7 @@ export class RootRuntime {
         lost: () => {
           this.closeForCleanup();
           // Provisional setup has no authority over the user's existing files.
-          if (committed) this.onConfirmedLoss?.(binding.accessLost!);
+          if (committed) binding.lossFolderCtimes = this.onConfirmedLoss?.(binding.accessLost!);
         },
       }) : null;
       this.accessMonitor = monitor;

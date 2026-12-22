@@ -129,7 +129,10 @@ async function matchingRevision(input: SweepInput, path: string, node: LocalNode
   const { adapter } = input;
   const revision = adapter.fileRevision(path);
   const stat = await adapter.stat(path, true);
-  if (revision === null || !stat || stat.size !== node.size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
+  // The tree pairs an attachment's digest with contentSize. Its disk size
+  // may still describe the placeholder that preceded the download.
+  const size = node.kind === 'file' ? node.contentSize : node.size;
+  if (revision === null || !stat || stat.size !== size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
     adapter.fileRevision(path) !== revision) return null;
   // Never wait for a transfer while holding the placement queue.
   const release = input.byteBudget.tryRead(stat.size);

@@ -495,6 +495,13 @@ export class SyncEngine {
     return this.queueCleanup(() => this.processCleanupRequest(request));
   }
 
+  private rememberLoss(rootId: string, reason: 'removed' | 'left'): CleanupRequest | undefined {
+    if ([...this.cleanupRequests].some((r) => r.rootId === rootId && r.reason !== 'stop')) return;
+    const request = { rootId, reason };
+    this.cleanupRequests.add(request);
+    return request;
+  }
+
   private async processCleanupRequest(request: CleanupRequest): Promise<void> {
     if (!this.cleanupRequests.has(request)) return;
     const { rootId, reason } = request;
@@ -504,7 +511,7 @@ export class SyncEngine {
     // destructive retry or waits for a listing. A regrant can still release it.
     if (pending && reason === 'stop' && pending.reason !== 'stop') return;
     if (pending) await this.finishCleanup(pending);
-    else await this.beginCleanup(request);
+    if (!pending || pending.reason === 'stop' && reason !== 'stop') await this.beginCleanup(request);
     this.cleanupRequests.delete(request);
   }
 
@@ -519,15 +526,23 @@ export class SyncEngine {
         try { await this.finishCleanup(intent); }
         catch (error) { this.checkActive(); failure ??= error; }
       }
-      // A crash may have lost the HTTP result before the first cleanup intent.
-      for (const { rootId, state } of this.records.values()) {
-        if (state === 'leaving' &&
-          !pending.some((row) => row.roots.some((r) => r.rootId === rootId)) &&
-          ![...this.cleanupRequests].some((request) => request.rootId === rootId)) {
-          this.cleanupRequests.add({ rootId, reason: 'removed' });
+      // A stopped root or a mount whose parent retired may never start a
+      // runtime. Recover its confirmed loss independently of activation.
+      for (const root of this.records.values()) {
+        const { rootId, state } = root;
+        if (state === 'setting-up' || pending.some((row) => !row.cleared.includes(rootId) &&
+          row.roots.some((r) => r.rootId === rootId))) continue;
+        if (state === 'leaving') this.rememberLoss(rootId, 'removed');
+        else if (!this.held.has(rootId) && (root.mount || this.stopQueued(rootId))) {
+          try {
+            const loss = await this.withCleanupStore(null, root, async (_, binding) => binding?.accessLost);
+            if (loss) this.rememberLoss(rootId, loss);
+          } catch (error) { this.checkActive(); failure ??= error; }
         }
       }
-      for (const request of [...this.cleanupRequests]) {
+      // A regrant releases the loss before a queued Stop retires the binding.
+      const requests = [...this.cleanupRequests].sort((a, b) => Number(a.reason === 'stop') - Number(b.reason === 'stop'));
+      for (const request of requests) {
         try { await this.processCleanupRequest(request); }
         catch (error) { this.checkActive(); failure ??= error; }
       }
@@ -610,18 +625,39 @@ export class SyncEngine {
     // fails, each must independently recheck visibility even if the lead returns.
     const requests = [request];
     for (const root of roots) {
-      if (root.rootId !== rootId && ![...this.cleanupRequests].some((r) => r.rootId === root.rootId)) {
-        const retry: CleanupRequest = { rootId: root.rootId, reason: 'removed' };
-        this.cleanupRequests.add(retry);
-        requests.push(retry);
-      }
+      const retry = this.rememberLoss(root.rootId, 'removed');
+      if (retry) requests.push(retry);
       this.held.get(root.rootId)?.runtime.closeForCleanup(group.reason === 'owner-trash');
     }
     await this.refreshIndex();
+    // Every interrupted decision must agree on the original top. In
+    // particular a parent kick can precede discovery of a lost mount.
+    const evidence = roots.flatMap((record) => {
+      const binding = committed.get(record.rootId)!;
+      return [
+        ...(binding.accessLost ? [binding.lossFolderCtimes] : []),
+        ...(record.state === 'leaving' ? [record.lossFolderCtimes] : []),
+      ];
+    });
+    if (!evidence.length) evidence.push(this.livePlacements.folderCtimes());
+    const folderCtimes: Record<string, number> = {};
+    for (const { rootId: id } of roots) {
+      const ctime = evidence[0]?.[id];
+      if (ctime !== undefined && evidence.every((times) => times?.[id] === ctime)) folderCtimes[id] = ctime;
+    }
     // A cold runtime only supplies the placed inventory. No network, editor or file producer starts.
     const participants = await Promise.all(roots.map(async (record) => {
       const binding = committed.get(record.rootId)!;
       const held = this.held.get(record.rootId) ?? (await this.prepareRootRecord(record, binding)).held;
+      // Account removals can reach the authenticated listing without a
+      // monitor kick. Preserve the same hand-off before freeze can fail.
+      if (record.kind === 'folder' && record.path && group.reason !== 'owner-trash' && !binding.accessLost) {
+        await this.withCleanupStore(null, record, async (store, current) => {
+          if (!current || current.boundAt !== binding.boundAt) throw new Error('Root binding changed during cleanup');
+          if (!current.accessLost) await store.setBinding({ ...current, lossFolderCtimes: folderCtimes,
+            accessLost: group.reason === 'left' && record.rootId === lead.rootId ? 'left' : 'removed' });
+        });
+      }
       if (record.kind === 'file') {
         const [node] = await held.store.nodes();
         if (node) this.fileNodes.set(record.rootId, { id: node.id, path: node.path });
@@ -649,7 +685,7 @@ export class SyncEngine {
       group.reason = 'left';
     }
     const intent: CleanupIntent = {
-      id: newId(), leadRootId: lead.rootId, roots, boundAt, reason: group.reason, count: files.size,
+      id: newId(), leadRootId: lead.rootId, roots, boundAt, folderCtimes, reason: group.reason, count: files.size,
       moves: [], cleared: [], noticeClaimed: !!leadBinding.accessLossNotified,
       ...(!registered && { restricted: true }),
     };
@@ -673,6 +709,7 @@ export class SyncEngine {
         this.validateBinding(binding);
         if (binding.vaultId !== record.rootId) throw new Error('Root registry and local store disagree');
         delete binding.accessLost;
+        delete binding.lossFolderCtimes;
         delete binding.accessLossNotified;
         await opened.store.setBinding(binding);
       }
@@ -680,6 +717,7 @@ export class SyncEngine {
     this.checkActive();
     if (!this.records.has(record.rootId)) this.records.set(record.rootId, record);
     const retained = { ...record, role: root.role, name: root.name, ownerName: root.ownerName, leadRootId: root.leadRootId };
+    delete retained.lossFolderCtimes;
     if (record.state === 'leaving') retained.state = 'active';
     if (record.path && !await this.adapter.pathExists(record.path)) retained.restorePending = true;
     await this.queuePlacement(async () => {
@@ -929,8 +967,9 @@ export class SyncEngine {
       !intent.retained?.includes(root.rootId) && !intent.cleared.includes(root.rootId) &&
       intent.roots.some((r) => samePlacement(r, root, root.pendingPlacement?.intentId));
     const bindings = [...live.bindings.values()];
-    const located = (record: RootRecord) => bindings.some(({ own, root, identity }) =>
-      own && samePlacement(record, root) && identity?.currentPath() === record.path);
+    const located = (record: RootRecord) => bindings.some(({ own, root, identity, folderCtime }) =>
+      own && samePlacement(record, root) && identity?.currentPath() === record.path &&
+      folderCtime !== undefined && folderCtime === intent?.folderCtimes?.[record.rootId]);
     const unlocated = () => bindings.some(({ own, root, identity }) =>
       (!own || !lost(root)) && identity?.currentPath() == null);
     const moves = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
@@ -1638,8 +1677,9 @@ export class SyncEngine {
           return revision === this.registry.placementRevision && prepared(roots, snapshots, records);
         };
         if (!await validate()) return;
-        await this.registry.setLeavePending(rootId, true);
-        const pending = { ...current, state: 'leaving' as const };
+        const lossFolderCtimes = this.livePlacements.folderCtimes();
+        await this.registry.setLeavePending(rootId, true, lossFolderCtimes);
+        const pending = { ...current, state: 'leaving' as const, lossFolderCtimes };
         this.records.set(rootId, pending);
         this.held.get(rootId)!.record = pending;
         // A companion's supplier or local work can change during the marker
@@ -1730,14 +1770,22 @@ export class SyncEngine {
       }
     }
     const boundAt: Record<string, number> = {};
+    let targetLoss: Binding['accessLost'];
     for (const root of roots) {
       const binding = await this.withCleanupStore(null, root, async (_, saved) => saved);
       if (binding) boundAt[root.rootId] = binding.boundAt;
+      if (root === target) targetLoss = binding?.accessLost;
     }
     if (stop.storeName !== target.storeName || stop.boundAt !== boundAt[target.rootId]) {
       throw new Error('Stop binding changed');
     }
     const runtimes = roots.map((root) => this.runtime(root.rootId)).filter((runtime) => runtime !== null);
+    // After retirement an offline retry only needs the loss request. Keep
+    // the original Stop pending for regrant without journaling it repeatedly.
+    if (targetLoss && !runtimes.length) {
+      this.rememberLoss(target.rootId, targetLoss);
+      return;
+    }
     for (const runtime of runtimes) runtime.closeForCleanup();
     await Promise.all(runtimes.map((runtime) => runtime.freezeForCleanup('stop')));
     this.checkActive();
@@ -1751,6 +1799,23 @@ export class SyncEngine {
   /** Stop has no authority over vault contents, even on journal recovery. */
   private async finishStop(intent: CleanupIntent): Promise<void> {
     await this.queuePlacement(async () => {
+      // Producers have drained. Check the committed hand-off even for a
+      // recovered Stop journal. The loss owns its store and any nested
+      // boundaries until a fresh listing can distinguish survivors.
+      const deferred = new Set<string>();
+      for (const root of [...intent.roots].reverse()) {
+        if (intent.cleared.includes(root.rootId)) continue;
+        const binding = await this.withCleanupStore(intent, root, async (_, saved) => saved);
+        const parentDeferred = root.mount && deferred.has(root.mount.parentRootId);
+        if (binding?.accessLost) {
+          this.rememberLoss(root.rootId, binding.accessLost);
+          if (root.rootId !== intent.leadRootId && !parentDeferred) {
+            await this.registry.deferMountedStop({ rootId: root.rootId, storeName: root.storeName, boundAt: binding.boundAt });
+            if (!this.stopQueued(root.rootId)) this.cleanupRequests.add({ rootId: root.rootId, reason: 'stop' });
+          }
+        }
+        if (binding?.accessLost || parentDeferred) deferred.add(root.rootId);
+      }
       for (const root of intent.roots) {
         const id = root.rootId;
         if (intent.cleared.includes(id)) continue;
@@ -1760,8 +1825,10 @@ export class SyncEngine {
           current && (intent.restricted || current.storeName !== root.storeName || current.state === 'setting-up')) {
           throw new Error('Stop binding changed');
         }
-        if (current || intent.restricted) {
-          await this.withCleanupStore(intent, root, async () => undefined);
+        if (deferred.has(id)) {
+          const held = this.held.get(id);
+          if (held) await this.removeHeldRoot(held, false);
+        } else if (current || intent.restricted) {
           await this.clearCleanupRoot(intent, current ?? root, false);
         }
         intent.cleared.push(id);
@@ -2881,7 +2948,9 @@ export class SyncEngine {
       onConfirmedLoss: (reason) => {
         if (this.held.get(record.rootId) === held && !this.lifecycle.signal.aborted) {
           void this.cleanupRoot(record.rootId, reason);
+          return this.livePlacements.folderCtimes();
         }
+        return undefined;
       },
     });
     let token = runtime.bindingToken;

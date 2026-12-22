@@ -1417,6 +1417,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
     onRegistration: () => () => undefined,
     pendingStops: async () => [],
+    deferMountedStop: vi.fn(),
     stoppedPlaceholders: async () => [],
     setStoppedPlaceholders: vi.fn(),
     retireCleanupPublication: vi.fn(),

@@ -4,7 +4,7 @@ import { containsPath, overlaps, placementRenames, samePlacement } from './acces
 import { pathKey } from './paths';
 import type { LocalChange, PlacementIdentity, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
-import { legacyLocalPaths, openLocalStore, withoutLegacyFields, type Binding, type LocalStore, type SubtreeIdentity } from './store';
+import { isFolderCtimes, legacyLocalPaths, openLocalStore, withoutLegacyFields, type Binding, type LocalStore, type SubtreeIdentity } from './store';
 
 export const DATABASE_VERSION = 1;
 const ROOTS = 'roots';
@@ -58,6 +58,8 @@ export interface RootRecord {
   /** A different folder was observed occupying the detached top's name.
    * Its creation time can veto a cold binding, never prove a location. */
   rejectedFolderCtime?: number;
+  /** A Leave may be interrupted before the first authenticated recheck. */
+  lossFolderCtimes?: Record<string, number>;
   state: RootState;
   mount?: { parentRootId: string; mountNodeId: string };
   /** Task 7 adopts the parent's durable subtree before this runtime may start. */
@@ -91,6 +93,8 @@ export interface CleanupIntent {
   count: number;
   /** An existing binding must still belong to the original installation on retry. */
   boundAt?: Record<string, number>;
+  /** Only these original folders can authorize a whole-placement walk. */
+  folderCtimes?: Record<string, number>;
   moves: SurvivorMove[];
   /** Written before removing a top. A retry can check absence, never enter it. */
   sealed?: string[];
@@ -153,6 +157,8 @@ export interface VaultPlacement {
   own: boolean;
   root: RootRecord;
   identity: PlacementIdentity | null;
+  /** Sampled only while the same indexed folder is live across the stat. */
+  folderCtime?: number;
   replacement?: PlacementIdentity;
   /** Only a new installation may bind from an ordinary vault create event. */
   awaitingCreation?: boolean;
@@ -181,7 +187,7 @@ export interface Registry {
   onRegistration(listener: RegistrationListener): () => void;
   vaultPlacements(adapter?: RawVaultAdapter, previous?: VaultPlacements): Promise<VaultPlacements>;
   foreignPlacementPaths(): Promise<string[]>;
-  setLeavePending(rootId: string, pending: boolean): Promise<void>;
+  setLeavePending(rootId: string, pending: boolean, folderCtimes?: Record<string, number>): Promise<void>;
   leavePending(rootId: string): Promise<boolean>;
   pendingCleanups(): Promise<CleanupIntent[]>;
   retireCleanupPublication(intentId: string, root: RootRecord): Promise<RootRecord>;
@@ -203,6 +209,7 @@ export interface Registry {
   stoppedPlaceholders(rootId: string): Promise<string[]>;
   setStoppedPlaceholders(rootId: string, paths: string[]): Promise<void>;
   pendingStops(): Promise<StopRequest[]>;
+  deferMountedStop(request: StopRequest): Promise<void>;
   setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void>;
   close(): void;
   roots(): Promise<RootRecord[]>;
@@ -317,6 +324,7 @@ class IndexedDbRegistry implements Registry {
     if (!this.factory) throw new Error('Missing vault registry');
     const vault = this.vaultDatabase.name;
     const bindings = new Map<string, VaultPlacement>();
+    const recovering = new Map<string, number | undefined>();
     const foreignReservations: string[] = [];
     const scoped = new Set<string>();
     // Never await a physical stat inside an IndexedDB transaction. A same-name
@@ -343,6 +351,14 @@ class IndexedDbRegistry implements Registry {
         ]);
         if (!Array.isArray(rows) || !rows.every(isRootRecord)) throw new Error('Invalid vault placements');
         const cleanups = cleanupRecords((journals as MetaRecord | undefined)?.value);
+        if (own) for (const intent of cleanups) {
+          if (intent.reason === 'stop' || intent.reason === 'owner-trash' || intent.restricted) continue;
+          for (const root of intent.roots) {
+            if (root.kind === 'folder' && !intent.cleared.includes(root.rootId)) {
+              recovering.set(placementKey(name, root), intent.folderCtimes?.[root.rootId]);
+            }
+          }
+        }
         const foreignTops: string[] = [];
         for (const root of rows) {
           // A crash between scoped import and retiring the old copy can leave both rows.
@@ -353,8 +369,8 @@ class IndexedDbRegistry implements Registry {
           const path = root.physicalPath ?? root.path;
           const prior = previous?.bindings.get(key);
           const awaitingCreation = prior?.awaitingCreation === true && !prior.identity;
-          // Bind once at startup, including a previously detached installation.
-          // Within the session only an explicit creation may replace the handle.
+          // A cold handle is a candidate until its physical stat is checked
+          // outside the transaction. Never replace a dead handle by path.
           const identity = prior && !awaitingCreation ? prior.identity : path === '' && root.kind === 'folder'
             ? { currentPath: () => '', lastPath: '' } : adapter?.placementIdentity(path, root.kind) ?? null;
           const live = identity?.currentPath();
@@ -388,9 +404,21 @@ class IndexedDbRegistry implements Registry {
     }
     if (adapter) for (const [key, binding] of bindings) {
       const { root, identity } = binding;
-      if (previous?.bindings.has(key) || !identity || root.rejectedFolderCtime === undefined) continue;
-      const ctime = await adapter.folderCreatedAt?.(identity.lastPath).catch(() => null);
-      if (ctime == null || ctime === root.rejectedFolderCtime) binding.identity = null;
+      if (!identity || root.kind !== 'folder') continue;
+      const prior = previous?.bindings.get(key);
+      const reject = !prior && root.rejectedFolderCtime !== undefined;
+      if (!binding.own && !reject) continue;
+      const path = identity.currentPath();
+      if (!path) continue;
+      const ctime = (prior?.identity === identity ? prior.folderCtime : undefined) ??
+        await adapter.folderCreatedAt?.(path).catch(() => null);
+      // A pending loss requires positive evidence, even if shutdown
+      // prevented observation of a replacement at the previous address.
+      if (reject && (ctime == null || ctime === root.rejectedFolderCtime) ||
+        !prior && recovering.has(key) && (ctime == null || ctime !== recovering.get(key))) binding.identity = null;
+      else if (ctime != null && ctime > 0 && Number.isFinite(ctime) && identity.currentPath() === path) {
+        binding.folderCtime = ctime;
+      }
     }
     return { bindings, foreignReservations };
   }
@@ -630,12 +658,14 @@ class IndexedDbRegistry implements Registry {
 
   // Keep the decision on its placement. Retirement deletes it atomically and
   // retaining a grant replaces it with the active record (including restorePending).
-  async setLeavePending(rootId: string, pending: boolean): Promise<void> {
+  async setLeavePending(rootId: string, pending: boolean, folderCtimes?: Record<string, number>): Promise<void> {
     assertRootId(rootId);
     const transaction = this.database.transaction(ROOTS, 'readwrite');
     const roots = transaction.objectStore(ROOTS);
     const record = await requestResult(roots.get(rootId));
     if (!isRootRecord(record) || record.state === 'setting-up') throw new Error('Missing Leave placement');
+    if (pending && folderCtimes) record.lossFolderCtimes = folderCtimes;
+    else delete record.lossFolderCtimes;
     roots.put({ ...record, state: pending ? 'leaving' : 'active' });
     await transactionDone(transaction);
   }
@@ -1091,20 +1121,30 @@ class IndexedDbRegistry implements Registry {
     return stopRequests(await this.readMeta(STOP_REQUESTS));
   }
 
-  async setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void> {
+  /** Preserve retirement on regrant without giving the mount a Stop preference. */
+  deferMountedStop(request: StopRequest): Promise<void> {
+    return this.writeStop(request.rootId, undefined, request);
+  }
+
+  setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void> {
+    return this.writeStop(rootId, stopped, request);
+  }
+
+  private async writeStop(rootId: string, stopped: boolean | undefined, request?: StopRequest): Promise<void> {
     assertRootId(rootId);
     const transaction = this.database.transaction([ROOTS, META], 'readwrite');
     const store = transaction.objectStore(META);
     if (request) {
       const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
       // An unregistered cold legacy binding can also request retirement.
-      if (!stopped || request.rootId !== rootId || root !== undefined && (!isRootRecord(root) ||
+      if (stopped === false || request.rootId !== rootId || (root !== undefined || stopped === undefined) && (!isRootRecord(root) ||
         root.state === 'setting-up' || root.storeName !== request.storeName)) {
         throw new Error('Stop binding changed');
       }
     }
     // The preference outlives retirement. The request belongs to this binding only.
     if (request || !stopped) await changeStopRequest(store, rootId, request);
+    if (stopped === undefined) return transactionDone(transaction);
     const current = await requestResult(store.get(STOPPED_ROOTS)) as MetaRecord | undefined;
     const ids = new Set((current?.value ?? []) as string[]);
     if (stopped) ids.add(rootId);
@@ -1600,6 +1640,7 @@ function isRootRecord(value: unknown): value is RootRecord {
   return isObject(value) && isId(value.rootId) && typeof value.name === 'string' &&
     (value.physicalPath == null || typeof value.physicalPath === 'string') &&
     (value.rejectedFolderCtime === undefined || typeof value.rejectedFolderCtime === 'number') &&
+    (value.lossFolderCtimes === undefined || isFolderCtimes(value.lossFolderCtimes)) &&
     (value.leadRootId == null || isId(value.leadRootId)) &&
     (value.kind === 'folder' || value.kind === 'file') &&
     (value.role === 'owner' || value.role === 'manager' || value.role === 'editor' || value.role === 'viewer') &&
@@ -1637,6 +1678,8 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
     if (row.restricted !== undefined && (row.restricted !== true || roots.length !== 1)) return false;
     if (row.boundAt !== undefined && (!isObject(row.boundAt) ||
       !Object.entries(row.boundAt).every(([id, time]) => ids.has(id) && isCursor(time)))) return false;
+    if (row.folderCtimes !== undefined && (!isFolderCtimes(row.folderCtimes) ||
+      !Object.keys(row.folderCtimes).every((id) => ids.has(id)))) return false;
     for (const field of ['sealed', 'swept', 'retained'] as const) {
       const entries = row[field];
       if (entries !== undefined && (!Array.isArray(entries) ||

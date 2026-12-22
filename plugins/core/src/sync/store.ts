@@ -34,6 +34,8 @@ export interface Binding {
   /** Durably claimed before the one aggregate role-change notice is displayed. */
   accessNoticeClaimed?: boolean;
   accessLost?: 'removed' | 'left';
+  /** Pin possible group members before the host can list and journal the loss. */
+  lossFolderCtimes?: Record<string, number>;
   /** Claimed durably before showing the loss notice; cleanup may still need retries. */
   accessLossNotified?: boolean;
 }
@@ -1293,6 +1295,11 @@ function normalizeBinding(value: Binding): Binding {
   return binding;
 }
 
+export function isFolderCtimes(value: unknown): value is Record<string, number> {
+  return isObject(value) && !Array.isArray(value) && Object.entries(value).every(([id, time]) =>
+    isId(id) && typeof time === 'number' && Number.isFinite(time) && time > 0);
+}
+
 function isBinding(value: unknown): value is Binding {
   return isObject(value) &&
     typeof value.serviceUrl === 'string' &&
@@ -1311,6 +1318,7 @@ function isBinding(value: unknown): value is Binding {
     (value.accessReset === undefined || typeof value.accessReset === 'boolean') &&
     (value.upgradeReset === undefined || typeof value.upgradeReset === 'boolean') &&
     (value.accessLost === undefined || value.accessLost === 'removed' || value.accessLost === 'left') &&
+    (value.lossFolderCtimes === undefined || isFolderCtimes(value.lossFolderCtimes)) &&
     (value.accessLossNotified === undefined || typeof value.accessLossNotified === 'boolean') &&
     (value.accessNoticeClaimed === undefined || typeof value.accessNoticeClaimed === 'boolean');
 }

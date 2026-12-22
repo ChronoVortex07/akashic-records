@@ -418,12 +418,14 @@ describe('sync registry', () => {
     const idb = new IDBFactory();
     const a = await openRegistry(INSTALL_ID, idb, scope);
     const b = await openRegistry(INSTALL_ID, idb, scope);
-    await a.putCleanup({ ...intent, moves: [] });
+    const folderCtimes = { [ROOT_ID]: 123 };
+    await a.putCleanup({ ...intent, moves: [], folderCtimes });
     const [stale] = await b.pendingCleanups();
-    const sealed = { ...intent, sealed: [ROOT_ID] };
+    const sealed = { ...intent, sealed: [ROOT_ID], folderCtimes };
     await a.putCleanup(sealed, undefined, ROOT_ID);
     await expect(b.putCleanup(sealed, undefined, ROOT_ID)).rejects.toThrow('already attempted');
     await b.putCleanup({ ...stale!, reason: 'stop', count: 0, leadRootId: FILE_ID, noticeClaimed: true,
+      folderCtimes: { [ROOT_ID]: 456 },
       roots: [{ ...root, path: 'Elsewhere', name: 'Changed', storeName: 'other-store' }], cleared: [ROOT_ID] });
     expect(await a.pendingCleanups()).toEqual([{ ...sealed, cleared: [ROOT_ID] }]);
     await a.putCleanup(intent);
@@ -525,6 +527,7 @@ describe('sync registry', () => {
       { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
       { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
       { sealed: [FILE_ID] }, { retained: [ROOT_ID] }, { retained: [FILE_ID], cleared: [ROOT_ID] },
+      { folderCtimes: { [FILE_ID]: 1 } }, { folderCtimes: { [ROOT_ID]: 0 } }, { folderCtimes: { [ROOT_ID]: Infinity } },
       { roots: [root, { ...root, rootId: FILE_ID, path: move.from }], cleared: [FILE_ID] },
       { roots: [root, { ...root, rootId: FILE_ID, path: 'Projects/Other' }], retained: [FILE_ID], cleared: [FILE_ID] },
       ...['unknown', 'renamed', 'renaming', 'checking', 'contradicted', 'restore'].map((phase) => ({ moves: [{ ...move, phase }] })),
