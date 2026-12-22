@@ -325,6 +325,52 @@ def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
     )
 
 
+@pytest.mark.parametrize("change", [None, "raise_first", "lower_first", "lower_manager"])
+def test_incremental_feed_names_the_supplier_of_companion_write_access(
+    account_case: AccountCase, change: str | None,
+) -> None:
+    case = account_case
+    first, manager, image = NESTED_ID, TOP_LEVEL_ID, "23" * 16
+    for root, name in ((first, "B.md"), (manager, "A.md"), (image, "Image.png")):
+        case.roots.create_root(OWNER_ID, SESSION_ID, root_id=root, name=name, kind="file")
+
+    def accept(lead, role):
+        case.shares.invite(OWNER_ID, SESSION_ID, lead, "member@example.com", role, [image])
+        invitation, = case.shares.my_invitations(MEMBER_ID)
+        case.shares.accept(MEMBER_ID, SESSION_ID, invitation.id)
+
+    cursor = 0
+
+    def image_events():
+        nonlocal cursor
+        page = case.feed.page(MEMBER_ID, cursor)
+        cursor = page.cursor
+        return [(e.kind, e.root.role, e.root.lead_root_id) for e in page.events if e.root_id == image]
+
+    initial = "manager" if change == "lower_first" else "viewer"
+    accept(first, initial)
+    assert image_events() == [("root.added", initial, first)]
+    if change == "raise_first":
+        # A higher note role does not change the viewer selection already made.
+        case.shares.set_role(OWNER_ID, SESSION_ID, first, MEMBER_ID, "manager")
+        assert image_events() == []
+
+    accept(manager, "manager")
+    if change == "lower_first":
+        # Equally strong suppliers keep the original lead until its grant falls.
+        assert image_events() == []
+        case.shares.set_role(OWNER_ID, SESSION_ID, first, MEMBER_ID, "viewer")
+    assert image_events() == [("root.updated", "manager", manager)]
+    if change == "lower_manager":
+        # The image stays writable until recomputation, but neither viewer
+        # can prove it stays writable on Leave. Keep the supplier unresolved.
+        case.shares.set_role(OWNER_ID, SESSION_ID, manager, MEMBER_ID, "viewer")
+        assert image_events() == [("root.updated", "manager", None)]
+
+    case.shares.leave(MEMBER_ID, SESSION_ID, manager)
+    assert image_events() == [("root.updated", "viewer", first)]
+
+
 @pytest.mark.parametrize("selection", ["grant", "invite", "accept"])
 def test_incremental_feed_reparents_reciprocal_companions_without_kicking_them(
     account_case: AccountCase, selection: str,

@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import sqlite3
 from collections import deque
+from functools import cache
 from typing import cast
 
 from .models import Root, RootKind, RootParent
-from .policy import VaultRole, vault_role
+from .policy import _ROLE_RANK, VaultRole, vault_role
+
+
+def _supports_role(edge: sqlite3.Row, limit: VaultRole) -> bool:
+    needed = min(_ROLE_RANK[VaultRole(edge["member_role"])], _ROLE_RANK[limit])
+    # An explicit file role still needs a path, but any live selection can
+    # sustain it. Otherwise both the selection and the direct grant must suffice.
+    if edge["independent_role"] and _ROLE_RANK[VaultRole(edge["independent_role"])] >= needed:
+        return True
+    return min(
+        _ROLE_RANK[VaultRole(edge["contribution"])], _ROLE_RANK[VaultRole(edge["lead_role"])],
+    ) >= needed
 
 
 def visible_covering_lead(
@@ -16,15 +28,11 @@ def visible_covering_lead(
     root_id: str,
     first_lead_id: str | None,
 ) -> str | None:
-    # Walk incoming coverage breadth first. Every projected edge decreases
-    # the distance to a visible non-companion grant, so even independently
-    # projected rows cannot form a cycle. Placement preferences break ties.
-    pending: deque[tuple[str, str | None]] = deque([(root_id, None)])
-    seen = {root_id}
-    while pending:
-        member, first_hop = pending.popleft()
-        suppliers = conn.execute(
-            """SELECT lead.vault_id, lead.grant_origin
+    @cache
+    def suppliers(member: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            """SELECT lead.vault_id, lead.grant_origin, lead.role AS lead_role,
+                      c.role AS contribution, member.role AS member_role, member.independent_role
                FROM vault_shares AS member
                JOIN companion_coverage AS c ON c.companion_share_id = member.id
                JOIN vault_shares AS lead ON lead.id = c.lead_share_id
@@ -35,17 +43,27 @@ def visible_covering_lead(
                ORDER BY (lead.vault_id = invitation.vault_id) DESC,
                         (lead.vault_id = ?) DESC, lead.created_at, lead.vault_id""",
             (member, user_id, first_lead_id),
-        )
-        for supplier in suppliers:
-            lead = supplier["vault_id"]
-            if lead in seen:
-                continue
-            seen.add(lead)
-            if vault_role(conn, user_id, lead) is None:
-                continue
-            if supplier["grant_origin"] != "companion":
-                return first_hop or lead
-            pending.append((lead, first_hop or lead))
+        ).fetchall()
+
+    # Prefer a path backing each direct role, then one preserving write
+    # access. Leave must treat a writable file with only viewer support as
+    # unresolved. All roots try the same limits, so every hop has a stronger
+    # path or a shorter one at the same limit and cannot form a cycle.
+    for limit in (VaultRole.MANAGER, VaultRole.EDITOR):
+        pending: deque[tuple[str, str | None]] = deque([(root_id, None)])
+        seen = {root_id}
+        while pending:
+            member, first_hop = pending.popleft()
+            for supplier in suppliers(member):
+                lead = supplier["vault_id"]
+                if lead in seen or not _supports_role(supplier, limit):
+                    continue
+                seen.add(lead)
+                if vault_role(conn, user_id, lead) is None:
+                    continue
+                if supplier["grant_origin"] != "companion":
+                    return first_hop or lead
+                pending.append((lead, first_hop or lead))
     return None
 
 

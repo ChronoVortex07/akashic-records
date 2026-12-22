@@ -214,8 +214,8 @@ class ShareService:
         # A legacy row with no proven origin still has its original direct role.
         conn.execute(
             """UPDATE vault_shares
-               SET independent_role = CASE WHEN grant_origin IS NOT 'companion'
-                                           THEN coalesce(independent_role, role) END,
+               SET independent_role = CASE WHEN grant_origin = 'companion' THEN independent_role
+                                           ELSE coalesce(independent_role, role) END,
                    role = ?, updated_at = ? WHERE id = ?""",
             (role, now, share_id),
         )
@@ -262,7 +262,13 @@ class ShareService:
             if row["status"] == "active" and policy.vault_role(conn, row["user_id"], row["vault_id"]) is None:
                 continue
             for target, contribution in supplies[source]:
-                role = min(roles[source], contribution, VaultRole(shares[target]["role"]), key=rank)
+                member = shares[target]
+                role = min(roles[source], contribution, key=rank)
+                # An explicit file role counts only once a surviving path reaches
+                # the file. It cannot sustain a disconnected companion cycle.
+                if member["grant_origin"] == "companion" and member["independent_role"]:
+                    role = max(role, VaultRole(member["independent_role"]), key=rank)
+                role = min(role, VaultRole(member["role"]), key=rank)
                 if target not in roles or rank(role) > rank(roles[target]):
                     roles[target] = role
                     pending.append(target)
@@ -796,8 +802,7 @@ class ShareService:
                         {"member": row["id"], "user": user_id, "role": granted_role},
                     )
                 conn.execute(
-                    """UPDATE vault_shares SET role = ?, updated_at = ?,
-                           independent_role = CASE WHEN grant_origin IS NOT 'companion' THEN ? END
+                    """UPDATE vault_shares SET role = ?, updated_at = ?, independent_role = ?
                        WHERE id = ?""",
                     (granted_role, now, granted_role, row["id"]),
                 )

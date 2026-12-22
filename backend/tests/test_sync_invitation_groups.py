@@ -694,6 +694,9 @@ def test_ending_a_higher_role_selection_recomputes_the_surviving_role(
         "SELECT id, role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,),
     )
     assert before == "manager"
+    if independent is None:
+        image = next(r for r in case.roots.list_roots(ANA, 7) if r.id == IMAGE)
+        assert image.lead_root_id == LEAD
     cursor = case.feed.page(ANA, 0).cursor
     (kick,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
     (audit,), = case.rows("SELECT max(seq) FROM audit_events")
@@ -714,6 +717,8 @@ def test_ending_a_higher_role_selection_recomputes_the_surviving_role(
     ) == ([("share.role_changed", "manager", expected)] if changed else [])
     events = [e for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE]
     assert [(e.kind, e.root.role) for e in events] == ([("root.updated", expected)] if changed else [])
+    if independent is None:
+        assert events[0].root.lead_root_id == ATTACHMENT
     assert case.rows(
         "SELECT kind FROM kick_outbox WHERE id > ? AND target_id = ?", (kick, f"{ANA}:{IMAGE}"),
     ) == ([("user_root",)] if changed else [])
@@ -721,6 +726,65 @@ def test_ending_a_higher_role_selection_recomputes_the_surviving_role(
     assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == (
         {IMAGE: independent} if independent else {}
     )
+
+
+@pytest.mark.parametrize("second_role", ["viewer", "manager"])
+@pytest.mark.parametrize("demote", [False, True])
+def test_explicit_file_role_survives_removal_of_another_supplier(
+    invitation_group_case, second_role, demote,
+):
+    case = invitation_group_case
+    second = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "viewer", [IMAGE])
+    first, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, first.id)
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    if demote:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    explicit = "viewer" if demote else "editor"
+
+    case.shares.invite(OWNER, SESSION, second, "ana@example.com", second_role, [IMAGE])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    (image_share, role), = case.rows(
+        "SELECT id, role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,),
+    )
+    assert role == ("manager" if second_role == "manager" else explicit)
+    (kick,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
+    (audit,), = case.rows("SELECT max(seq) FROM audit_events")
+
+    case.shares.remove(OWNER, SESSION, second, ANA)
+
+    assert case.roles(ANA)[IMAGE] == explicit
+    changed = second_role == "manager"
+    assert case.rows(
+        """SELECT action, json_extract(details_json, '$.role')
+           FROM audit_events WHERE seq > ? AND target_id = ?""", (audit, image_share),
+    ) == ([("share.role_changed", explicit)] if changed else [])
+    assert case.rows(
+        "SELECT kind FROM kick_outbox WHERE id > ? AND target_id = ?", (kick, f"{ANA}:{IMAGE}"),
+    ) == ([("user_root",)] if changed else [])
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA) == {}
+
+
+def test_explicit_file_promotion_needs_live_support_even_in_a_cycle(invitation_group_case):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "viewer")
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    make_share(case.database, OUTER, ANA, "manager")
+    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    assert case.roles(ANA)[IMAGE] == "manager"
+
+    case.shares.leave(ANA, SESSION, OUTER)
+
+    assert case.roles(ANA) == {LEAD: "viewer", IMAGE: "editor", ATTACHMENT: "editor"}
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert case.roles(ANA) == {}
 
 
 @pytest.mark.parametrize("downgrade", [True, False])
@@ -885,6 +949,40 @@ def test_a_cycle_cannot_keep_a_departed_suppliers_manager_role(invitation_group_
     assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)} == {
         OUTER: "viewer", LEAD: "viewer", IMAGE: "viewer", ATTACHMENT: "viewer",
     }
+
+
+def test_projection_prefers_transitive_write_support_over_a_nearer_viewer(invitation_group_case):
+    case = invitation_group_case
+    make_share(case.database, OUTER, ANA, "viewer")
+    make_share(case.database, LEAD, ANA, "manager")
+    for lead, member in ((OUTER, IMAGE), (LEAD, ATTACHMENT), (ATTACHMENT, IMAGE), (IMAGE, ATTACHMENT)):
+        case.shares.grant_companions(OWNER, SESSION, lead, [member])
+
+    def companions():
+        return {
+            r.id: (r.role, r.lead_root_id) for r in case.roots.list_roots(ANA, 7)
+            if r.id in (IMAGE, ATTACHMENT)
+        }
+
+    assert companions() == {IMAGE: ("manager", ATTACHMENT), ATTACHMENT: ("manager", LEAD)}
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert companions() == {IMAGE: ("viewer", OUTER), ATTACHMENT: ("viewer", IMAGE)}
+
+
+def test_projection_prefers_visible_write_support_when_the_manager_is_hidden(invitation_group_case):
+    case = invitation_group_case
+    viewer = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=viewer, name="Viewer.md", kind="file")
+    for lead, role in ((viewer, "viewer"), (ATTACHMENT, "editor"), (LEAD, "manager")):
+        make_share(case.database, lead, ANA, role)
+        case.shares.grant_companions(OWNER, SESSION, lead, [IMAGE])
+
+    case.roots.trash_root(OWNER, SESSION, OUTER)
+
+    image = next(r for r in case.roots.list_roots(ANA, 7) if r.id == IMAGE)
+    assert (image.role, image.lead_root_id) == ("manager", ATTACHMENT)
+    case.shares.leave(ANA, SESSION, ATTACHMENT)
+    assert case.roles(ANA)[IMAGE] == "viewer"
 
 
 def test_projection_reaches_reciprocal_companions_from_their_only_support(invitation_group_case):
