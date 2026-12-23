@@ -64,14 +64,14 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
 
 
 def _require_reshare(conn: sqlite3.Connection, actor_id: str, root_id: str) -> sqlite3.Row:
-    """Require share permission and acceptance of this item itself, unless owned."""
+    """Require a direct manager grant on the item itself, unless owned."""
     policy.require(conn, actor_id, root_id, Permission.SHARE)
     root = conn.execute(
         """SELECT id, owner_id, kind FROM vaults
            WHERE id = :root AND (owner_id = :actor OR EXISTS (
                SELECT 1 FROM vault_shares
                WHERE vault_id = :root AND user_id = :actor AND status = 'active'
-                 AND accepted_directly = 1
+                 AND direct_role = 'manager'
            ))""",
         {"actor": actor_id, "root": root_id},
     ).fetchone()
@@ -348,8 +348,6 @@ class ShareService:
                     shares[source] = supplier
                     pending.append(source)
 
-        # Start at independent or unclassified grants, never the materialized
-        # maximum of a companion. Each path can only supply its weakest role.
         rank = policy._ROLE_RANK.__getitem__
         # On waiting rows independent_role is a ceiling for acceptance. It
         # cannot supply access or promote a selection during reconciliation.
@@ -357,9 +355,12 @@ class ShareService:
             key: VaultRole(row["independent_role"]) for key, row in shares.items()
             if row["status"] == "active" and row["independent_role"]
         }
+        # A beta.3 file keeps its own role when a supplier ends. Start at
+        # that role so a higher contribution added after upgrade can still fall.
+        # Fresh companions need a live path even with a saved role decision.
         roles = {
-            key: saved.get(key) or VaultRole(row["role"])
-            for key, row in shares.items() if row["grant_origin"] != "companion"
+            key: VaultRole(row["legacy_role"] or saved.get(key) or row["role"])
+            for key, row in shares.items() if row["legacy_role"] or row["grant_origin"] != "companion"
         }
 
         @cache
@@ -871,10 +872,8 @@ class ShareService:
         notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if actor_id == user_id:
-                policy.require(conn, actor_id, vault_id, Permission.SHARE)
-            else:
-                _require_reshare(conn, actor_id, vault_id)
+            # A self-edit would otherwise turn temporary coverage into a direct role.
+            _require_reshare(conn, actor_id, vault_id)
             row = self._member(conn, vault_id, user_id)
             inherited = _inherited_role(conn, vault_id, user_id)
             if inherited is not None and policy._ROLE_RANK[granted_role] <= policy._ROLE_RANK[inherited]:
@@ -926,9 +925,11 @@ class ShareService:
                     {"member": row["id"], "user": user_id, "role": granted_role},
                 )
                 conn.execute(
-                    """UPDATE vault_shares SET role = ?, updated_at = ?, independent_role = ?
-                       WHERE id = ?""",
-                    (granted_role, now, granted_role, row["id"]),
+                    """UPDATE vault_shares SET role = :role, updated_at = :now, independent_role = :role,
+                              direct_role = CASE WHEN direct_role IS NOT NULL THEN :role END,
+                              legacy_role = CASE WHEN legacy_role IS NOT NULL THEN :role END
+                       WHERE id = :share""",
+                    {"role": granted_role, "now": now, "share": row["id"]},
                 )
                 if row["role"] != granted_role:
                     self._audit.record(
@@ -1196,10 +1197,12 @@ class ShareService:
                         self._apply_to_survivor(conn, merge, contribution, now)
                         self._merge_coverage(conn, member["id"], merge.active["id"])
                     if member["id"] == lead["id"]:
-                        # A collision can leave the standalone offer on a self-edge.
-                        # Acceptance belongs to the survivor regardless of its role.
+                        # A collision can leave a higher companion promotion on
+                        # the survivor. Only the accepted offer is direct.
                         survivor = merge.active if merge.active is not None else member
-                        conn.execute("UPDATE vault_shares SET accepted_directly = 1 WHERE id = ?", (survivor["id"],))
+                        conn.execute(
+                            "UPDATE vault_shares SET direct_role = ? WHERE id = ?", (contribution, survivor["id"]),
+                        )
                 if merge is None or merge.active is not None:
                     conn.execute(
                         """UPDATE vault_shares SET user_id = ?, status = ?, updated_at = ?

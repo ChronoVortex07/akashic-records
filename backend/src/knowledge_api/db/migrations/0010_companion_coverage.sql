@@ -4,10 +4,18 @@ ALTER TABLE vault_shares ADD COLUMN grant_origin TEXT
 -- Keep the standalone role separate from the maximum materialized in role.
 ALTER TABLE vault_shares ADD COLUMN independent_role TEXT
     CHECK (independent_role IN ('viewer', 'editor', 'manager'));
--- A role raised over inheritance is independent but was never accepted.
--- Conversely a separately accepted offer can coexist with companion coverage.
-ALTER TABLE vault_shares ADD COLUMN accepted_directly INTEGER NOT NULL DEFAULT 0
-    CHECK (accepted_directly IN (0, 1));
+-- Only an accepted standalone or group lead can authorize onward sharing.
+-- A companion decision or a raise over inheritance can also set independent_role.
+ALTER TABLE vault_shares ADD COLUMN direct_role TEXT
+    CHECK (direct_role IN ('viewer', 'editor', 'manager'));
+-- Preserve the file grant in force at upgrade, even when it exceeds both
+-- an accepted direct offer and an earlier audited decision. Immediate grants
+-- and raises left no reliable supplier record. Waiting offers grant nothing yet.
+ALTER TABLE vault_shares ADD COLUMN legacy_role TEXT
+    CHECK (legacy_role IN ('viewer', 'editor', 'manager'));
+
+UPDATE vault_shares SET legacy_role = role
+WHERE status = 'active' AND vault_id IN (SELECT id FROM vaults WHERE kind = 'file');
 
 -- A new grant on the same file must never pick up an earlier grant's suppliers.
 CREATE TABLE companion_coverage (
@@ -70,9 +78,16 @@ FROM audit_events JOIN latest USING (seq);
 
 -- A self-grouped active lead proves acceptance. Pre-group standalone
 -- invitations need their audit to distinguish them from immediate grants.
+-- A decision after acceptance sets the direct role. An earlier decision
+-- on a colliding membership can cap the offer but cannot promote it.
 UPDATE vault_shares AS live
-SET grant_origin = 'independent', accepted_directly = 1, independent_role = accepted.role
+SET grant_origin = 'independent', independent_role = accepted.role,
+    direct_role = CASE WHEN decision.seq > coalesce(accepted.accepted_seq, 0) THEN decision.role
+                       WHEN accepted.role = 'viewer' OR decision.role = 'viewer' THEN 'viewer'
+                       WHEN accepted.role = 'editor' OR decision.role = 'editor' THEN 'editor'
+                       ELSE 'manager' END
 FROM beta3_offers accepted JOIN vault_shares offer ON offer.id = accepted.id
+LEFT JOIN beta3_decisions decision ON decision.id = accepted.survivor
 WHERE live.id = accepted.survivor AND live.status = 'active'
   AND (offer.group_id = offer.id OR (offer.group_id IS NULL AND accepted.accepted_seq IS NOT NULL));
 
@@ -102,7 +117,7 @@ WHERE lead.id = lead.group_id
 -- Leave unclassified grants protected. A second selection can also cover
 -- an independently accepted file without changing its origin.
 UPDATE vault_shares SET grant_origin = 'companion'
-WHERE id <> group_id AND accepted_directly = 0
+WHERE id <> group_id AND direct_role IS NULL
   AND id IN (SELECT companion_share_id FROM companion_coverage);
 
 -- Unknown origins already retain their materialized role. Do not turn that

@@ -15,7 +15,7 @@ SYNC_COLUMNS = {
     "vault_shares": [
         "id", "vault_id", "user_id", "email", "role", "status", "invited_by",
         "created_at", "updated_at", "expires_at", "group_id", "grant_origin", "independent_role",
-        "accepted_directly",
+        "direct_role", "legacy_role",
     ],
     "vaults": [
         "id",
@@ -912,8 +912,11 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
         assert dict(conn.execute(
             "SELECT id, independent_role FROM vault_shares WHERE id IN ('direct', 'legacy', 'accepted-image')"
         )) == {"direct": "viewer", "legacy": None, "accepted-image": None}
-        assert {r[0] for r in conn.execute("SELECT id FROM vault_shares WHERE accepted_directly")} == {
-            accepted_lead, "direct",
+        assert dict(conn.execute("SELECT id, direct_role FROM vault_shares WHERE direct_role IS NOT NULL")) == {
+            accepted_lead: "viewer", "direct": "viewer",
+        }
+        assert dict(conn.execute("SELECT id, legacy_role FROM vault_shares WHERE legacy_role IS NOT NULL")) == {
+            s["id"]: s["role"] for s in before_shares if s["status"] == "active" and s["vault_id"] != "folder"
         }
         # Ben already holds attachment under "other-user". Ana has image
         # and a removed attachment. Only these waiting offers may change.
@@ -934,6 +937,10 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
         }
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE vault_shares SET grant_origin = 'unknown' WHERE id = 'legacy'")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE vault_shares SET legacy_role = 'owner' WHERE id = 'legacy'")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE vault_shares SET direct_role = 'owner' WHERE id = 'direct'")
         assert before_feed_state == after_feed_state
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert {

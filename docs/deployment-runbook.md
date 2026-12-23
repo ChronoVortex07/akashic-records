@@ -698,31 +698,40 @@ owner-gated step in section C.
           if expected != {col: new[key][col] for col in s}:
               raise SystemExit("failed historical share comparison")
       print("ok historical shares")
+      same("retained file grants",
+           """SELECT s.id, s.role FROM old.vault_shares s JOIN old.vaults v ON v.id=s.vault_id
+              WHERE s.status='active' AND v.kind='file'""",
+           "SELECT id, legacy_role FROM main.vault_shares WHERE legacy_role IS NOT NULL")
 
       # A collision is an acceptance in the current uninterrupted membership.
       live = {(s["vault_id"], s["user_id"]): k for k, s in old.items() if s["status"] == "active"}
-      accepted = {}
-      for action, key, actor, vault, role in db.execute("""
-              SELECT action,target_id,actor_user_id,json_extract(details_json,'$.vault_id'),
-                     json_extract(details_json,'$.role') FROM old.audit_events
-              WHERE target_type='share' AND action IN ('share.accepted','share.removed','share.left')
+      accepted, decisions = {}, {}
+      roles = ("viewer", "editor", "manager")
+      for seq, action, key, actor, vault, role, user in db.execute("""
+              SELECT seq,action,target_id,actor_user_id,json_extract(details_json,'$.vault_id'),
+                     json_extract(details_json,'$.role'),json_extract(details_json,'$.user_id')
+              FROM old.audit_events WHERE target_type='share' AND action IN
+                  ('share.accepted','share.removed','share.left','share.role_changed','share.raised')
               ORDER BY seq"""):
           if key not in old:
               continue
           s = old[key]
           pair = s["vault_id"], s["user_id"]
-          if action != "share.accepted":
+          if action in ("share.removed", "share.left"):
               accepted.pop(pair, None)
-          elif pair == (vault, actor) and role in ("viewer", "editor", "manager"):
-              accepted.setdefault(pair, set()).add(key)
+          elif action == "share.accepted":
+              if pair == (vault, actor) and role in roles:
+                  accepted.setdefault(pair, {})[key] = (seq, role)
+          elif live.get((vault, user)) == key and role in roles:
+              decisions[key] = (seq, role)
       resolved = {k: k for k, s in old.items() if s["status"] in ("active", "waiting")}
-      direct = {k for k in live.values() if old[k]["group_id"] == k}
+      direct = {k: (0, old[k]["role"]) for k in live.values() if old[k]["group_id"] == k}
       for pair, survivor in live.items():
-          for key in accepted.get(pair, ()):
+          for key, offer in accepted.get(pair, {}).items():
               if old[key]["status"] in ("active", "removed"):
                   resolved[key] = survivor
                   if old[key]["group_id"] in (None, key):
-                      direct.add(survivor)
+                      direct[survivor] = offer
       edges = {(resolved[l], resolved[m]) for l, m in db.execute("""
           SELECT l.id, m.id FROM old.vault_shares l
           JOIN old.vault_shares m ON m.group_id=l.id AND m.id<>l.id AND m.vault_id<>l.vault_id
@@ -734,10 +743,18 @@ owner-gated step in section C.
                AND l.user_id IS NULL AND m.user_id IS NULL))""") if l in resolved and m in resolved}
       require(edges == set(db.execute("SELECT lead_share_id, companion_share_id FROM main.companion_coverage")),
               "grouped edges including accepted collisions")
-      members = {m for _, m in edges if old[m]["group_id"] not in (None, m)} - direct
+      members = {m for _, m in edges if old[m]["group_id"] not in (None, m)} - direct.keys()
       require(members == {k for k, s in new.items() if s["grant_origin"] == "companion"}, "companion origins")
-      require(direct == {k for k, s in new.items() if s["grant_origin"] == "independent"}
-              == {k for k, s in new.items() if s["accepted_directly"]}, "direct acceptances")
+      require(direct.keys() == {k for k, s in new.items() if s["grant_origin"] == "independent"},
+              "direct acceptances")
+      expected_roles = {}
+      for key, (seq, role) in direct.items():
+          if key in decisions:
+              changed, decision = decisions[key]
+              role = decision if changed > seq else min(role, decision, key=roles.index)
+          expected_roles[key] = role
+      require(expected_roles == {k: s["direct_role"] for k, s in new.items() if s["direct_role"] is not None},
+              "direct roles")
       PY
       count_3r1_db /data/akashic.db > "$ARCHIVE/post-counts.txt"
       ```
@@ -748,6 +765,9 @@ owner-gated step in section C.
       Record the withdrawal count. Owners can send fresh invitations after rollout. All other historical
       fields, feed rows, sequences, watermarks and revision floors must match. Keep unknown origins null.
       Use the acceptance audit for collisions. The first-lead `companions` table cannot prove a second supplier.
+      Every active file share keeps its pre-upgrade role when a supplying note ends. Remove the file
+      share explicitly to end it. A pending invitation grants access only on acceptance, so new grants
+      follow the schema-10 cascade. Only a direct manager grant permits a non-owner to re-share.
    4. **Start the matched pair together.** Run `docker compose up -d knowledge-api sync-server`, then
       `docker compose ps`. Check both image ids, both health checks and schema 10 in the startup log.
       Verify uid/gid 1000:1000, `/run/akashic` mode 0770 and `kapi.sock` and `sync.sock` mode 0660.

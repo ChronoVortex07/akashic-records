@@ -148,7 +148,7 @@ def _accept_friend_invite(app, session, root, role="manager", files=()):
     app.share_service.accept(FRIEND, session, offer.id)
 
 
-@pytest.mark.parametrize("source", ["group", "grant", "active-invite", "promotion"])
+@pytest.mark.parametrize("source", ["group", "grant", "active-invite", "promotion", "direct-viewer", "direct-editor"])
 def test_companion_manager_cannot_reshare_even_with_an_explicit_role(share_api, source):
     app, client, _, pairs = share_api
     session = pairs[OWNER].device_session_id
@@ -157,7 +157,9 @@ def test_companion_manager_cannot_reshare_even_with_an_explicit_role(share_api, 
     for root, name in ((note, "A.md"), (image, "I.png"), (direct, "D.png")):
         app.root_service.create_root(OWNER, session, root_id=root, name=name, kind="file")
     _accept_friend_invite(app, session, direct)
-    _accept_friend_invite(app, session, note, files=[image] if source in ("group", "promotion") else [])
+    if source.startswith("direct-"):
+        _accept_friend_invite(app, session, image, source.removeprefix("direct-"))
+    _accept_friend_invite(app, session, note, files=[] if source in ("grant", "active-invite") else [image])
     if source == "grant":
         app.share_service.grant_companions(OWNER, session, note, [image])
     elif source == "active-invite":
@@ -177,6 +179,7 @@ def test_companion_manager_cannot_reshare_even_with_an_explicit_role(share_api, 
         ("POST", f"roots/{note}/companions", {"root_ids": [direct, image]}),
         ("POST", f"roots/{image}/companions", {"root_ids": [direct]}),
         ("PUT", f"vaults/{image}/people/{OTHER}", {"role": "manager"}),
+        ("PUT", f"vaults/{image}/people/{FRIEND}", {"role": "manager"}),
     ]:
         _error(client.request(method, f"/v2/{path}", headers=headers, json=body), 404, "not_found")
         assert _leave_state(app) == before
@@ -190,6 +193,40 @@ def test_companion_manager_cannot_reshare_even_with_an_explicit_role(share_api, 
     offer, = app.share_service.my_invitations(OTHER)
     app.share_service.accept(OTHER, session, offer.id)
     assert client.put(f"/v2/vaults/{direct}/people/{OTHER}", headers=headers, json={"role": "editor"}).status_code == 200
+
+
+@pytest.mark.parametrize("source", ["coverage", "inheritance", "standalone-collision"])
+def test_direct_viewer_cannot_make_effective_manager_permanent(share_api, source):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[FRIEND].access_token), "X-Akashic-Client-Revision": "7"}
+    image = "12" * 16
+    app.root_service.create_root(OWNER, session, root_id=image, name="I.png", kind="file")
+    if source == "standalone-collision":
+        app.share_service.invite(OWNER, session, image, "friend@example.com", "viewer")
+        direct, = app.share_service.my_invitations(FRIEND)
+        _accept_friend_invite(app, session, VAULT, "viewer")
+        app.share_service.grant_companions(OWNER, session, VAULT, [image])
+        app.share_service.set_role(OWNER, session, image, FRIEND, "manager")
+        app.share_service.accept(FRIEND, session, direct.id)
+    else:
+        _accept_friend_invite(app, session, image, "viewer")
+        if source == "inheritance":
+            with app.database.connect() as conn:
+                conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, image))
+        _accept_friend_invite(app, session, VAULT, files=[image] if source == "coverage" else [])
+    assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)}[image] == "manager"
+    path = f"/v2/vaults/{image}"
+    body = {"email": "other@example.com", "role": "viewer"}
+    before = _leave_state(app)
+    _error(client.put(f"{path}/people/{FRIEND}", headers=headers, json={"role": "manager"}), 404, "not_found")
+    _error(client.post(f"{path}/invitations", headers=headers, json=body), 404, "not_found")
+    assert _leave_state(app) == before
+    assert app.share_service.my_invitations(OTHER) == []
+    app.share_service.remove(OWNER, session, VAULT, FRIEND)
+    assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)} == {image: "viewer"}
+    app.share_service.set_role(OWNER, session, image, FRIEND, "manager")
+    assert client.post(f"{path}/invitations", headers=headers, json=body).status_code == 202
 
 
 def test_resharing_requires_acceptance_even_after_a_raise_over_inheritance(share_api):
