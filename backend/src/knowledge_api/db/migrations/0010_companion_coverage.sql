@@ -16,6 +16,9 @@ CREATE TABLE companion_coverage (
 CREATE INDEX companion_coverage_member
 ON companion_coverage(companion_share_id, lead_share_id);
 
+-- Check the other direction of a placement before selecting a file as a companion.
+CREATE INDEX companions_lead ON companions(lead_root_id);
+
 -- Only schema 9 needs reconstruction from the original invitation. Mark the
 -- exact member rows before recording their coverage edges.
 UPDATE vault_shares SET grant_origin = 'independent'
@@ -41,6 +44,14 @@ WHERE id IN (
 
 UPDATE vault_shares SET independent_role = role
 WHERE status = 'active' AND grant_origin IS NOT 'companion';
+
+-- Schema 9 proves one supplier per group member. Compare with that lead
+-- before using the member's materialized role as the selection limit below.
+-- A differing role is a decision that still needs a live supplier.
+UPDATE vault_shares AS member SET independent_role = member.role
+FROM vault_shares AS lead
+WHERE member.grant_origin = 'companion' AND member.group_id = lead.id
+  AND member.role <> lead.role;
 
 INSERT INTO companion_coverage(lead_share_id, companion_share_id, role)
 SELECT group_id, id, role FROM vault_shares WHERE grant_origin = 'companion';

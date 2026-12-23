@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from secrets import token_hex
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -87,6 +88,15 @@ def client(app) -> Iterator[TestClient]:
 
 def auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def legacy_companion_links():
+    """Recreate pre-restriction graphs during setup only.
+
+    Omit just the single-level check when inserting old selections. Keep the
+    real permission checks, writes, acceptance, projection and revocation.
+    """
+    return patch("knowledge_api.sync.shares._require_single_level", return_value=None)
 
 
 def make_share(

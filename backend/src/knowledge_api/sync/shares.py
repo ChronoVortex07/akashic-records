@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 from collections.abc import Sequence
@@ -60,6 +61,33 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
     if row is None or row["parent_root_id"] is None:
         return None
     return policy.vault_role(conn, user_id, row["parent_root_id"])
+
+
+def _require_single_level(conn: sqlite3.Connection, lead_id: str, file_ids: Sequence[str]) -> None:
+    """A file cannot be both a companion and a supplier, in either creation order."""
+    # Placement alone can predate a grant. Conversely, a skipped selection
+    # can cover an existing grant without creating a placement. A standalone
+    # offer stored on a self-edge is neither kind of link. Check each direction
+    # separately so SQLite can use both partial vault_shares indexes.
+    if conn.execute(
+        """WITH files(id) AS (SELECT value FROM json_each(:files))
+           SELECT 1 FROM companions WHERE root_id = :lead OR lead_root_id IN files
+           UNION ALL
+           SELECT 1 FROM vault_shares AS member
+           JOIN companion_coverage AS c ON c.companion_share_id = member.id
+           JOIN vault_shares AS supplier ON supplier.id = c.lead_share_id
+           WHERE member.vault_id = :lead AND (member.status = 'active' OR member.status = 'waiting')
+             AND member.id <> supplier.id AND supplier.status IN ('active', 'waiting')
+           UNION ALL
+           SELECT 1 FROM files CROSS JOIN vault_shares AS supplier
+           JOIN companion_coverage AS c ON c.lead_share_id = supplier.id
+           JOIN vault_shares AS member ON member.id = c.companion_share_id
+           WHERE supplier.vault_id = files.id AND (supplier.status = 'active' OR supplier.status = 'waiting')
+             AND supplier.id <> member.id AND member.status IN ('active', 'waiting')
+           LIMIT 1""",
+        {"lead": lead_id, "files": json.dumps(list(file_ids))},
+    ).fetchone():
+        raise NotVisible()
 
 
 def _role_inherited() -> ApiError:
@@ -164,6 +192,8 @@ class ShareService:
             ):
                 raise NotVisible()
             companions.append(root)
+        if companions:
+            _require_single_level(conn, lead_root_id, root_ids)
         return companions
 
     @staticmethod
@@ -850,16 +880,15 @@ class ShareService:
                 inherited is not None
                 and before.get((user_id, vault_id)) == inherited
             )
-            if row is None or row["role"] != granted_role:
-                # Only offers already waiting for this recipient predate the
-                # decision. Keep their sent role visible, even if timestamps tie
-                # or the active supplier ends before the invitation is answered.
-                conn.execute(
-                    """UPDATE vault_shares SET independent_role = ?
-                       WHERE vault_id = ? AND status = 'waiting'
-                         AND email = (SELECT email FROM users WHERE id = ?)""",
-                    (granted_role, vault_id, user_id),
-                )
+            # A supplier may already have moved the displayed role to the
+            # requested value. Record the decision on both the membership and
+            # older offers, even if the membership ends before acceptance.
+            conn.execute(
+                """UPDATE vault_shares SET independent_role = ?
+                   WHERE vault_id = ? AND status = 'waiting'
+                     AND email = (SELECT email FROM users WHERE id = ?)""",
+                (granted_role, vault_id, user_id),
+            )
             if row is None:
                 # Inherited people already have access: a raise is active immediately.
                 share_id = secrets.token_hex(16)
@@ -877,12 +906,12 @@ class ShareService:
                     device_session_id=session_id, target_type="share", target_id=share_id,
                     details={"vault_id": vault_id, "user_id": user_id, "old_role": str(inherited), "role": str(granted_role)},
                 )
-            elif row["role"] != granted_role:
+            else:
                 if row["grant_origin"] == "companion" and row["independent_role"]:
                     self._settle_standalone(conn, row["id"], granted_role)
                 # Lower the existing contributions as well as their materialized
                 # maximum. A later, temporary raise must not revive the old role.
-                if policy._ROLE_RANK[granted_role] < policy._ROLE_RANK[VaultRole(row["role"])]:
+                if policy._ROLE_RANK[granted_role] <= policy._ROLE_RANK[VaultRole(row["role"])]:
                     self._limit_pending_coverage(conn, row["id"], granted_role)
                     conn.execute(
                         """UPDATE companion_coverage SET role = :role
@@ -896,11 +925,12 @@ class ShareService:
                        WHERE id = ?""",
                     (granted_role, now, granted_role, row["id"]),
                 )
-                self._audit.record(
-                    conn, action="share.raised" if role_was_inherited else "share.role_changed", actor_user_id=actor_id,
-                    device_session_id=session_id, target_type="share", target_id=row["id"],
-                    details={"vault_id": vault_id, "user_id": user_id, "old_role": row["role"], "role": str(granted_role)},
-                )
+                if row["role"] != granted_role:
+                    self._audit.record(
+                        conn, action="share.raised" if role_was_inherited else "share.role_changed",
+                        actor_user_id=actor_id, device_session_id=session_id, target_type="share", target_id=row["id"],
+                        details={"vault_id": vault_id, "user_id": user_id, "old_role": row["role"], "role": str(granted_role)},
+                    )
             notifications = apply_access_change(
                 conn, before, capture_access(conn, [vault_id]), now, self._account_events,
             )

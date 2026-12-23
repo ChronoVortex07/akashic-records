@@ -11,7 +11,7 @@ from knowledge_api.app import create_app
 from knowledge_api.db import Database
 from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.sync_client import SyncUnavailable, UnixSyncClient
-from tests.conftest import make_share
+from tests.conftest import legacy_companion_links, make_share
 from tests.test_accounts import insert_user
 from tests.test_api_sync import FakeSyncClient, _sync_settings
 from tests.test_api_v2 import _auth, _error, _exchange
@@ -137,9 +137,46 @@ def _leave_state(app):
             table: list(map(tuple, conn.execute(f"SELECT * FROM {table} ORDER BY rowid")))
             for table in (
                 "vault_shares", "audit_events", "account_feed_events", "account_feed_state", "kick_outbox",
-                "vaults", "nodes", "companion_coverage",
+                "vaults", "nodes", "companions", "companion_coverage",
             )
         }
+
+
+@pytest.mark.parametrize("route", ["companions", "invitations"])
+def test_file_companion_cannot_lead_another_grant(share_api, route):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[OWNER].access_token), "X-Akashic-Client-Revision": "7"}
+    note, image, attachment = ("11" * 16, "12" * 16, "13" * 16)
+    for root, name in ((note, "A.md"), (image, "I.png"), (attachment, "J.png")):
+        app.root_service.create_root(OWNER, session, root_id=root, name=name, kind="file")
+    for lead, files in ((note, [attachment]), (image, [])):
+        app.share_service.invite(OWNER, session, lead, "friend@example.com", "viewer", files)
+        invitation, = app.share_service.my_invitations(FRIEND)
+        app.share_service.accept(FRIEND, session, invitation.id)
+    app.share_service.set_role(OWNER, session, note, FRIEND, "manager")
+    response = client.post(f"/v2/roots/{note}/companions", headers=headers, json={"root_ids": [image]})
+    assert response.status_code == 204
+    before = _leave_state(app)
+    assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)} == {
+        note: "manager", image: "manager", attachment: "viewer",
+    }
+
+    if route == "companions":
+        result = client.post(f"/v2/roots/{image}/companions", headers=headers, json={"root_ids": [attachment]})
+    else:
+        result = client.post(
+            f"/v2/vaults/{image}/invitations", headers=headers,
+            json={"email": "friend@example.com", "role": "manager", "with_roots": [attachment]},
+        )
+    _error(result, 404, "not_found")
+    assert _leave_state(app) == before
+    # Sharing the image on its own remains valid.
+    app.share_service.invite(OWNER, session, image, "other@example.com", "viewer")
+    direct, = app.share_service.my_invitations(OTHER)
+    assert direct.vault_id == image and direct.companions == []
+    app.share_service.leave(FRIEND, session, note)
+    assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)} == {image: "viewer"}
 
 
 def test_leave_flushes_live_nested_notes_before_membership_and_kicks(share_api):
@@ -230,7 +267,8 @@ def test_leave_store_failure_keeps_membership_and_all_companions(share_api, monk
     for root, note in zip((VAULT, companion, second), notes):
         _notes(app, session, root, note)
     app.share_service.grant_companions(OWNER, session, VAULT, [companion])
-    app.share_service.grant_companions(OWNER, session, companion, [second])
+    with legacy_companion_links():
+        app.share_service.grant_companions(OWNER, session, companion, [second])
     before = _leave_state(app)
     assert len(before["vault_shares"]) == 3
     published = []

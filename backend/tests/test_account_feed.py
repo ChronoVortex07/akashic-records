@@ -17,7 +17,7 @@ from knowledge_api.sync.models import TreeOp
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import ShareService
 from knowledge_api.sync.tree import TreeService
-from tests.conftest import FakeClock, make_share
+from tests.conftest import FakeClock, legacy_companion_links, make_share
 from tests.test_accounts import insert_user
 from tests.test_api_sync import FakeSyncClient
 
@@ -386,8 +386,9 @@ def test_incremental_feed_reparents_reciprocal_companions_without_kicking_them(
     ])
     assert result.status == "ok"
     make_share(case.database, ROOT_ID, MEMBER_ID, "editor")
-    for lead, target in ((ROOT_ID, x), (x, y), (y, x)):
-        case.shares.grant_companions(OWNER_ID, SESSION_ID, lead, [target])
+    with legacy_companion_links():
+        for lead, target in ((ROOT_ID, x), (x, y), (y, x)):
+            case.shares.grant_companions(OWNER_ID, SESSION_ID, lead, [target])
     cursor = case.feed.page(MEMBER_ID, 0).cursor
     cached = {r.id: r.lead_root_id for r in case.roots.list_roots(MEMBER_ID, 7)}
     assert cached == {ROOT_ID: None, x: ROOT_ID, y: x}
@@ -406,13 +407,14 @@ def test_incremental_feed_reparents_reciprocal_companions_without_kicking_them(
     if selection != "accept":
         make_share(case.database, TOP_LEVEL_ID, MEMBER_ID, "editor")
         cached[TOP_LEVEL_ID] = None
-    if selection == "grant":
-        case.shares.grant_companions(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, [y])
-    else:
-        case.shares.invite(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, "member@example.com", "editor", [y])
-        if selection == "accept":
-            invitation, = case.shares.my_invitations(MEMBER_ID)
-            case.shares.accept(MEMBER_ID, SESSION_ID, invitation.id)
+    with legacy_companion_links():
+        if selection == "grant":
+            case.shares.grant_companions(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, [y])
+        else:
+            case.shares.invite(OWNER_ID, SESSION_ID, TOP_LEVEL_ID, "member@example.com", "editor", [y])
+    if selection == "accept":
+        invitation, = case.shares.my_invitations(MEMBER_ID)
+        case.shares.accept(MEMBER_ID, SESSION_ID, invitation.id)
     added = consume()
     case.shares.remove(OWNER_ID, SESSION_ID, ROOT_ID, MEMBER_ID)
     removed = consume()

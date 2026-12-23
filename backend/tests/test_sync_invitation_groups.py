@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import pytest
@@ -11,7 +12,7 @@ from knowledge_api.sync.account_feed import AccountFeed, AccountFeedCoordinator
 from knowledge_api.sync.policy import NotVisible, VaultRole, vault_role
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import ShareService
-from tests.conftest import FakeClock, make_share
+from tests.conftest import FakeClock, legacy_companion_links, make_share
 from tests.test_account_feed import CommitCheckingNotifier
 from tests.test_accounts import insert_user
 from tests.test_api_shares import share_api
@@ -389,10 +390,11 @@ def test_a_group_member_used_as_a_lead_records_its_own_selection(invitation_grou
     if mode != "waiting":
         case.shares.accept(ANA, SESSION, invitation.id)
 
-    if mode == "grant_companions":
-        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    else:
-        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    with legacy_companion_links():
+        if mode == "grant_companions":
+            case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        else:
+            case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
     if mode == "waiting":
         case.shares.accept(ANA, SESSION, invitation.id)
 
@@ -422,7 +424,8 @@ def test_colliding_member_keeps_its_own_companions_on_the_surviving_share(
         survivor = direct.id
 
     case.invite(with_roots=[member])
-    case.shares.invite(OWNER, SESSION, member, "ana@example.com", "editor", [companion])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, member, "ana@example.com", "editor", [companion])
     invitation, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, invitation.id)
 
@@ -451,8 +454,9 @@ def test_colliding_member_keeps_the_origin_of_overlapping_selections(
     shared = "15" * 16
     case.roots.create_root(OWNER, SESSION, root_id=shared, name="Shared.png", kind="file")
     case.invite(with_roots=[IMAGE, shared] if shared_by_lead else [IMAGE])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT, shared])
-    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "editor", [shared])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT, shared])
+        case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "editor", [shared])
 
     invitation, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, invitation.id)
@@ -645,7 +649,8 @@ def test_an_ending_companion_cannot_keep_its_own_attachment_active(invitation_gr
     case.invite(with_roots=[IMAGE, ATTACHMENT] if also_from_lead else [IMAGE])
     invitation, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, invitation.id)
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
     cursor = case.feed.page(ANA, 0).cursor
 
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
@@ -662,8 +667,9 @@ def test_coverage_assertions_follow_the_production_cascade_through_a_cycle(invit
     case.invite(with_roots=[IMAGE])
     invitation, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, invitation.id)
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
 
     predicted = case.uncovered(invitation.id)
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
@@ -774,10 +780,11 @@ def test_explicit_file_promotion_needs_live_support_even_in_a_cycle(invitation_g
     make_share(case.database, LEAD, ANA, "viewer")
     case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
     case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
-    make_share(case.database, OUTER, ANA, "manager")
-    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+        make_share(case.database, OUTER, ANA, "manager")
+        case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
     assert case.roles(ANA)[IMAGE] == "manager"
 
     case.shares.leave(ANA, SESSION, OUTER)
@@ -843,7 +850,8 @@ def test_skipped_selection_respects_a_waiting_role_reduced_before_acceptance(
 ):
     case = invitation_group_case
     case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [ATTACHMENT])
-    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "manager", [IMAGE])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "manager", [IMAGE])
     group, = case.shares.my_invitations(ANA)
     (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (ATTACHMENT,))
     make_share(case.database, OUTER, ANA, "viewer")
@@ -857,7 +865,8 @@ def test_skipped_selection_respects_a_waiting_role_reduced_before_acceptance(
     file = "16" * 16
     case.roots.create_root(OWNER, SESSION, root_id=file, name="File.pdf", kind="file")
     held = make_share(case.database, file, ANA, "manager")
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [file])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [file])
 
     # The other invitation still waits. Only the active viewer supports the image.
     case.shares.withdraw(OWNER, SESSION, ATTACHMENT, middle)
@@ -865,11 +874,13 @@ def test_skipped_selection_respects_a_waiting_role_reduced_before_acceptance(
 
     make_share(case.database, ATTACHMENT, ANA, "manager")
     if merge:
-        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+        with legacy_companion_links():
+            case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
     case.shares.accept(ANA, SESSION, group.id)
     case.shares.accept(ANA, SESSION, skipped.id)
     if not merge:
-        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+        with legacy_companion_links():
+            case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
     assert case.roles(ANA)[IMAGE] == "manager"
     case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
 
@@ -937,11 +948,12 @@ def test_a_cycle_cannot_keep_a_departed_suppliers_manager_role(invitation_group_
     case = invitation_group_case
     make_share(case.database, LEAD, ANA, "manager")
     make_share(case.database, OUTER, ANA, "viewer")
-    for lead, member in ((LEAD, IMAGE), (IMAGE, ATTACHMENT), (ATTACHMENT, IMAGE), (OUTER, IMAGE)):
-        if operation == "invite":
-            case.shares.invite(OWNER, SESSION, lead, "ana@example.com", "viewer", [member])
-        else:
-            case.shares.grant_companions(OWNER, SESSION, lead, [member])
+    with legacy_companion_links():
+        for lead, member in ((LEAD, IMAGE), (IMAGE, ATTACHMENT), (ATTACHMENT, IMAGE), (OUTER, IMAGE)):
+            if operation == "invite":
+                case.shares.invite(OWNER, SESSION, lead, "ana@example.com", "viewer", [member])
+            else:
+                case.shares.grant_companions(OWNER, SESSION, lead, [member])
     assert {r.id: r.role for r in case.roots.list_roots(ANA, 7)}[ATTACHMENT] == "manager"
 
     case.shares.remove(OWNER, SESSION, LEAD, ANA)
@@ -955,8 +967,9 @@ def test_projection_prefers_transitive_write_support_over_a_nearer_viewer(invita
     case = invitation_group_case
     make_share(case.database, OUTER, ANA, "viewer")
     make_share(case.database, LEAD, ANA, "manager")
-    for lead, member in ((OUTER, IMAGE), (LEAD, ATTACHMENT), (ATTACHMENT, IMAGE), (IMAGE, ATTACHMENT)):
-        case.shares.grant_companions(OWNER, SESSION, lead, [member])
+    with legacy_companion_links():
+        for lead, member in ((OUTER, IMAGE), (LEAD, ATTACHMENT), (ATTACHMENT, IMAGE), (IMAGE, ATTACHMENT)):
+            case.shares.grant_companions(OWNER, SESSION, lead, [member])
 
     def companions():
         return {
@@ -992,8 +1005,9 @@ def test_projection_reaches_reciprocal_companions_from_their_only_support(invita
     case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
     make_share(case.database, LEAD, ANA, "editor")
     case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
 
     projected = {r.id: r.lead_root_id for r in case.roots.list_roots(ANA, 7)}
     assert projected == {LEAD: None, IMAGE: LEAD, ATTACHMENT: IMAGE}
@@ -1012,13 +1026,15 @@ def test_reciprocal_companions_need_a_surviving_supplier(invitation_group_case, 
     case.invite()
     invitation, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, invitation.id)
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
     second = "15" * 16
     if external_supplier:
         # Only the image has an outside supplier. It must support the attachment in turn.
         case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
-        case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [IMAGE])
+        with legacy_companion_links():
+            case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [IMAGE])
         other, = case.shares.my_invitations(ANA)
         case.shares.accept(ANA, SESSION, other.id)
     cursor = case.feed.page(ANA, 0).cursor
@@ -1054,7 +1070,8 @@ def test_an_outside_companion_needs_a_visible_source_of_support(invitation_group
     case.invite(with_roots=[IMAGE])
     first, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, first.id)
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
     second = "15" * 16
     case.roots.create_root(OWNER, SESSION, root_id=second, name="Second.md", kind="file")
     case.shares.invite(OWNER, SESSION, second, "ana@example.com", "editor", [ATTACHMENT])
@@ -1208,7 +1225,8 @@ def test_accept_collision_retains_the_effective_lead_id(invitation_group_case, g
         case.shares.invite(OWNER, SESSION, second, "ana@example.com", "viewer")
         other, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == second]
         case.shares.accept(ANA, SESSION, other.id)
-        case.shares.grant_companions(OWNER, SESSION, second, [LEAD])
+        with legacy_companion_links():
+            case.shares.grant_companions(OWNER, SESSION, second, [LEAD])
         (effective_id,), = case.rows(
             "SELECT id FROM vault_shares WHERE vault_id = ? AND status = 'active'", (LEAD,),
         )
@@ -1216,7 +1234,8 @@ def test_accept_collision_retains_the_effective_lead_id(invitation_group_case, g
         effective_id = make_share(case.database, LEAD, ANA, "viewer")
     independent_id = make_share(case.database, ATTACHMENT, ANA, "viewer")
     # The survivor already covers one selection. Accept must merge without duplicating it.
-    case.shares.grant_companions(OWNER, SESSION, LEAD, [ATTACHMENT])
+    with legacy_companion_links() if grouped else nullcontext():
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [ATTACHMENT])
     assert case.rows(
         "SELECT companion_share_id FROM companion_coverage WHERE lead_share_id = ?", (effective_id,),
     ) == [(independent_id,)]
@@ -1285,8 +1304,90 @@ def _pending_image_offer(case, branch, *, offered="manager", initial="editor"):
     case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", initial)
     first, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == LEAD]
     case.shares.accept(ANA, SESSION, first.id)
-    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    with legacy_companion_links() if branch == "group-lead" else nullcontext():
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
     return older
+
+
+@pytest.mark.parametrize("branch", ["standalone", "group-lead", "group-member"])
+def test_same_role_demotion_caps_an_older_manager_offer(invitation_group_case, branch):
+    case = invitation_group_case
+    older = _pending_image_offer(case, branch)
+    viewer = "16" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=viewer, name="A.md", kind="file")
+    with legacy_companion_links() if branch == "group-lead" else nullcontext():
+        case.shares.invite(OWNER, SESSION, viewer, "ana@example.com", "viewer", [IMAGE])
+    note, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == viewer]
+    case.shares.accept(ANA, SESSION, note.id)
+
+    # The owner opened the editor roster before Ana left the temporary note.
+    assert case.roles(ANA)[IMAGE] == "editor"
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    case.shares.accept(ANA, SESSION, older.id)
+
+    with pytest.raises(NotVisible):
+        case.shares.invite(ANA, SESSION, IMAGE, "ben@example.com", "viewer")
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    if branch == "group-lead":
+        assert case.roles(ANA)[ATTACHMENT] == "viewer"
+    case.shares.remove(OWNER, SESSION, older.vault_id, ANA)
+    assert case.shares.my_invitations(BEN) == []
+    assert IMAGE not in case.roles(BEN)
+    assert case.feed.page(BEN, 0).events == []
+
+
+@pytest.mark.parametrize("branch", ["standalone", "group-lead", "group-member"])
+def test_same_role_promotion_survives_temporary_editor_loss(invitation_group_case, branch):
+    case = invitation_group_case
+    older = _pending_image_offer(case, branch, offered="viewer", initial="viewer")
+    temporary = "16" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=temporary, name="Temp.md", kind="file")
+    case.shares.invite(OWNER, SESSION, temporary, "ana@example.com", "editor")
+    note, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == temporary]
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    case.shares.accept(ANA, SESSION, note.id)
+    with legacy_companion_links() if branch == "group-lead" else nullcontext():
+        case.shares.grant_companions(OWNER, SESSION, temporary, [IMAGE])
+    assert case.roles(ANA)[IMAGE] == "editor"
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    case.shares.accept(ANA, SESSION, older.id)
+    case.shares.remove(OWNER, SESSION, temporary, ANA)
+
+    assert case.roles(ANA)[IMAGE] == "editor"
+    if branch == "group-lead":
+        assert case.roles(ANA)[ATTACHMENT] == "viewer"
+
+
+@pytest.mark.parametrize("decision", ["viewer", "editor"])
+def test_same_role_manager_decision_records_both_limits(invitation_group_case, decision):
+    case = invitation_group_case
+    make_share(case.database, IMAGE, OTHER_OWNER, "manager")
+    older = _pending_image_offer(case, "group-member", initial=decision)
+    cursor = case.feed.page(ANA, 0).cursor
+    case.shares.set_role(OTHER_OWNER, SESSION, IMAGE, ANA, decision)
+    assert case.feed.page(ANA, cursor).events == []
+    assert case.rows("SELECT action FROM audit_events WHERE action = 'share.role_changed'") == []
+    assert case.rows(
+        """SELECT status, independent_role FROM vault_shares
+           WHERE vault_id = ? AND email = 'ana@example.com' ORDER BY status""", (IMAGE,),
+    ) == [("active", decision), ("waiting", decision)]
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    case.shares.accept(ANA, SESSION, older.id)
+    assert case.roles(ANA)[IMAGE] == decision
+
+
+def test_same_role_promotion_after_editor_acceptance(invitation_group_case):
+    case = invitation_group_case
+    for note, role in ((LEAD, "viewer"), (ATTACHMENT, "editor")):
+        case.shares.invite(OWNER, SESSION, note, "ana@example.com", role, [IMAGE])
+        invitation, = case.shares.my_invitations(ANA)
+        case.shares.accept(ANA, SESSION, invitation.id)
+        assert case.roles(ANA)[IMAGE] == role
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert case.roles(ANA)[IMAGE] == "editor"
 
 
 @pytest.mark.parametrize("branch", ["standalone", "group-lead", "group-member"])
@@ -1419,15 +1520,18 @@ def test_pending_offer_merge_respects_a_decision_saved_only_on_the_survivor(invi
 def test_pending_offer_merge_limits_both_directions_before_remapping(invitation_group_case):
     case = invitation_group_case
     case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [ATTACHMENT])
     older, = case.shares.my_invitations(ANA)
     make_share(case.database, OUTER, ANA, "editor")
-    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
     case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
     temporary = "15" * 16
     case.roots.create_root(OWNER, SESSION, root_id=temporary, name="Temp.md", kind="file")
     make_share(case.database, temporary, ANA, "manager")
-    case.shares.grant_companions(OWNER, SESSION, temporary, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, temporary, [IMAGE])
 
     case.shares.accept(ANA, SESSION, older.id)
 
@@ -1502,13 +1606,15 @@ def test_standalone_invitation_collision_probe(invitation_group_case):
 def test_standalone_invitation_keeps_only_its_offer_through_a_cycle(invitation_group_case, demote):
     case = invitation_group_case
     standalone = _pending_standalone_with_promoted_companion(case, "viewer")
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
-    case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+        case.shares.grant_companions(OWNER, SESSION, ATTACHMENT, [IMAGE])
     # A temporary manager role at acceptance belongs to the other supplier.
     case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "manager")
     other, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == OUTER]
     case.shares.accept(ANA, SESSION, other.id)
-    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
     assert case.shares.accept(ANA, SESSION, standalone.id).role is VaultRole.MANAGER
     if demote:
         case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
@@ -1569,7 +1675,8 @@ def test_accepting_a_standalone_file_preserves_its_existing_companion(invitation
     case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "viewer")
     standalone, = case.shares.my_invitations(ANA)
     case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
-    case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
     (survivor,), = case.rows(
         "SELECT id FROM vault_shares WHERE vault_id = ? AND user_id = ? AND status = 'active'",
         (IMAGE, ANA),
@@ -1616,7 +1723,8 @@ def test_overlapping_selections_follow_both_survivors_when_the_lead_collides(
     direct, = case.shares.my_invitations(ANA)
     case.shares.accept(ANA, SESSION, direct.id)
     case.invite(with_roots=[IMAGE, ATTACHMENT])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
     invitation, = case.shares.my_invitations(ANA)
     survivor = make_share(case.database, LEAD, ANA, "viewer")
 
@@ -2015,7 +2123,8 @@ def test_withdrawing_an_intermediate_invitation_reconciles_its_dependents(
 ):
     case = invitation_group_case
     case.invite(with_roots=[IMAGE])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
     if other_path:
         case.invite(with_roots=[ATTACHMENT])
     (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
@@ -2041,7 +2150,8 @@ def test_withdrawing_an_intermediate_invitation_reconciles_its_dependents(
 def test_withdrawal_keeps_only_the_role_backed_by_an_active_outside_selection(invitation_group_case):
     case = invitation_group_case
     case.invite(with_roots=[IMAGE])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
     make_share(case.database, OUTER, ANA, "viewer")
     case.shares.invite(OWNER, SESSION, OUTER, "ana@example.com", "viewer", [ATTACHMENT])
     (middle,), = case.rows("SELECT id FROM vault_shares WHERE vault_id = ?", (IMAGE,))
@@ -2061,8 +2171,9 @@ def test_withdrawal_keeps_only_the_role_backed_by_an_active_outside_selection(in
 def test_accept_excludes_an_already_disconnected_waiting_cycle(invitation_group_case):
     case = invitation_group_case
     case.invite(with_roots=[IMAGE])
-    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
-    case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "editor", [IMAGE])
+    with legacy_companion_links():
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "editor", [ATTACHMENT])
+        case.shares.invite(OWNER, SESSION, ATTACHMENT, "ana@example.com", "editor", [IMAGE])
     invitation, = case.shares.my_invitations(ANA)
     # Simulate a group already missing the path through its intermediate member.
     with case.database.connect() as conn:
@@ -2072,6 +2183,50 @@ def test_accept_excludes_an_already_disconnected_waiting_cycle(invitation_group_
 
     assert [root.id for root in case.roots.list_roots(ANA, 7)] == [LEAD]
     assert case.rows("SELECT count(*) FROM vault_shares WHERE status = 'withdrawn'") == [(2,)]
+
+
+@pytest.mark.parametrize("link", ["placement-only", "waiting", "active"])
+def test_file_companion_cannot_lead_with_only_one_record_of_the_link(invitation_group_case, link):
+    case = invitation_group_case
+    if link == "placement-only":
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+        assert not case.coverage()
+    else:
+        # An already held file is covered without recording a placement.
+        make_share(case.database, IMAGE, ANA, "editor")
+        case.invite(with_roots=[IMAGE])
+        invitation, = case.shares.my_invitations(ANA)
+        if link == "active":
+            case.shares.accept(ANA, SESSION, invitation.id)
+        assert case.coverage() == [(invitation.id, IMAGE)]
+        assert case.rows("SELECT * FROM companions") == []
+
+    with pytest.raises(NotVisible):
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    assert ATTACHMENT not in case.roles(ANA)
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_file_companion_chain_cannot_be_built_in_reverse(invitation_group_case, waiting):
+    case = invitation_group_case
+    make_share(case.database, LEAD, ANA, "manager")
+    if waiting:
+        # Force a skipped selection so only the waiting coverage proves the link.
+        make_share(case.database, ATTACHMENT, ANA, "viewer")
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "viewer", [ATTACHMENT])
+        assert case.rows("SELECT * FROM companions") == []
+    else:
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "viewer")
+        direct, = case.shares.my_invitations(ANA)
+        case.shares.accept(ANA, SESSION, direct.id)
+        case.shares.grant_companions(OWNER, SESSION, IMAGE, [ATTACHMENT])
+    # Otherwise the listing resolves ATTACHMENT through IMAGE, even though
+    # IMAGE would lose write access on Leave of LEAD.
+    before = case.coverage()
+    assert len(before) == 1
+    with pytest.raises(NotVisible):
+        case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    assert case.coverage() == before
 
 
 def test_companion_must_share_the_owner(invitation_group_case):
