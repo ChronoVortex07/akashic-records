@@ -27,6 +27,14 @@ export class LivePlacements {
     return !!identity && this.granted.has(identity);
   }
 
+  /** A failed cleanup can leave a frozen placement on disk before its
+   * journal exists. No later account event can resume that live grant. */
+  interrupt(rootId: string): void {
+    for (const { own, root, identity } of this.snapshot.bindings.values()) {
+      if (own && root.rootId === rootId && identity) this.granted.delete(identity);
+    }
+  }
+
   private atPlacement(record: RootRecord): PlacementIdentity | undefined {
     for (const { own, root, identity } of this.snapshot.bindings.values()) {
       if (own && samePlacement(record, root, record.pendingPlacement?.intentId) &&

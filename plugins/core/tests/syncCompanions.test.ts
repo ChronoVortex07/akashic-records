@@ -260,7 +260,7 @@ describe('recipient group folder', () => {
       roots: [info(LEAD, 'Plan.md'), mountedImage, info(DOC, 'c.pdf')],
     });
     const accepted = await fx.actions.acceptInvitation(INVITE);
-    expect(fx.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(mountedImage);
+    expect(fx.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(mountedImage, { [NEW_IMG]: 1 });
     expect(accepted.path).toBe('Shared with me/Alex · Plan/Plan.md');
     expect(fx.placed).toEqual(['Shared with me/Alex · Plan/Plan.md', 'Shared with me/Alex · Plan/c.pdf']);
     expect(fx.api.putPlacement.mock.calls.map(([rootId]) => rootId)).toEqual([LEAD, DOC]);
@@ -371,7 +371,7 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
   const coordinator = new RootActionCoordinator();
   const instance = new RootActions({
     engine: engine as unknown as RootActionEngine,
-    registry: {} as Registry,
+    registry: { stopVersions: async () => ({ [NEW_IMG]: 1 }) } as Registry,
     api: api as never,
     prompt: vi.fn(async () => null),
     coordinator,

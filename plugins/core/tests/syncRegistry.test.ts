@@ -162,6 +162,49 @@ describe('sync registry', () => {
     cleared: [], noticeClaimed: false,
   };
 
+  it.each(['stop', 'cleanup'] as const)('checks the committed grandparent on publication and resume (%s)', async (reason) => {
+    const idb = new IDBFactory();
+    const registry = await openRegistry(INSTALL_ID, idb, scope);
+    const other = await openRegistry(INSTALL_ID, idb, scope);
+    const parent = { ...root, rootId: FILE_ID, storeName: 'parent', path: 'Projects/Outer',
+      mount: { parentRootId: ROOT_ID, mountNodeId: NOTE_ID } };
+    const child = { ...root, rootId: NOTE_ID, storeName: 'child', path: 'Projects/Outer/Inner',
+      mount: { parentRootId: FILE_ID, mountNodeId: FILE_ID } };
+    await registry.putRoot(root);
+    await registry.putRoot(parent);
+    await registry.putRoot({ ...child, restorePending: true });
+    const since = await registry.stopVersions();
+    if (reason === 'stop') await other.setStopped(ROOT_ID, true);
+    else await other.putCleanup(intent);
+    await expect(registry.putRoot(child, undefined, { since, explicit: true })).rejects.toThrow('awaiting cleanup');
+    // A stale standalone record cannot skip a mount that has since committed.
+    const standalone: RootRecord = { ...child };
+    delete standalone.mount;
+    await expect(registry.putRoot(standalone, undefined, { since })).rejects.toThrow('awaiting cleanup');
+    await expect(registry.checkActivation(child)).rejects.toThrow('awaiting cleanup');
+    expect((await registry.roots()).find((r) => r.rootId === NOTE_ID)?.restorePending).toBe(true);
+    expect(await registry.stopped(ROOT_ID)).toBe(reason === 'stop');
+    expect(await registry.pendingCleanups()).toEqual(reason === 'stop' ? [] : [intent]);
+    other.close(); registry.close();
+  });
+
+  it('only consumes the Stop visible when explicit Add began', async () => {
+    const idb = new IDBFactory();
+    const a = await openRegistry(INSTALL_ID, idb, scope);
+    const b = await openRegistry(INSTALL_ID, idb, scope);
+    await a.setStopped(ROOT_ID, true);
+    const since = await a.stopVersions();
+    await b.setStopped(ROOT_ID, true);
+    await expect(a.putRoot(root, undefined, { since, explicit: true })).rejects.toThrow('Root stopped');
+    expect(await a.stopped(ROOT_ID)).toBe(true);
+    expect(await a.roots()).toEqual([]);
+    await a.putRoot(root, undefined, { since: await a.stopVersions(), explicit: true });
+    expect(await b.stopped(ROOT_ID)).toBe(false);
+    await expect(b.putRoot({ ...root, path: 'Stale' }, undefined, { since })).rejects.toThrow('Root stopped');
+    expect(await b.roots()).toEqual([root]);
+    a.close(); b.close();
+  });
+
   it('keeps a sole legacy boundary until its account imports it, then removes old copies on any open', async () => {
     const idb = new IDBFactory();
     const legacy = await openRegistry(INSTALL_ID, idb);

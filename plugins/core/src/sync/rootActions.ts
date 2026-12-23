@@ -12,7 +12,7 @@ import {
   type CompanionCandidate, type CompanionEngine, type CompanionNode,
 } from './companions';
 import { pathKey } from './paths';
-import type { PendingPlacement, Registry, RootRecord, RootState } from './registry';
+import type { PendingPlacement, Registry, RootRecord, RootState, StopVersions } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
 import type { Placement, RootInfo, RootKind } from './rootsContract';
 
@@ -29,11 +29,12 @@ export interface RootActionEngine extends CompanionEngine {
     record: RootRecord,
     plan: BindingPlan,
     onProgress: (progress: BindingProgress) => void,
+    add?: StopVersions,
   ): Promise<InitialBindResult>;
-  startRoot(record: RootRecord): Promise<void>;
+  startRoot(record: RootRecord, add?: StopVersions): Promise<void>;
   resumeRegrant(rootId: string): Promise<RootRecord | null>;
   /** Mounts a nested root of a held root at its mount node (C10). */
-  mountRoot(root: RootInfo): Promise<void>;
+  mountRoot(root: RootInfo, add?: StopVersions): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   prepareLeave(rootId: string, progress: (count: number) => void, signal: AbortSignal): Promise<LeaveReadiness>;
   finishLeave(rootId: string, committed: boolean): Promise<void>;
@@ -249,7 +250,8 @@ export class RootActions {
 
   async makeAkashic(vaultPath: string, kind: RootKind): Promise<RootRecord | null> {
     this.checkActive();
-    const matches = (await this.api.listRoots()).filter((root) => root.role === 'owner' && root.kind === kind &&
+    const [since, roots] = await Promise.all([this.registry.stopVersions(), this.api.listRoots()]);
+    const matches = roots.filter((root) => root.role === 'owner' && root.kind === kind &&
       nameKey(root.name) === nameKey(fileName(vaultPath)) && this.engine.rootRecord(root.id) === null);
     this.checkActive();
     if (matches.length > 0) {
@@ -260,7 +262,7 @@ export class RootActions {
       ] });
       this.checkActive();
       const existing = matches.find((root) => choice === `add:${root.id}`);
-      if (existing !== undefined) return this.bindExisting(existing, vaultPath);
+      if (existing !== undefined) return this.bindExisting(existing, vaultPath, since);
       if (choice !== 'new') return null;
     }
     const rootId = newId();
@@ -277,6 +279,7 @@ export class RootActions {
       claim.checkActive();
       const result = await this.engine.bindRoot(record, plan, () => undefined);
       claim.checkActive();
+      if (result.blocked) { claim.complete(); return null; }
       if (!result.committed) throw new Error('Akashic folder setup was interrupted');
       claim.complete();
       return { ...record, state: 'active' };
@@ -711,7 +714,8 @@ export class RootActions {
 
   async acceptInvitation(id: string): Promise<RootRecord> {
     this.checkActive();
-    const invitation = (await this.api.myInvitations()).invitations.find((item) => item.id === id);
+    const [since, inbox] = await Promise.all([this.registry.stopVersions(), this.api.myInvitations()]);
+    const invitation = inbox.invitations.find((item) => item.id === id);
     this.checkActive();
     if (invitation === undefined) throw new Error('Invitation is no longer available');
     const claims: RootActionClaim[] = [];
@@ -736,7 +740,7 @@ export class RootActions {
         root.parent !== null && this.engine.rootRecord(root.parent.rootId) !== null;
       for (const root of [info, ...companions]) {
         if (!mounted(root)) continue;
-        await this.engine.mountRoot(root);
+        await this.engine.mountRoot(root, since);
         claim.checkActive();
       }
       // A group lands flat in one folder; a single share lands directly under Shared with me.
@@ -755,7 +759,7 @@ export class RootActions {
         await this.api.putPlacement(info.id, path);
         claim.checkActive();
         record = resumed ?? this.engine.createRootRecord(info, path);
-        if (!resumed) await this.engine.startRoot(record);
+        if (!resumed) await this.engine.startRoot(record, since);
         claim.checkActive();
         used.add(pathKey(path));
       }
@@ -765,7 +769,7 @@ export class RootActions {
           used.add(pathKey(place));
           await this.api.putPlacement(companion.id, place);
           claim.checkActive();
-          await this.engine.startRoot(this.engine.createRootRecord(companion, place));
+          await this.engine.startRoot(this.engine.createRootRecord(companion, place), since);
           claim.checkActive();
         }
       }
@@ -805,7 +809,8 @@ export class RootActions {
     const claims: RootActionClaim[] = [];
     try {
       for (const id of selected) claims.push(this.coordinator.claim(id));
-      const [roots, placements] = await Promise.all([
+      const [since, roots, placements] = await Promise.all([
+        this.registry.stopVersions(),
         this.api.listRoots(),
         this.api.listPlacements(),
       ]);
@@ -823,7 +828,7 @@ export class RootActions {
         );
         this.checkActive();
         const record = this.engine.createRootRecord(root, path);
-        await this.engine.startRoot(record);
+        await this.engine.startRoot(record, since);
         this.checkActive();
         added.push(record);
       }
@@ -832,13 +837,13 @@ export class RootActions {
     } catch (error) { for (const claim of claims) claim.cancel(); throw error; }
   }
 
-  private async bindExisting(info: RootInfo, path: string): Promise<RootRecord> {
+  private async bindExisting(info: RootInfo, path: string, since: StopVersions): Promise<RootRecord | null> {
     const claim = this.coordinator.claim(info.id);
     let provisional = false;
     try {
       if (this.engine.rootRecord(info.id) !== null) {
         const record = this.engine.createRootRecord(info, path);
-        await this.engine.startRoot(record);
+        await this.engine.startRoot(record, since);
         claim.checkActive();
         claim.complete();
         return record;
@@ -849,8 +854,9 @@ export class RootActions {
       await this.api.putPlacement(info.id, path);
       claim.checkActive();
       provisional = true;
-      const result = await this.engine.bindRoot(record, plan, () => undefined);
+      const result = await this.engine.bindRoot(record, plan, () => undefined, since);
       claim.checkActive();
+      if (result.blocked) { claim.complete(); return null; }
       if (!result.committed) throw new Error('Akashic folder setup was interrupted');
       claim.complete();
       return { ...record, state: 'active' };

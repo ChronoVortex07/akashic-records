@@ -5264,7 +5264,8 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       state: 'active',
     } : { ...existing, name: selected.vaultName, role: selected.role ?? 'owner',
       ownerName: selected.ownerName ?? '', state: 'active' };
-    await registry.putRoot(record);
+    // This fixture explicitly rebinds the selected vault after turn-off.
+    await registry.putRoot(record, undefined, { explicit: true, since: await registry.stopVersions() });
     await engine.startAll();
   };
   return { server, store, durableStore, reopenStore: () => openLocalStore(dbName, idb),

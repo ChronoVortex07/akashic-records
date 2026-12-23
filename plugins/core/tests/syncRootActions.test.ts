@@ -719,7 +719,7 @@ describe('RootActions', () => {
     if (choice === 'existing') {
       expect(result).toMatchObject({ rootId: OTHER, path: 'Folder' });
       expect(f.engine.planRootBinding).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }));
-      expect(f.engine.bindRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }), EMPTY_PLAN, expect.any(Function));
+      expect(f.engine.bindRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }), EMPTY_PLAN, expect.any(Function), {});
     }
     if (choice === 'cancel') expect(result).toBeNull();
   });
@@ -1330,7 +1330,7 @@ describe('RootActions', () => {
 
     expect(accepted.path).toBe('Shared with me/Alex · Research');
     expect(fixture.api.putPlacement).toHaveBeenCalledWith(OTHER, 'Shared with me/Alex · Research');
-    expect(fixture.engine.startRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }));
+    expect(fixture.engine.startRoot).toHaveBeenCalledWith(expect.objectContaining({ rootId: OTHER }), {});
     expect(await fixture.registry.roots()).toContainEqual(expect.objectContaining({
       rootId: OTHER,
       path: 'Shared with me/Alex · Research',
@@ -1351,7 +1351,7 @@ describe('RootActions', () => {
     expect(accepted.kind).toBe('file');
     expect(fixture.engine.startRoot).toHaveBeenCalledWith(expect.objectContaining({
       rootId: OTHER, kind: 'file', path: 'Shared with me/Alex · Map.canvas',
-    }));
+    }), {});
   });
 
   it.each(['held', 'waiting for adoption'] as const)(
@@ -1372,7 +1372,7 @@ describe('RootActions', () => {
 
       const accepted = await fixture.actions.acceptInvitation(INVITE);
 
-      expect(fixture.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(info);
+      expect(fixture.engine.mountRoot).toHaveBeenCalledExactlyOnceWith(info, {});
       expect(accepted).toMatchObject({ rootId: OTHER, path: 'Projects/Labs', role: 'editor' });
       expect(fixture.api.putPlacement).not.toHaveBeenCalled();
       expect(fixture.engine.startRoot).not.toHaveBeenCalled();
@@ -1417,6 +1417,8 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
     onRegistration: () => () => undefined,
     pendingStops: async () => [],
+    stopVersions: async () => ({}),
+    checkActivation: vi.fn(),
     deferMountedStop: vi.fn(),
     stoppedPlaceholders: async () => [],
     setStoppedPlaceholders: vi.fn(),

@@ -16,6 +16,7 @@ const ACCOUNT_CURSOR = 'accountCursor';
 const AUTO_ADD = 'autoAdd';
 const STOPPED_ROOTS = 'stoppedRoots';
 const STOP_REQUESTS = 'stopRequests';
+const STOP_VERSIONS = 'stopVersions';
 const LOCAL_PATHS = 'localPaths';
 const INCLUDE_PATHS = 'includePaths';
 const DEFERRED_VAULT_CHANGES = 'deferredVaultChanges';
@@ -71,6 +72,18 @@ export interface RootRecord {
 
 export type CleanupReason = 'removed' | 'left' | 'stop' | 'remote-delete' | 'owner-trash';
 export interface StopRequest { rootId: string; storeName: string; boundAt?: number }
+export type StopVersions = Readonly<Record<string, number>>;
+export interface Activation {
+  since?: StopVersions;
+  explicit?: boolean;
+  /** Preflight a proposed placement before changing the vault. */
+  prospective?: boolean;
+  /** An authenticated regrant resolves exactly this loss with the new placement. */
+  regrant?: string;
+}
+export class ActivationBlocked extends Error {
+  constructor() { super('Root stopped or awaiting cleanup'); }
+}
 export interface SurvivorMove {
   rootId: string;
   from: string;
@@ -206,6 +219,8 @@ export interface Registry {
   adoptSubtreeRows(adoption: Adoption, subtree: SubtreeIdentity): Promise<void>;
   readonly scope?: AccountScope;
   stopped(rootId: string): Promise<boolean>;
+  stopVersions(): Promise<StopVersions>;
+  checkActivation(record: RootRecord, activation?: Activation): Promise<void>;
   stoppedPlaceholders(rootId: string): Promise<string[]>;
   setStoppedPlaceholders(rootId: string, paths: string[]): Promise<void>;
   pendingStops(): Promise<StopRequest[]>;
@@ -213,7 +228,7 @@ export interface Registry {
   setStopped(rootId: string, stopped: boolean, request?: StopRequest): Promise<void>;
   close(): void;
   roots(): Promise<RootRecord[]>;
-  putRoot(record: RootRecord, replacing?: RootRecord): Promise<void>;
+  putRoot(record: RootRecord, replacing?: RootRecord, activation?: Activation): Promise<void>;
   deleteRoot(rootId: string, options?: { placementGone?: boolean }): Promise<void>;
   localItems(rootId: string): Promise<string[]>;
   prepareLocalItem(rootId: string, rel: string): Promise<void>;
@@ -230,7 +245,7 @@ export interface Registry {
   reserveLocalPath(path: string): Promise<void>;
   releaseLocalPath(path: string): Promise<void>;
   /** Protects moved local paths durably before publishing the moved placements. */
-  rebasePaths(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase): Promise<void>;
+  rebasePaths(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase, activation?: Activation): Promise<void>;
   deferredVaultChanges(): Promise<DeferredVaultChange[]>;
   deferVaultChanges(changes: readonly LocalChange[], includeDeletes?: boolean): Promise<void>;
   completeVaultChange(id: string): Promise<void>;
@@ -477,6 +492,16 @@ class IndexedDbRegistry implements Registry {
         if (!saved) moves.set(move.rootId, move);
       }
       const next = { ...previous, moves: [...moves.values()], cleared: [...new Set([...previous.cleared, ...intent.cleared])] };
+      if (previous.reason === 'stop' && intent.reason === 'stop') {
+        const added = intent.roots.filter((root) => !previous.roots.some((r) => r.rootId === root.rootId));
+        if (added.length) {
+          next.roots = [...added, ...previous.roots];
+          for (const { rootId } of added) {
+            const time = intent.boundAt?.[rootId];
+            if (time !== undefined) (next.boundAt ??= {})[rootId] = time;
+          }
+        }
+      }
       // Only a fresh claim can add a seal. A stale progress write may have
       // observed a claim that was cancelled before the deletion attempt.
       if (sealRootId) next.sealed = [...previous.sealed ?? [], sealRootId];
@@ -629,11 +654,17 @@ class IndexedDbRegistry implements Registry {
     }
   }
 
-  async putRoot(record: RootRecord, replacing?: RootRecord): Promise<void> {
+  async checkActivation(record: RootRecord, activation?: Activation): Promise<void> {
+    const tx = this.database.transaction([ROOTS, META], 'readonly');
+    await checkActivation(tx, record, activation);
+    await transactionDone(tx);
+  }
+
+  async putRoot(record: RootRecord, replacing?: RootRecord, activation?: Activation): Promise<void> {
     if (!isRootRecord(record)) throw new Error('Invalid root registry record');
     const clean = withoutLegacyFields(record);
     if (clean !== record) await this.reserveOldLocations(record);
-    const transaction = this.database.transaction(replacing ? [ROOTS, LOCAL_ITEMS] : ROOTS, 'readwrite');
+    const transaction = this.database.transaction(replacing ? [ROOTS, META, LOCAL_ITEMS] : [ROOTS, META], 'readwrite');
     const roots = transaction.objectStore(ROOTS);
     const previous = await requestResult(roots.get(record.rootId));
     if (replacing) {
@@ -641,8 +672,9 @@ class IndexedDbRegistry implements Registry {
       // prior object's physical location or its local-only descendants.
       if (!isRootRecord(previous) || !samePlacement(replacing, previous, replacing.pendingPlacement?.intentId) ||
         previous.state !== replacing.state) throw new Error('Retained placement changed');
-      deleteByRoot(transaction.objectStore(LOCAL_ITEMS), record.rootId);
     }
+    await checkActivation(transaction, record, activation, previous);
+    if (replacing) deleteByRoot(transaction.objectStore(LOCAL_ITEMS), record.rootId);
     const saved = withLocation(clean, !replacing && isRootRecord(previous) ? previous : undefined);
     roots.put(saved);
     await transactionDone(transaction);
@@ -656,10 +688,11 @@ class IndexedDbRegistry implements Registry {
   // retaining a grant replaces it with the active record (including restorePending).
   async setLeavePending(rootId: string, pending: boolean): Promise<void> {
     assertRootId(rootId);
-    const transaction = this.database.transaction(ROOTS, 'readwrite');
+    const transaction = this.database.transaction([ROOTS, META], 'readwrite');
     const roots = transaction.objectStore(ROOTS);
     const record = await requestResult(roots.get(rootId));
     if (!isRootRecord(record) || record.state === 'setting-up') throw new Error('Missing Leave placement');
+    if (!pending) await checkActivation(transaction, record);
     delete record.lossFolderCtimes;
     roots.put({ ...record, state: pending ? 'leaving' : 'active' });
     await transactionDone(transaction);
@@ -950,11 +983,12 @@ class IndexedDbRegistry implements Registry {
     await transactionDone(transaction);
   }
 
-  rebasePaths(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase): Promise<void> {
-    return this.queueBoundary(() => this.rebasePathsNow(from, to, updated, cleanup));
+  rebasePaths(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase, activation?: Activation): Promise<void> {
+    return this.queueBoundary(() => this.rebasePathsNow(from, to, updated, cleanup, activation));
   }
 
-  private async rebasePathsNow(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase): Promise<void> {
+  private async rebasePathsNow(from: string, to: string, updated?: RootRecord, cleanup?: CleanupRebase,
+    activation?: Activation): Promise<void> {
     assertLocalPath(from);
     // The only new segments of any folder record are this prefix. Validate
     // before even staging reservations. A vault-top move drops provenance.
@@ -1012,6 +1046,9 @@ class IndexedDbRegistry implements Registry {
       throw new Error('Unverified survivor rename');
     }
     const before = new Map(storedRoots.map((record) => [record.rootId, record]));
+    // Cleanup can relocate a stopped survivor in place. Its subsequent
+    // start is a separate guarded commit at the independent address.
+    if (updated && !cleanup) await checkActivation(transaction, updated, activation, before.get(updated.rootId));
     const after = new Map(storedRoots.map((record) => {
       if (record.rootId === updated?.rootId) return [record.rootId, withLocation(updated, record)] as const;
       const path = rebase(record.path);
@@ -1102,6 +1139,10 @@ class IndexedDbRegistry implements Registry {
     return ((await this.readMeta(STOPPED_ROOTS) ?? []) as string[]).includes(rootId);
   }
 
+  async stopVersions(): Promise<StopVersions> {
+    return (await this.readMeta(STOP_VERSIONS) ?? {}) as StopVersions;
+  }
+
   async stoppedPlaceholders(rootId: string): Promise<string[]> {
     assertRootId(rootId);
     return localPathsValue(await this.readMeta(`stoppedPlaceholders:${rootId}`));
@@ -1133,7 +1174,7 @@ class IndexedDbRegistry implements Registry {
       const root = await requestResult(transaction.objectStore(ROOTS).get(rootId));
       // An unregistered cold legacy binding can also request retirement.
       if (stopped === false || request.rootId !== rootId || (root !== undefined || stopped === undefined) && (!isRootRecord(root) ||
-        root.state === 'setting-up' || root.storeName !== request.storeName)) {
+        root.storeName !== request.storeName)) {
         throw new Error('Stop binding changed');
       }
     }
@@ -1142,7 +1183,11 @@ class IndexedDbRegistry implements Registry {
     if (stopped === undefined) return transactionDone(transaction);
     const current = await requestResult(store.get(STOPPED_ROOTS)) as MetaRecord | undefined;
     const ids = new Set((current?.value ?? []) as string[]);
-    if (stopped) ids.add(rootId);
+    if (stopped) {
+      ids.add(rootId);
+      const versions = await stopVersions(store);
+      store.put({ key: STOP_VERSIONS, value: { ...versions, [rootId]: (versions[rootId] ?? 0) + 1 } });
+    }
     else ids.delete(rootId);
     store.put({ key: STOPPED_ROOTS, value: [...ids] });
     await transactionDone(transaction);
@@ -1645,6 +1690,66 @@ function isRootRecord(value: unknown): value is RootRecord {
     (value.adoptionNeeded === undefined || value.adoptionNeeded === true) &&
     (value.restorePending === undefined || value.restorePending === true) &&
     (value.pendingPlacement === undefined || isPendingPlacement(value.pendingPlacement));
+}
+
+async function stopVersions(meta: IDBObjectStore): Promise<StopVersions> {
+  return ((await requestResult(meta.get(STOP_VERSIONS)) as MetaRecord | undefined)?.value ?? {}) as StopVersions;
+}
+
+/** Stop, mount publication and cleanup all use these two stores. Walk the
+ * committed mount chain here, never the engine's earlier routing snapshot.
+ * Read-only checks guard runtime admission. Only a registration commit can
+ * consume an explicit Add or resolve the regrant's own journal participant. */
+async function checkActivation(tx: IDBTransaction, record: RootRecord, activation?: Activation, previous?: unknown) {
+  const meta = tx.objectStore(META), roots = tx.objectStore(ROOTS);
+  const read = async (key: string) => (await requestResult(meta.get(key)) as MetaRecord | undefined)?.value;
+  const since = activation?.since;
+  const [preferences, requests, cleanups, versions, saved] = await Promise.all([
+    read(STOPPED_ROOTS), read(STOP_REQUESTS), read(CLEANUPS), since && stopVersions(meta),
+    tx.mode === 'readonly' ? requestResult(roots.get(record.rootId)) : previous,
+  ]);
+  const stopped = new Set((preferences ?? []) as string[]);
+  const retiring = stopRequests(requests);
+  const journals = cleanupRecords(cleanups);
+  const id = record.rootId;
+  const reopen = activation?.explicit && versions && stopped.has(id);
+  const release = journals.find((row) => row.id === activation?.regrant && row.reason !== 'stop' &&
+    !row.cleared.includes(id) && row.roots.some((root) => root.rootId === id));
+  if (activation?.regrant && !release) throw new ActivationBlocked();
+  // An old standalone snapshot cannot detach a child from a committed
+  // mount to evade its parent's Stop. Check both sides of a hand-over.
+  const chains = [record];
+  if (isRootRecord(saved) && saved.mount && saved.mount.parentRootId !== record.mount?.parentRootId) chains.push(saved);
+  for (const start of chains) {
+    const seen = new Set<string>();
+    let current = start;
+    for (;;) {
+      const key = current.rootId;
+      if (stopped.has(key) && !(key === id && reopen) || retiring.some((r) => r.rootId === key) ||
+          versions && since && versions[key] !== since[key]) throw new ActivationBlocked();
+      if (seen.has(key) || journals.some((row) => !(row === release && (key === id || start !== record)) &&
+          !row.cleared.includes(key) && row.roots.some((r) => r.rootId === key))) throw new ActivationBlocked();
+      seen.add(key);
+      if (!current.mount) break;
+      const parent = await requestResult(roots.get(current.mount.parentRootId));
+      if (!isRootRecord(parent)) throw new ActivationBlocked();
+      current = parent;
+    }
+  }
+  if (tx.mode === 'readonly') {
+    if (!activation?.prospective && (!isRootRecord(saved) || saved.storeName !== record.storeName || saved.state !== record.state ||
+        saved.mount?.parentRootId !== record.mount?.parentRootId)) throw new ActivationBlocked();
+    return;
+  }
+  if (reopen) {
+    stopped.delete(id);
+    meta.put({ key: STOPPED_ROOTS, value: [...stopped] });
+  }
+  if (release) {
+    release.cleared.push(id);
+    (release.retained ??= []).push(id);
+    meta.put({ key: CLEANUPS, value: journals });
+  }
 }
 
 function stopRequests(value: unknown): StopRequest[] {

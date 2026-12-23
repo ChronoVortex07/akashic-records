@@ -72,6 +72,7 @@ export interface SyncStatus {
 export interface InitialBindResult {
   committed: boolean;
   connected: boolean;
+  blocked?: true;
 }
 
 export interface RootRuntimeApi extends TreeApi, FeedApi, PassApi, FilesApi,
@@ -97,6 +98,7 @@ export interface RootRuntimeDeps {
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
   onConfirmedLoss?: (reason: 'removed' | 'left') => void;
+  checkActivation: () => Promise<void>;
   ensurePlacement?: () => Promise<void>;
   api: RootRuntimeApi;
   store: LocalStore;
@@ -157,6 +159,7 @@ export class RootRuntime {
   /** Completion of a role transition. Loss completion belongs to the host. */
   accessSettled: Promise<void> = Promise.resolve();
   private readonly onConfirmedLoss: RootRuntimeDeps['onConfirmedLoss'];
+  private readonly checkActivation: RootRuntimeDeps['checkActivation'];
   private readonly ensurePlacement: RootRuntimeDeps['ensurePlacement'];
   private frozen = false;
   private frozenSnapshot?: UploadSnapshot;
@@ -255,6 +258,7 @@ export class RootRuntime {
     this.treeHost = deps.treeHost;
     this.downloadMode = deps.downloadMode;
     this.onConfirmedLoss = deps.onConfirmedLoss;
+    this.checkActivation = deps.checkActivation;
     this.ensurePlacement = deps.ensurePlacement;
     this.api = deps.api;
     this.activateFeed = deps.activateFeed;
@@ -453,6 +457,7 @@ export class RootRuntime {
         await this.refreshStatus('starting');
         feed.stop();
         await this.changeTail;
+        await this.checkActivation();
         if (generation !== this.generation) return;
         feed.start();
         if (!this.accessMonitor) this.restartDocuments();
@@ -1217,6 +1222,8 @@ export class RootRuntime {
       // A newly held share needs a durable role before its first access check.
       // The monitor only persists changes. A provisional setup retains its own commit boundary.
       const existingBinding = initial === undefined && await this.startupStep(this.store.getBinding()) !== null;
+      await this.checkActivation();
+      if (generation !== this.generation) return { committed, connected: false };
       if (initial === undefined && !existingBinding && isSharedBinding(binding) &&
           !await this.startupStep(this.store.getPendingBinding())) {
         if (generation !== this.generation) return { committed, connected: false };
@@ -1288,6 +1295,8 @@ export class RootRuntime {
       if (generation !== this.generation) return { committed, connected: false };
       // Do not recreate a missing shared top before discovering it was lost.
       if (!initial && this.ensurePlacement) {
+        await this.checkActivation();
+        if (generation !== this.generation) return { committed, connected: false };
         await this.startupStep(this.ensurePlacement());
         if (generation !== this.generation) return { committed, connected: false };
       }
@@ -1657,6 +1666,7 @@ export class RootRuntime {
       this.tree = tree;
       this.files = files;
       await this.startupStep(refreshStorage());
+      if (initial) await this.checkActivation();
       if (generation !== this.generation) return { committed, connected: false };
       if (restorePending && !roleGate.restoring) {
         // Restore the durable copy before a relist can create empty notes and consume hand-over baselines.
@@ -1916,12 +1926,14 @@ export class RootRuntime {
       // Commit auto-added owners only after successful initial reconciliation.
       const newOwner = initial === undefined && binding.role === 'owner' &&
         !await this.startupStep(this.store.getBinding()) && !await this.startupStep(this.store.getPendingBinding());
+      await this.checkActivation();
       if (generation !== this.generation) return { committed, connected: false };
       if (initial !== undefined || newOwner) {
         // Persistence is the binding commit boundary. Everything that can still fail after
         // this point is owned by RootFeed, which keeps its catch-up backoff alive.
         await this.startupStep(this.store.setBinding(binding));
         committed = true;
+        await this.checkActivation();
         if (generation !== this.generation) return { committed, connected: false };
       }
       startingFeed = true;

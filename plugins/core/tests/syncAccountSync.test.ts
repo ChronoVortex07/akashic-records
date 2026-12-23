@@ -537,6 +537,8 @@ function setup(
     vaultPlacements: async () => ({ bindings: new Map(), foreignReservations: [] }),
     onRegistration: () => () => undefined,
     pendingStops: async () => [],
+    stopVersions: async () => ({}),
+    checkActivation: vi.fn(),
     deferMountedStop: vi.fn(),
     stoppedPlaceholders: async () => [],
     setStoppedPlaceholders: vi.fn(),
