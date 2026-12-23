@@ -911,7 +911,15 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
         assert dict(conn.execute(
             "SELECT id, independent_role FROM vault_shares WHERE id IN ('direct', 'legacy', 'accepted-image')"
         )) == {"direct": "viewer", "legacy": "viewer", "accepted-image": None}
-        assert before_shares == after_shares
+        # Ben already holds attachment under "other-user". Ana has image
+        # and a removed attachment. Only these waiting offers may change.
+        withdrawn = {waiting_lead, "waiting-file", "other-email", "mixed"}
+        for before, after in zip(before_shares, after_shares, strict=True):
+            if before["id"] in withdrawn:
+                assert after["updated_at"] != before["updated_at"]
+                assert dict(after) == {**before, "status": "withdrawn", "updated_at": after["updated_at"]}
+            else:
+                assert after == before
         assert dict(conn.execute(
             "SELECT id, grant_origin FROM vault_shares WHERE grant_origin IS NOT NULL"
         )) == {

@@ -63,3 +63,19 @@ WHERE active.status = 'active' AND active.independent_role IS NOT NULL
 
 INSERT INTO companion_coverage(lead_share_id, companion_share_id, role)
 SELECT group_id, id, role FROM vault_shares WHERE grant_origin = 'companion';
+
+-- An ended grant or equal roles can hide a schema 9 decision. Withdraw the
+-- entire waiting invitation if any item has history for this recipient.
+-- Answered shares follow the user's primary email. Unanswered history (e.g.
+-- expired offers) has only an email. Pre-group invitations use their own id.
+UPDATE vault_shares
+SET status = 'withdrawn', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE status = 'waiting' AND (email, COALESCE(group_id, id)) IN (
+    SELECT pending.email, COALESCE(pending.group_id, pending.id)
+    FROM vault_shares AS history
+    LEFT JOIN users AS recipient ON recipient.id = history.user_id
+    JOIN vault_shares AS pending
+      ON pending.vault_id = history.vault_id
+     AND pending.email = CASE WHEN history.user_id IS NULL THEN history.email ELSE recipient.email END
+    WHERE history.status <> 'waiting' AND pending.status = 'waiting'
+);
