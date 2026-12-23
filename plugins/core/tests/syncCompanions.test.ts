@@ -354,6 +354,7 @@ function actions(options: { invitation?: unknown; roots?: RootInfo[]; taken?: st
     placementAvailable: vi.fn(async (path: string) => !taken.has(path) && !placed.includes(path)),
     nodeIdForPath: vi.fn(async (path: string) => `node:${path}`),
     startRoot: vi.fn(async (record: RootRecord) => { placed.push(record.path); }),
+    resumeRegrant: async () => null,
     mountRoot: vi.fn(async (_root: RootInfo) => undefined),
   };
   const api = {

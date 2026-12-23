@@ -96,7 +96,7 @@ export interface RootRuntimeDeps {
   onNoteDocument?: DocManagerDeps['onNoteDocument'];
   treeHost?: TreeSyncHost;
   downloadMode?: (chain: string[]) => Promise<DownloadMode>;
-  onConfirmedLoss?: (reason: 'removed' | 'left') => Binding['lossFolderCtimes'];
+  onConfirmedLoss?: (reason: 'removed' | 'left') => void;
   ensurePlacement?: () => Promise<void>;
   api: RootRuntimeApi;
   store: LocalStore;
@@ -1268,7 +1268,7 @@ export class RootRuntime {
         lost: () => {
           this.closeForCleanup();
           // Provisional setup has no authority over the user's existing files.
-          if (committed) binding.lossFolderCtimes = this.onConfirmedLoss?.(binding.accessLost!);
+          if (committed) this.onConfirmedLoss?.(binding.accessLost!);
         },
       }) : null;
       this.accessMonitor = monitor;

@@ -20,6 +20,7 @@ const note: LocalNode = { id: '2'.repeat(32), path: 'Note.md', name: 'Note.md', 
 
 function input(vault: MemoryVault, record = lost): SweepInput {
   return { adapter: vault, record, current: async () => ({ ...record }), tracked: [note],
+    partial: { located: () => true, unlocated: () => false, removeFiles: vi.fn() },
     createdFolders: async () => [], byteBudget: new ByteBudget(),
     protectedPaths: [], receipts: new PluginDeleteReceipts(), hostError: vi.fn() };
 }
@@ -280,7 +281,7 @@ describe('access cleanup', () => {
 });
 
 
-async function coldHost() {
+async function cleanupHost() {
   const idb = new IDBFactory();
   const registry = await openRegistry('cold', idb);
   const placement = 'Shared with me/Test vault';
@@ -303,7 +304,8 @@ async function coldHost() {
   received.destroy();
   await store.mutate({ putNodes: [
     { ...note, syncedSha256: await digest('newer'), fileBehind: [await digest('file')] },
-    { ...note, path: 'image.png', name: 'image.png', kind: 'file', id: '4'.repeat(32), syncedSha256: await digest('data') },
+    { ...note, path: 'image.png', name: 'image.png', kind: 'file', id: '4'.repeat(32), syncedSha256: await digest('data'),
+      contentVersionId: '6'.repeat(32), contentSize: 4 },
   ] });
   const listRoots = vi.fn(async () => [] as Awaited<ReturnType<NonNullable<SyncEngineApi['listRoots']>>>);
   const create = () => new SyncEngine({
@@ -312,13 +314,16 @@ async function coldHost() {
     createThumbnailRenderer: () => ({ render: async () => null }),
   });
   const engine = create();
+  // Only the original host saw the live grant before the test interrupts it.
+  await engine['livePlacements'].refresh();
+  engine['livePlacements'].observeGrant(record);
   await registry.setCreatedFolder('Shared with me', true);
   return { registry, record, store, vault, clock, engine, create, placement, listRoots };
 }
 
 describe('host cleanup recovery', () => {
   it('received-only removal clears the complete placement and reports zero', async () => {
-    const { engine, registry, record, vault, placement, store } = await coldHost();
+    const { engine, registry, record, vault, placement, store } = await cleanupHost();
     const start = Notice.messages.length;
     try {
       await engine.stopRoot(record.rootId, 'removed');
@@ -334,7 +339,7 @@ describe('host cleanup recovery', () => {
   });
 
   it('shutdown during a suspended physical check cannot remove the entry', async () => {
-    const { engine, registry, record, vault, placement, store } = await coldHost();
+    const { engine, registry, record, vault, placement, store } = await cleanupHost();
     const remove = vault.removePermanent.bind(vault);
     const entered = deferred<void>(), release = deferred<void>();
     vi.spyOn(vault, 'removePermanent').mockImplementationOnce(async (...args) => {
@@ -358,7 +363,7 @@ describe('host cleanup recovery', () => {
   });
 
   it('never re-enters a reused placement after clearing its store', async () => {
-    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const { engine, registry, record, vault, placement, store, create } = await cleanupHost();
     const next = create();
     try {
       vi.spyOn(registry, 'deleteRoot').mockRejectedValueOnce(new Error('interrupted'));
@@ -373,7 +378,7 @@ describe('host cleanup recovery', () => {
   });
 
   it('an old intent cannot clear a new binding at the same path and store', async () => {
-    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const { engine, registry, record, vault, placement, store, create } = await cleanupHost();
     const next = create();
     try {
       vi.spyOn(vault, 'removePermanent').mockRejectedValueOnce(new Error('interrupted'));
@@ -389,7 +394,7 @@ describe('host cleanup recovery', () => {
 
   it.each(['intent', 'file', 'prune', 'prune with replacement', 'store', 'root', 'before claim', 'after claim', 'after display'])(
     'cleanup restarts after every durable boundary (%s)', async (point) => {
-    const { engine, registry, record, vault, placement, store, create } = await coldHost();
+    const { engine, registry, record, vault, placement, store, create } = await cleanupHost();
     const start = Notice.messages.length;
     await vault.writeText(`${placement}/Note.md`, 'offline');
     await registry.deferVaultChanges([{ type: 'modify', path: `${placement}/Note.md`, kind: 'file' }]);
@@ -438,6 +443,17 @@ describe('host cleanup recovery', () => {
       complete.mockClear();
       if (point === 'prune with replacement') await vault.writeText(`${placement}/Mine.md`, 'unrelated');
       await next.startAll();
+      if (point === 'intent' || point === 'file') {
+        await next.resumeCleanups();
+        expect(await vault.pathExists(`${placement}/image.png`)).toBe(false);
+        if (point === 'intent') expect(await vault.readText(`${placement}/Note.md`)).toBe('offline');
+        expect(await vault.pathExists(placement)).toBe(true);
+        expect(await registry.pendingCleanups()).toMatchObject([{ count: 1, cleared: [] }]);
+        expect(next.status().roots.get(record.rootId)?.state).toBe('error');
+        expect(complete).not.toHaveBeenCalled();
+        expect(Notice.messages.slice(start)).toEqual([]);
+        return;
+      }
       if (point === 'prune with replacement') {
         expect(await vault.readText(`${placement}/Mine.md`)).toBe('unrelated');
         expect(await registry.pendingCleanups()).toHaveLength(1);

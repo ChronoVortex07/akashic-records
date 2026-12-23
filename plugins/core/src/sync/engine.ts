@@ -43,7 +43,7 @@ import {
   type RootRuntimeApi,
   type SyncStatus,
 } from './rootRuntime';
-import type { Binding, LocalNode, LocalStore } from './store';
+import type { Binding, FileState, LocalNode, LocalStore } from './store';
 import { StorageReader } from './storageReader';
 import type { ThumbnailRenderer } from './thumbnailRenderer';
 import { TransferLane, type TransferView } from './transferLane';
@@ -213,6 +213,10 @@ export class SyncEngine {
   private readonly topDecisions = new Set<string>();
   private readonly leaves = new Map<string, LeaveSession>();
   private readonly cleanupRequests = new Set<CleanupRequest>();
+  private unresolved = new Set<string>();
+  // Cleanup is serialized. Keep the old identity pinned through startup's
+  // authenticated listing and any viewer reconciliation it triggers.
+  private reactivating?: RootRecord;
   private cleanupTail: Promise<void> = Promise.resolve();
   private cleanupRetry: unknown = null;
   private cleanupRetryMs = INITIAL_DOC_RETRY_MS;
@@ -309,7 +313,10 @@ export class SyncEngine {
     let size: number;
     do {
       size = this.held.size;
-      const results = await Promise.allSettled([...this.held.values()].map(({ runtime }) => runtime.attachmentsReady()));
+      // A cold loss can keep the frozen inventory open for retries. Its
+      // interrupted startup has no attachment work left to join.
+      const results = await Promise.allSettled([...this.held.values()]
+        .filter(({ runtime }) => !runtime.cleanupFrozen).map(({ runtime }) => runtime.attachmentsReady()));
       const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
       if (failed !== undefined) throw failed.reason;
     } while (size !== this.held.size);
@@ -368,7 +375,7 @@ export class SyncEngine {
 
   private async mountRootNow(root: RootInfo): Promise<void> {
     this.checkActive();
-    if (root.parent === null || !this.records.has(root.parent.rootId)) return;
+    if (root.parent === null || !this.records.has(root.parent.rootId) || this.lossPending(root.id)) return;
     const parentId = root.parent.rootId;
     if (await this.registry.stopped(root.id) || (await this.registry.pendingStops()).some((r) => r.rootId === parentId)) return;
     const previousRole = this.records.get(root.id)?.role;
@@ -509,7 +516,13 @@ export class SyncEngine {
       !row.cleared.includes(rootId) && row.roots.some((r) => r.rootId === rootId));
     // A durable loss keeps its own authority and retry. Stop never drives a
     // destructive retry or waits for a listing. A regrant can still release it.
-    if (pending && reason === 'stop' && pending.reason !== 'stop') return;
+    if (pending && reason === 'stop' && pending.reason !== 'stop') {
+      // Recovery may have opened a frozen runtime just to take inventory.
+      // The loss keeps the store and the Stop request fences any regrant.
+      const held = this.held.get(rootId);
+      if (held?.runtime.cleanupFrozen) await this.removeHeldRoot(held, false);
+      return;
+    }
     if (pending) await this.finishCleanup(pending);
     if (!pending || pending.reason === 'stop' && reason !== 'stop') await this.beginCleanup(request);
     this.cleanupRequests.delete(request);
@@ -553,8 +566,17 @@ export class SyncEngine {
   private queueCleanup(task: () => Promise<void>): Promise<void> {
     const run = this.cleanupTail.catch(() => undefined).then(async () => {
       this.checkActive();
-      await task();
-      if (!(await this.registry.pendingCleanups()).length && !this.cleanupRequests.size) {
+      let pending: CleanupIntent[];
+      try { await task(); }
+      finally {
+        pending = await this.registry.pendingCleanups();
+        this.unresolved = new Set(pending.flatMap((intent) =>
+          intent.reason === 'stop' || intent.reason === 'owner-trash' ? [] : intent.roots
+            .filter((root) => root.kind === 'folder' && !intent.cleared.includes(root.rootId))
+            .map((root) => root.rootId)));
+        this.emitStatus();
+      }
+      if (!pending.length && !this.cleanupRequests.size) {
         if (this.cleanupRetry !== null) this.clock.clearTimeout(this.cleanupRetry);
         this.cleanupRetry = null;
         this.cleanupRetryMs = INITIAL_DOC_RETRY_MS;
@@ -630,21 +652,6 @@ export class SyncEngine {
       this.held.get(root.rootId)?.runtime.closeForCleanup(group.reason === 'owner-trash');
     }
     await this.refreshIndex();
-    // Every interrupted decision must agree on the original top. In
-    // particular a parent kick can precede discovery of a lost mount.
-    const evidence = roots.flatMap((record) => {
-      const binding = committed.get(record.rootId)!;
-      return [
-        ...(binding.accessLost ? [binding.lossFolderCtimes] : []),
-        ...(record.state === 'leaving' ? [record.lossFolderCtimes] : []),
-      ];
-    });
-    if (!evidence.length) evidence.push(this.livePlacements.folderCtimes());
-    const folderCtimes: Record<string, number> = {};
-    for (const { rootId: id } of roots) {
-      const ctime = evidence[0]?.[id];
-      if (ctime !== undefined && evidence.every((times) => times?.[id] === ctime)) folderCtimes[id] = ctime;
-    }
     // A cold runtime only supplies the placed inventory. No network, editor or file producer starts.
     const participants = await Promise.all(roots.map(async (record) => {
       const binding = committed.get(record.rootId)!;
@@ -654,7 +661,7 @@ export class SyncEngine {
       if (record.kind === 'folder' && record.path && group.reason !== 'owner-trash' && !binding.accessLost) {
         await this.withCleanupStore(null, record, async (store, current) => {
           if (!current || current.boundAt !== binding.boundAt) throw new Error('Root binding changed during cleanup');
-          if (!current.accessLost) await store.setBinding({ ...current, lossFolderCtimes: folderCtimes,
+          if (!current.accessLost) await store.setBinding({ ...current,
             accessLost: group.reason === 'left' && record.rootId === lead.rootId ? 'left' : 'removed' });
         });
       }
@@ -685,65 +692,138 @@ export class SyncEngine {
       group.reason = 'left';
     }
     const intent: CleanupIntent = {
-      id: newId(), leadRootId: lead.rootId, roots, boundAt, folderCtimes, reason: group.reason, count: files.size,
+      id: newId(), leadRootId: lead.rootId, roots, boundAt, reason: group.reason, count: files.size,
       moves: [], cleared: [], noticeClaimed: !!leadBinding.accessLossNotified,
       ...(!registered && { restricted: true }),
     };
     this.checkActive();
     await this.registry.putCleanup(intent);
+    for (const root of roots) {
+      if (root.kind === 'folder' && group.reason !== 'owner-trash') this.unresolved.add(root.rootId);
+    }
     for (const participant of requests) this.cleanupRequests.delete(participant);
-    await this.finishCleanup(intent);
+    await this.finishCleanup(intent, true);
+  }
+
+  private lossPending(rootId: string): boolean {
+    return this.unresolved.has(rootId) || [...this.cleanupRequests].some((r) =>
+      r.rootId === rootId && (r.reason === 'removed' || r.reason === 'left'));
+  }
+
+  private regrantCurrent(rootId: string): boolean {
+    return this.reactivating?.rootId !== rootId || this.livePlacements.continuous(this.reactivating);
+  }
+
+  /** An invitation or account event can beat the retry timer. Let the loss
+   * handler choose the installation before publishing or renaming anything. */
+  async resumeRegrant(rootId: string): Promise<RootRecord | null> {
+    if (!this.lossPending(rootId)) return null;
+    await this.resumeCleanups();
+    if (this.lossPending(rootId)) throw new Error('Root cleanup is still pending');
+    return this.rootRecord(rootId);
   }
 
   private async retainRoot(record: RootRecord, root: RootInfo, intent?: CleanupIntent): Promise<void> {
     this.checkActive();
     const held = this.held.get(record.rootId);
-    if (held?.runtime.cleanupFrozen) {
+    // A live Leave can retain another grant after the user deleted the
+    // top. Only the running runtime can restore that now vacant address.
+    const restoring = held && !held.runtime.cleanupFrozen && record.state === 'leaving' &&
+      !await this.adapter.pathExists(record.path);
+    const needsDownload = () => !this.stopQueued(root.id) && record.role !== 'owner' &&
+      !restoring && !this.livePlacements.continuous(record);
+    if (held && (held.runtime.cleanupFrozen || needsDownload())) {
       await held.runtime.freezeForCleanup();
       await this.removeHeldRoot(held, false);
     }
-    const opened = this.held.get(record.rootId) ?? await this.storeFor(record);
-    try {
-      const binding = await opened.store.getBinding();
-      if (binding?.accessLost) {
-        this.validateBinding(binding);
-        if (binding.vaultId !== record.rootId) throw new Error('Root registry and local store disagree');
-        delete binding.accessLost;
-        delete binding.lossFolderCtimes;
-        delete binding.accessLossNotified;
-        await opened.store.setBinding(binding);
-      }
-    } finally { if ('owned' in opened && opened.owned) opened.store.close(); }
-    this.checkActive();
     if (!this.records.has(record.rootId)) this.records.set(record.rootId, record);
-    const retained = { ...record, role: root.role, name: root.name, ownerName: root.ownerName, leadRootId: root.leadRootId };
-    delete retained.lossFolderCtimes;
-    if (record.state === 'leaving') retained.state = 'active';
-    if (record.path && !await this.adapter.pathExists(record.path)) retained.restorePending = true;
-    await this.queuePlacement(async () => {
+    const retained = await this.queuePlacement(async () => {
       this.checkActive();
       const current = (await this.registry.roots()).find((r) => r.rootId === root.id);
       if (!samePlacement(record, current, record.pendingPlacement?.intentId) || current?.state !== record.state) {
         throw new Error('Retained placement changed');
       }
-      await this.updateRootRecord(retained);
+      return this.withCleanupStore(null, record, async (store, binding) => {
+        const pinned = intent?.boundAt?.[root.id];
+        if (binding && pinned !== undefined && binding.boundAt !== pinned) throw new Error('Root binding changed during cleanup');
+        // A replacement can arrive during the producer drain or registry read.
+        if (needsDownload()) return this.installRegrant(record, root, store);
+        const retained = { ...record, role: root.role, name: root.name, ownerName: root.ownerName, leadRootId: root.leadRootId };
+        delete retained.lossFolderCtimes;
+        if (record.state === 'leaving') retained.state = 'active';
+        if (record.path && !await this.adapter.pathExists(record.path)) retained.restorePending = true;
+        if (restoring && !retained.restorePending) throw new Error('Retained placement changed');
+        if (needsDownload()) return this.installRegrant(record, root, store);
+        if (binding?.accessLost) {
+          delete binding.accessLost;
+          delete binding.lossFolderCtimes;
+          delete binding.accessLossNotified;
+          await store.setBinding(binding);
+        }
+        await this.updateRootRecord(retained);
+        return retained;
+      });
     });
     if (intent) {
       intent.cleared.push(root.id);
       (intent.retained ??= []).push(root.id);
       await this.registry.putCleanup(intent);
     }
-    if (!this.recovering && !this.stopQueued(root.id) && retained.state === 'active' && !retained.adoptionNeeded) {
-      const runtime = this.runtime(root.id);
-      if (runtime && (record.role !== root.role || record.state === 'leaving' &&
-        (runtime.accessMonitor?.ready === false || runtime.roleGate?.role() !== root.role))) {
-        if (await runtime.checkAccess('kick') === 'lost') return;
-        await runtime.accessSettled;
+    if (this.recovering || this.stopQueued(root.id) || retained.state !== 'active' || retained.adoptionNeeded) return;
+    const reuse = record.kind === 'folder' && record.role !== 'owner' && !restoring && retained.path === record.path;
+    if (reuse) this.reactivating = retained;
+    try {
+      if (this.regrantCurrent(root.id)) {
+        const runtime = this.runtime(root.id);
+        if (runtime && (record.role !== root.role || record.state === 'leaving' &&
+          (runtime.accessMonitor?.ready === false || runtime.roleGate?.role() !== root.role))) {
+          if (await runtime.checkAccess('kick') === 'lost') return;
+          await runtime.accessSettled;
+        }
+        if (record.state === 'leaving' && retained.restorePending && runtime?.canHandleChanges()) {
+          await this.restoreRoot(root.id);
+        } else await this.startRoot(retained);
       }
-      if (record.state === 'leaving' && retained.restorePending && runtime?.canHandleChanges()) {
-        await this.restoreRoot(root.id);
-      } else await this.startRoot(retained);
+    } catch (error) {
+      if (this.regrantCurrent(root.id)) throw error;
+    } finally { this.reactivating = undefined; }
+    // A swap during journal release or activation invalidates the decision
+    // to reuse. The next pass can only install at a different address.
+    if (reuse && needsDownload()) {
+      await this.retainRoot(retained, root);
     }
+  }
+
+  /** A cold regrant is a download. Never rename the old occupant, rebase its
+   * descendants, or replay the old tree and upload queue at the new address. */
+  private async installRegrant(record: RootRecord, root: RootInfo, store: LocalStore): Promise<RootRecord> {
+    if (this.held.has(root.id)) throw new Error('Retained placement changed');
+    const proof = await this.placementProtection();
+    const reserved = [...proof.paths, ...proof.moves, ...await this.registry.localPaths(),
+      ...proof.records.flatMap((r) => [r.path, r.physicalPath ?? r.path])].filter(Boolean);
+    const group = 'Shared with me';
+    const name = `${root.ownerName} · ${root.name}`;
+    if (validateName(name) !== null) throw new Error('Unsafe regrant destination');
+    const preferred = reserved.some((path) => containsPath(path, group)) || await this.adapter.placementKind(group) === 'file'
+      ? name : `${group}/${name}`;
+    const path = await selectPlacement({
+      placementAvailable: async (path) => !overlaps(reserved, path) && await this.placementAvailable(path),
+    }, preferred, preferred, undefined, () => this.checkActive());
+    if (record.path) await this.registry.reserveLocalPath(record.path);
+    if (record.physicalPath && record.physicalPath !== record.path) await this.registry.reserveLocalPath(record.physicalPath);
+    await this.ensurePlacementParents(path, false);
+    if (root.kind === 'folder' && !await this.adapter.createFolderExclusive(path)) throw new Error('Root placement is occupied');
+    const next = { ...this.createRootRecord(root, path), storeName: record.storeName };
+    // Change the address before clearing the loss marker. A crash at either
+    // write cannot reopen the old path with a fresh binding.
+    this.checkActive();
+    await this.registry.putRoot(next, record);
+    this.records.set(root.id, next);
+    await store.clear();
+    this.fileNodes.delete(root.id);
+    this.mountPaths.delete(root.id);
+    await this.refreshIndex();
+    return next;
   }
 
   private stopQueued(rootId: string): boolean {
@@ -775,7 +855,7 @@ export class SyncEngine {
     } finally { if ('owned' in opened && opened.owned) opened.store.close(); }
   }
 
-  private async finishCleanup(intent: CleanupIntent): Promise<void> {
+  private async finishCleanup(intent: CleanupIntent, uninterrupted = false): Promise<void> {
     if (intent.reason === 'stop') return this.finishStop(intent);
     const visible = await this.visibleRoots();
     const records = await this.registry.roots();
@@ -841,7 +921,7 @@ export class SyncEngine {
       else tracked.set(id, await this.withCleanupStore(intent, root, (store) => store.nodes()));
     }
     if (tracked.size) {
-      const { results } = await this.relocateAndSweep(intent, visible, tracked);
+      const { results } = await this.relocateAndSweep(intent, visible, tracked, uninterrupted);
       const swept: RootRecord[] = [];
       for (const [id, result] of results) {
         const root = intent.roots.find((record) => record.rootId === id)!;
@@ -967,9 +1047,6 @@ export class SyncEngine {
       !intent.retained?.includes(root.rootId) && !intent.cleared.includes(root.rootId) &&
       intent.roots.some((r) => samePlacement(r, root, root.pendingPlacement?.intentId));
     const bindings = [...live.bindings.values()];
-    const located = (record: RootRecord) => bindings.some(({ own, root, identity, folderCtime }) =>
-      own && samePlacement(record, root) && identity?.currentPath() === record.path &&
-      folderCtime !== undefined && folderCtime === intent?.folderCtimes?.[record.rootId]);
     const unlocated = () => bindings.some(({ own, root, identity }) =>
       (!own || !lost(root)) && identity?.currentPath() == null);
     const moves = journals.flatMap((row) => row.moves.flatMap(({ from, to }) => [from, to]));
@@ -991,7 +1068,7 @@ export class SyncEngine {
       return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...this.arrivals.keys()])];
     };
     const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
-    return { paths: paths(), current, located, unlocated, records, journals, moves, changes };
+    return { paths: paths(), current, unlocated, records, journals, moves, changes };
   }
 
   /** The runtime index can lag provisional registrations, cleanup journals
@@ -1011,7 +1088,7 @@ export class SyncEngine {
         boundaries.push(root.path);
       }
     }
-    const allows = (path: string) => !!own &&
+    const allows = (path: string) => !!own && this.regrantCurrent(rootId) &&
       samePlacement(own, this.records.get(rootId), own.pendingPlacement?.intentId) &&
       proof.current(path) && !overlaps(boundaries, path);
     return { allows, own, changes: proof.changes };
@@ -1020,7 +1097,7 @@ export class SyncEngine {
   /** Process the original placement tree bottom-up under one lock. A move can
    * vacate a source for its parent, but can never supply a new sweep target. */
   async relocateAndSweep(intent: CleanupIntent, visible: ReadonlyMap<string, RootInfo>,
-    tracked: ReadonlyMap<string, readonly LocalNode[]>) {
+    tracked: ReadonlyMap<string, readonly LocalNode[]>, uninterrupted = false) {
     const protectedPaths = new Set<string>();
     const moved: RootRecord[] = [];
     const results = await this.queuePlacement(async () => {
@@ -1096,7 +1173,7 @@ export class SyncEngine {
         }
         const nodes = tracked.get(parent.rootId);
         if (nodes) {
-          const result = await this.sweepLostPlacementNow(saved.id, parent.rootId, nodes, protectedPaths, vacated);
+          const result = await this.sweepLostPlacementNow(saved.id, parent.rootId, nodes, protectedPaths, vacated, uninterrupted);
           sweeps.set(parent.rootId, result);
           if (result.gone) vacated.push(parent.path);
         }
@@ -1214,7 +1291,7 @@ export class SyncEngine {
   }
 
   private async sweepLostPlacementNow(id: string, rootId: string, tracked: readonly LocalNode[],
-    paths: Iterable<string>, vacated: readonly string[] = []) {
+    paths: Iterable<string>, vacated: readonly string[] = [], uninterrupted = false) {
     const saved = (await this.registry.pendingCleanups()).find((row) => row.id === id);
     const record = saved?.roots.find((root) => root.rootId === rootId);
     if (!saved || saved.reason === 'stop' || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) {
@@ -1222,14 +1299,25 @@ export class SyncEngine {
     }
     const visible = await this.visibleRoots();
     let ownerNotes: Map<string, LocalNode> | undefined;
+    let fileStates: Map<string, FileState> | undefined;
+    let pendingNoteUploads: Set<string> | undefined;
     const placeholders = new Set<string>();
-    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete') {
+    const files = tracked.some((node) => node.kind === 'file');
+    const notes = record.kind === 'folder' && tracked.some((node) => node.kind === 'note');
+    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete' || notes || record.kind === 'folder' && files) {
       if (saved.reason === 'owner-trash') ownerNotes = new Map();
       await this.withCleanupStore(saved, record, async (store) => {
-        const receipts = new Map((await store.fileStates()).map((row) => [row.nodeId, ownedPlaceholderPath(row)]));
+        if (files) {
+          fileStates = new Map((await store.fileStates()).map((row) => [row.nodeId, row]));
+        }
+        if (!ownerNotes && notes) {
+          pendingNoteUploads = new Set((await store.noteUploads()).map((row) => row.nodeId));
+        }
+        if (!ownerNotes && saved.reason !== 'remote-delete') return;
         for (const node of tracked) {
           const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
-          if (node.kind === 'file' && receipts.get(node.id) === node.path) placeholders.add(path);
+          const receipt = fileStates?.get(node.id);
+          if (node.kind === 'file' && receipt && ownedPlaceholderPath(receipt) === node.path) placeholders.add(path);
           if (ownerNotes && node.kind === 'note' && (this.runtime(rootId)?.ownerEdit(node.id) || await ownerCacheAhead(store, node))) {
             ownerNotes.set(path, node);
           }
@@ -1256,14 +1344,14 @@ export class SyncEngine {
       if (saved.cleared.includes(child.rootId) || saved.swept?.includes(child.rootId)) skipped.push(child.path);
     }
     let stillCurrent: (path: string) => boolean = () => false;
-    let located: (root: RootRecord) => boolean = () => false;
+    // A journal can resume a tracked removal, never the original walk.
+    const located = () => uninterrupted && this.livePlacements.continuous(record);
     let unlocated: () => boolean = () => true;
     const current = async (pruning = false) => {
       this.checkActive();
       const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }), this.registry.pendingAdoptions()]);
       const { journals, records: roots } = proof;
       stillCurrent = proof.current;
-      located = proof.located;
       unlocated = proof.unlocated;
       for (const path of proof.paths) blocked.add(path);
       const active = journals.find((row) => row.id === id);
@@ -1284,8 +1372,13 @@ export class SyncEngine {
         }
       }
       for (const journal of journals) {
-        for (const { from, to } of journal.moves) {
-          blocked.add(to);
+        for (const { rootId: moved, from, to } of journal.moves) {
+          // An unresolved ancestor can outlive a successful survivor move.
+          // Its journal cannot shield the survivor from its own later loss
+          // at the committed destination. Keep both ends of every other move.
+          const arrived = journal !== active && moved === rootId && to === record.path &&
+            samePlacement(record, roots.find((r) => r.rootId === rootId));
+          if (!arrived) blocked.add(to);
           if (journal !== active || !vacated.includes(from)) {
             blocked.add(from);
             // An interrupted inner move can mean the containing survivor vanished.
@@ -1306,10 +1399,11 @@ export class SyncEngine {
       if (held && !samePlacement(record, held)) return held;
       return roots.find((root) => root.rootId === rootId) ?? null;
     };
+    const prune = record.kind === 'file' || saved.reason === 'owner-trash' || located();
     const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
-      sealed, sealTop, placeholders, stillCurrent: (path) => stillCurrent(path),
+      sealed, sealTop, placeholders, fileStates, pendingNoteUploads, stillCurrent: (path) => stillCurrent(path),
       partial: {
-        located: () => located(record),
+        located,
         unlocated: () => unlocated(),
         removeFiles: async (authorize) => {
           for (const node of ownedTreeNodes([...tracked])) {
@@ -1338,7 +1432,7 @@ export class SyncEngine {
       hostError: (error) => this.recordHostError(error) });
     if (result.gone) {
       await sealTop();
-      await prunePlacementParents(this.adapter, this.registry, record.path, protectedPaths, this.pluginDeletes,
+      if (prune) await prunePlacementParents(this.adapter, this.registry, record.path, protectedPaths, this.pluginDeletes,
         async () => samePlacement(record, await current(true)), this.lifecycle.signal, (path) => stillCurrent(path));
     }
     return result;
@@ -1677,9 +1771,8 @@ export class SyncEngine {
           return revision === this.registry.placementRevision && prepared(roots, snapshots, records);
         };
         if (!await validate()) return;
-        const lossFolderCtimes = this.livePlacements.folderCtimes();
-        await this.registry.setLeavePending(rootId, true, lossFolderCtimes);
-        const pending = { ...current, state: 'leaving' as const, lossFolderCtimes };
+        await this.registry.setLeavePending(rootId, true);
+        const pending = { ...current, state: 'leaving' as const };
         this.records.set(rootId, pending);
         this.held.get(rootId)!.record = pending;
         // A companion's supplier or local work can change during the marker
@@ -1869,6 +1962,7 @@ export class SyncEngine {
     this.checkActive();
     if (result.committed) {
       held.record = { ...record, state: 'active' };
+      if (held.runtime.accessMonitor?.ready) this.livePlacements.observeGrant(held.record);
       this.records.set(record.rootId, held.record);
       await this.registry.putRoot(held.record);
       this.checkActive();
@@ -2331,7 +2425,7 @@ export class SyncEngine {
 
   private async moveRootLocallyNow(rootId: string, to: string): Promise<boolean> {
     const record = this.records.get(rootId);
-    if (record === undefined) return false;
+    if (record === undefined || this.lossPending(rootId)) return false;
     if (record.mount !== undefined && this.mountedPath(rootId) !== to) return false;
     if (pathKey(record.path) === pathKey(to)) {
       if (record.path !== to) await this.updatePlacementNow(rootId, to);
@@ -2349,6 +2443,10 @@ export class SyncEngine {
   }
 
   async updateRootFromAccount(root: RootInfo): Promise<void> {
+    if (this.lossPending(root.id)) {
+      await this.resumeRegrant(root.id);
+      return;
+    }
     if (root.parent !== null && this.records.has(root.parent.rootId)) {
       await this.mountRoot(root);
       return;
@@ -2358,7 +2456,7 @@ export class SyncEngine {
 
   private async updateRootFromAccountNow(root: RootInfo): Promise<void> {
     const record = this.records.get(root.id);
-    if (record === undefined) return;
+    if (record === undefined || this.lossPending(root.id)) return;
     await this.withPlacementChange(record.path, () => this.updateAccountPlacement(record, root));
     if (record.role !== root.role) await this.held.get(root.id)?.runtime.checkAccess('feed');
   }
@@ -2400,6 +2498,9 @@ export class SyncEngine {
       const status = this.translateStatus(rootId, held.runtime.getStatus());
       roots.set(rootId, held.placementError === undefined ? status
         : { ...status, state: 'error', lastError: held.placementError });
+    }
+    for (const id of this.unresolved) {
+      if (this.records.has(id)) roots.set(id, { ...emptySyncStatus(), state: 'error' });
     }
     const aggregate = roots.size === 0 ? { ...emptySyncStatus(), state: this.idleState }
       : aggregateStatus([...roots.values()]);
@@ -2749,7 +2850,10 @@ export class SyncEngine {
 
   private async ensureRootPlacement(held: HeldRoot, current?: () => boolean): Promise<void> {
     try {
+      if (!this.regrantCurrent(held.record.rootId)) throw new Error('Retained placement changed');
       await this.ensurePlacementParents(held.record.path, held.record.kind === 'folder', current);
+      if (!this.regrantCurrent(held.record.rootId)) throw new Error('Retained placement changed');
+      if (held.runtime.accessMonitor?.ready) this.livePlacements.observeGrant(held.record);
       delete held.placementError;
     } catch (error) {
       // Multi-root startup and resume settle each root independently.
@@ -2809,6 +2913,7 @@ export class SyncEngine {
       const restored = { ...current };
       delete restored.restorePending;
       this.livePlacements.restored(current);
+      if (held.runtime.accessMonitor?.ready) this.livePlacements.observeGrant(current);
       await this.updateRootRecord(restored, isCurrent);
     });
   }
@@ -2948,9 +3053,7 @@ export class SyncEngine {
       onConfirmedLoss: (reason) => {
         if (this.held.get(record.rootId) === held && !this.lifecycle.signal.aborted) {
           void this.cleanupRoot(record.rootId, reason);
-          return this.livePlacements.folderCtimes();
         }
-        return undefined;
       },
     });
     let token = runtime.bindingToken;

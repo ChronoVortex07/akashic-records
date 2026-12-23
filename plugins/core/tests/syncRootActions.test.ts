@@ -1490,6 +1490,7 @@ function setup(selected: RootRecord = record(), suppliedRegistry?: Registry, clo
     planRootBinding: vi.fn(async () => EMPTY_PLAN),
     bindRoot: vi.fn<RootActionEngine['bindRoot']>(async () => ({ committed: true, connected: true })),
     startRoot: vi.fn(async (_record: RootRecord) => undefined),
+    resumeRegrant: vi.fn(async () => null),
     leaveOnline: vi.fn(() => true),
     postLeave: vi.fn<RootActionEngine['postLeave']>(async (_, send) => {
       try { await send(); return 'left'; }

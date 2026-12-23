@@ -679,6 +679,7 @@ describe('plugin account wiring', () => {
       planRootBinding: vi.fn(),
       bindRoot: vi.fn(),
       startRoot,
+      resumeRegrant: async () => null,
       stopRoot: vi.fn(),
       leaveOnline: vi.fn(), postLeave: vi.fn(),
       prepareLeave: vi.fn(), finishLeave: vi.fn(),

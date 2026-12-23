@@ -6,7 +6,7 @@ import type { PluginDeleteReceipts } from './changeRouter';
 import { sha256Bytes } from './hash';
 import { isAlwaysLocal } from './paths';
 import type { CancelUnusedSeal, CleanupReason, Registry, RootRecord } from './registry';
-import type { LocalNode } from './store';
+import type { FileState, LocalNode } from './store';
 
 // Resolve the whole missing component, regardless of which kick or account row arrived first.
 export function lossGroup(trigger: RootRecord, reason: Exclude<CleanupReason, 'stop'>, records: readonly RootRecord[],
@@ -62,6 +62,8 @@ export interface SweepInput {
   /** Never enter a returned source. Its absence still permits removing an empty parent. */
   vacated?: readonly string[];
   tracked: readonly LocalNode[];
+  fileStates?: ReadonlyMap<string, FileState>;
+  pendingNoteUploads?: ReadonlySet<string>;
   createdFolders: Registry['createdFolders'];
   byteBudget: ByteBudget;
   receipts: PluginDeleteReceipts;
@@ -125,21 +127,33 @@ export function exactKind(adapter: VaultAdapter, path: string): Promise<RootReco
 
 /** Without the original placement, a tracked name alone proves nothing about its occupant. */
 async function matchingRevision(input: SweepInput, path: string, node: LocalNode): Promise<number | null> {
-  if (!node.syncedSha256) return null;
+  // A live editor save can update the disk hash before the server has
+  // acknowledged the edit. Its local receipt alone cannot authorize removal.
+  if (node.kind === 'note' && input.pendingNoteUploads?.has(node.id)) return null;
+  // TreeSync may have advanced to V2 while V1 is still the last verified
+  // download. Never mix sizes and digests between versions or nodes.
+  const receipt = node.kind === 'file' ? input.fileStates?.get(node.id) : undefined;
+  const synced = receipt?.status === 'synced' && receipt.versionId && receipt.sha256 ? receipt : undefined;
+  if (!node.syncedSha256 && !synced) return null;
   const { adapter } = input;
   const revision = adapter.fileRevision(path);
   const stat = await adapter.stat(path, true);
   // The tree pairs an attachment's digest with contentSize. Its disk size
   // may still describe the placeholder that preceded the download.
   const size = node.kind === 'file' ? node.contentSize : node.size;
-  if (revision === null || !stat || stat.size !== size || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
+  if (revision === null || !stat || stat.size < 0 || !Number.isSafeInteger(stat.size) ||
+    stat.size !== size && stat.size !== synced?.size ||
     adapter.fileRevision(path) !== revision) return null;
   // Never wait for a transfer while holding the placement queue.
   const release = input.byteBudget.tryRead(stat.size);
   if (!release) return null;
   try {
     const data = await adapter.readBinary(path);
-    return data.length === stat.size && await sha256Bytes(data) === node.syncedSha256 ? revision : null;
+    if (data.length !== stat.size) return null;
+    const digest = await sha256Bytes(data);
+    const matches = stat.size === size && digest === node.syncedSha256 ||
+      stat.size === synced?.size && digest === synced.sha256;
+    return matches && adapter.fileRevision(path) === revision ? revision : null;
   } finally { release(); }
 }
 
@@ -161,15 +175,18 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     return false;
   };
   // Restricted fallback and owner trash already operate on tracked items only.
-  const wholeFolder = !fallback && record.kind === 'folder' && !input.ownerTrash;
-  const detached = () => wholeFolder && input.partial?.located() === false;
+  const sharedFolder = record.kind === 'folder' && !input.ownerTrash;
+  const wholeFolder = !fallback && sharedFolder;
+  const detached = () => sharedFolder && !input.partial?.located();
   let partial = false;
   const remove = async (path: string, kind: RootRecord['kind'], revision?: number) => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (!await verify() || overlaps(protectedPaths, path)) return;
     if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
     // The unrestricted walk can lose its authority during adapter verification.
-    const allowed = () => !detached() && (kind === 'folder' || !wholeFolder || !input.partial?.unlocated());
+    const allowed = () => fallback
+      ? !detached() || kind === 'file' && revision !== undefined
+      : !detached() && (kind === 'folder' || !wholeFolder || !input.partial?.unlocated());
     if (!allowed()) return;
     const check = () => allowed() && input.stillCurrent?.(path) !== false &&
       (revision === undefined || adapter.fileRevision(path) === revision);
@@ -283,7 +300,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
       for (const node of input.tracked) {
         const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
         if (node.kind === 'folder' || node.mount || !safe(path)) continue;
-        if (!missing) await remove(path, 'file');
+        if (!missing && !detached()) await remove(path, 'file');
         else {
           const revision = await matchingRevision(input, path, node);
           if (revision !== null) await remove(path, 'file', revision);
@@ -294,7 +311,7 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
       for (const path of input.ownerTrash?.pending.keys() ?? []) {
         if (!safe(path) || await adapter.pathExists(path)) deferred = true;
       }
-      for (const path of (await input.createdFolders()).sort((a, b) => b.length - a.length)) {
+      for (const path of (detached() ? [] : await input.createdFolders()).sort((a, b) => b.length - a.length)) {
         if (record.kind === 'folder' && (!top || path === top || path.startsWith(`${top}/`)) &&
           safe(path) && await adapter.pathExists(path)) await remove(path, 'folder');
       }

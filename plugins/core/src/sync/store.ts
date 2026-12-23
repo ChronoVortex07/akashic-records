@@ -34,7 +34,7 @@ export interface Binding {
   /** Durably claimed before the one aggregate role-change notice is displayed. */
   accessNoticeClaimed?: boolean;
   accessLost?: 'removed' | 'left';
-  /** Pin possible group members before the host can list and journal the loss. */
+  /** Legacy loss metadata. Never used as placement proof. */
   lossFolderCtimes?: Record<string, number>;
   /** Claimed durably before showing the loss notice; cleanup may still need retries. */
   accessLossNotified?: boolean;

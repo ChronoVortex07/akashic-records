@@ -469,8 +469,8 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     } finally {
       release.resolve();
     }
-    await waitFor(() => c.engine.rootRecord(outerId) === null && c.engine.rootRecord(typingId) === null
-      && c.engine.rootRecord(renamingId) === null, 'C kept roots it lost with the outer folder', 30_000);
+    await waitFor(() => c.engine.status().roots.get(outerId)?.state === 'error' && c.engine.rootRecord(typingId) === null
+      && c.engine.rootRecord(renamingId) === null, 'C did not isolate the unresolved outer folder', 30_000);
     await waitFor(() => c.engine.rootRecord(sharedId)?.path === standalone
       && c.engine.rootRecord(sharedId)?.mount === undefined, 'the sub-folder was not re-placed under Shared with me');
     await waitFor(async () => await c.vault.stat(`${standalone}/${SHARED_NOTE}`) !== null
@@ -478,8 +478,12 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     await c.engine.accessSettled;
     expect(await c.vault.readText(`${standalone}/${SHARED_NOTE}`)).toBe(sharedText);
     expect(equalBytes(await c.vault.readBinary(`${standalone}/${SHARED_FILE}`), SHARED_BYTES)).toBe(true);
-    expect(await c.vault.pathExists(outerPath)).toBe(false);
-    expect(await c.registry.pendingCleanups()).toEqual([]);
+    // The second attempt resumed a journal. Only the directly granted
+    // survivor is live and the now empty outer placement stays unresolved.
+    expect(await c.vault.pathExists(outerPath)).toBe(true);
+    expect(await filesUnder(c.vault, outerPath)).toEqual([]);
+    expect(c.engine.runtime(outerId)?.canHandleChanges()).toBeFalsy();
+    expect(await c.registry.pendingCleanups()).toMatchObject([{ leadRootId: outerId }]);
   }, TEST_TIMEOUT);
 
   it("removing C from the sub-folder closes C's connections within 5 s", async () => {
@@ -504,7 +508,8 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     await waitFor(async () => await c.vault.stat(path) === null, "the sub-folder's files stayed on C's disk");
     await c.engine.accessSettled;
     await expectGone(c, standalone);
-    expect(await c.vault.pathExists('Shared with me')).toBe(false);
+    expect(await c.vault.pathExists(`Shared with me/${OWNER_NAME} · ${OUTER}`)).toBe(true);
+    expect(await filesIn(c.vault)).toEqual([]);
     expect((await deviceC.api.listRoots()).some(({ id }) => id === sharedId)).toBe(false);
     expect(messages(c.id)).toEqual([notice]);
     // The owner's devices keep the sub-folder.
@@ -757,11 +762,11 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     expect(messages(c.id)).toEqual([`You left ${LEAVE}`]);
   }, TEST_TIMEOUT);
 
-  it('offline recipient cleans up before sending on reconnect', async () => {
+  it('a restarted recipient keeps offline edits unresolved without sending them', async () => {
     await offlineLoss(OFFLINE, true);
   }, TEST_TIMEOUT);
 
-  it("Leave on one device discards another offline device's pending edit on reconnect", async () => {
+  it("Leave on one device keeps another device's offline edit local on restart", async () => {
     await offlineLoss(OTHER_DEVICE, false);
   }, TEST_TIMEOUT);
 });
@@ -816,7 +821,8 @@ async function offlineLoss(name: string, withFile: boolean) {
   } finally {
     await stopRuntime(d);
   }
-  // A fresh reader proves these survived shutdown and closes before database deletion.
+  // A fresh reader proves the pending edits survived shutdown.
+  const local = await diskUnder(d.vault, placed);
   const saved = await openLocalStore(storeName, d.idb);
   try {
     expect(await saved.noteUploads()).toMatchObject([{ nodeId: noteId }]);
@@ -830,7 +836,6 @@ async function offlineLoss(name: string, withFile: boolean) {
   await c.engine.accessSettled;
   const removed = `${OWNER_NAME} stopped sharing ${name} with you`;
   const initiating = withFile ? removed : `You left ${name}`;
-  const discarded = `${removed} · ${withFile ? 2 : 1} unsent changes discarded`;
   expect(messages(c.id)).toEqual([initiating]);
   expect(messages(d.id)).toEqual([]);
   const writes: string[] = [];
@@ -849,17 +854,18 @@ async function offlineLoss(name: string, withFile: boolean) {
     expect(listings).toBeGreaterThan(0);
     expect(writes).toEqual([]); // includes passes, tree operations, upload start, pieces and commit
     expect(restarted.docSockets).toHaveLength(0);
-    expect(restarted.engine.rootRecord(rootId)).toBeNull();
-    expect(await restarted.registry.roots()).toEqual([]);
-    expect(messages(restarted.id)).toEqual([discarded]);
-    await expectGone(restarted, placed);
-    expect(await restarted.vault.list()).toEqual([]);
+    expect(restarted.engine.status().roots.get(rootId)?.state).toBe('error');
+    expect(restarted.engine.runtime(rootId)?.canHandleChanges()).toBeFalsy();
+    expect(await restarted.registry.pendingCleanups()).toMatchObject([{ leadRootId: rootId, cleared: [] }]);
+    expect(messages(restarted.id)).toEqual([]);
+    expect(await restarted.vault.pathExists(placed)).toBe(true);
+    expect(await diskUnder(restarted.vault, placed)).toEqual(local);
     expect(await persistedText(noteId)).toBe(PENDING_TEXT);
     expect(await a.vault.readText(`${name}/${PENDING_NOTE}`)).toBe(PENDING_TEXT);
     expect((await deviceA.api.getTree(rootId)).nodes.map(({ id }) => id)).toEqual([noteId]);
   } finally { await stopRuntime(restarted); }
   expect(messages(c.id)).toEqual([initiating]);
-  expect(messages(d.id)).toEqual([discarded]);
+  expect(messages(d.id)).toEqual([]);
 }
 
 async function openEditor(runtime: Runtime, path: string) {

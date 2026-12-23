@@ -1,4 +1,4 @@
-import { containsPath } from './accessCleanup';
+import { containsPath, samePlacement } from './accessCleanup';
 import type { LocalChange, PlacementIdentity, RawVaultAdapter } from './adapter';
 import { replacementAt, type Registry, type RootRecord, type VaultPlacements } from './registry';
 
@@ -7,12 +7,33 @@ import { replacementAt, type Registry, type RootRecord, type VaultPlacements } f
  * a new object that happens to occupy the same path. */
 export class LivePlacements {
   private snapshot: VaultPlacements = { bindings: new Map(), foreignReservations: [] };
+  private readonly granted = new WeakSet<PlacementIdentity>();
   private revision = -1;
   private generation = 0;
   private saving?: Promise<void>;
   private unregister?: () => void;
 
   constructor(private readonly registry: Registry, private readonly adapter: RawVaultAdapter, private readonly signal: AbortSignal) {}
+
+  /** Indexing an address at startup is enough for routing, never for deletion.
+   * Only a successful access check can admit the live object for this grant. */
+  observeGrant(record: RootRecord): void {
+    const identity = this.atPlacement(record);
+    if (identity) this.granted.add(identity);
+  }
+
+  continuous(record: RootRecord): boolean {
+    const identity = this.atPlacement(record);
+    return !!identity && this.granted.has(identity);
+  }
+
+  private atPlacement(record: RootRecord): PlacementIdentity | undefined {
+    for (const { own, root, identity } of this.snapshot.bindings.values()) {
+      if (own && samePlacement(record, root, record.pendingPlacement?.intentId) &&
+        identity?.currentPath() === record.path) return identity;
+    }
+    return undefined;
+  }
 
   private listen(): void {
     if (this.unregister || this.signal.aborted) return;
@@ -40,7 +61,6 @@ export class LivePlacements {
       if (!binding.own || root.kind !== kind || root.path !== path || binding.identity?.currentPath() != null ||
         restored && (root.rootId !== restored.rootId || root.storeName !== restored.storeName)) continue;
       binding.identity = identity;
-      delete binding.folderCtime;
       delete binding.replacement;
       this.generation++;
       this.revision = -1;
@@ -63,20 +83,10 @@ export class LivePlacements {
       if (binding.awaitingCreation && !binding.identity &&
         root.kind === change.kind && (root.physicalPath ?? root.path) === change.path) {
         binding.identity = this.adapter.placementIdentity(change.path, change.kind);
-        delete binding.folderCtime;
         this.revision = -1;
         this.generation++;
       }
     }
-  }
-
-  /** The host does not know the loss group until its next authenticated listing. */
-  folderCtimes(): Record<string, number> {
-    const times: Record<string, number> = {};
-    for (const { own, root, identity, folderCtime } of this.snapshot.bindings.values()) {
-      if (own && folderCtime !== undefined && identity?.currentPath() === root.path) times[root.rootId] = folderCtime;
-    }
-    return times;
   }
 
   private changed(): boolean {

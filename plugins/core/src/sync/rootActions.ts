@@ -31,6 +31,7 @@ export interface RootActionEngine extends CompanionEngine {
     onProgress: (progress: BindingProgress) => void,
   ): Promise<InitialBindResult>;
   startRoot(record: RootRecord): Promise<void>;
+  resumeRegrant(rootId: string): Promise<RootRecord | null>;
   /** Mounts a nested root of a held root at its mount node (C10). */
   mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
@@ -746,13 +747,15 @@ export class RootActions {
       let record = this.engine.rootRecord(info.id) ?? this.engine.createRootRecord(info, '');
       const used = new Set<string>();
       if (!mounted(info)) {
+        const resumed = await this.engine.resumeRegrant(info.id);
+        claim.checkActive();
         const preferred = folder === null ? `Shared with me/${info.ownerName} · ${info.name}` : `${folder}/${info.name}`;
-        const path = await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
+        const path = resumed?.path ?? await selectPlacement(this.engine, preferred, preferred, info.id, () => claim.checkActive());
         claim.checkActive();
         await this.api.putPlacement(info.id, path);
         claim.checkActive();
-        record = this.engine.createRootRecord(info, path);
-        await this.engine.startRoot(record);
+        record = resumed ?? this.engine.createRootRecord(info, path);
+        if (!resumed) await this.engine.startRoot(record);
         claim.checkActive();
         used.add(pathKey(path));
       }
