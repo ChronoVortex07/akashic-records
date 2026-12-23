@@ -5,6 +5,21 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
+**Quick resume (2026-12-23) — beta.4 READY FOR OWNER CHECKPOINTS (branch `beta4` = local main `51bba96` + 18 commits,
+worktree `/srv/dev/worktrees/akashic-records/beta4`; ledger `.superpowers/sdd/2026-12-23-beta4/progress.md`, rulings B0–B6).**
+Owner re-scope L57/L58 (2026-12-22/23): ship piece 1 (no-trace access) as 0.7.0-beta.4 first, then the cut-down ledger slice
+(`managed-media` ledger `.superpowers/sdd/2026-12-17-ownership-ledger-redesign/rescope-consult.md`). beta.4 fixed: voluntary
+Stop deletes nothing; revocation cleanup — in-session = whole folder, cold path (restart/first discovery) = every tracked file
+(edited or not), untracked additions kept as Needs attention (owner B2′); Stop/cleanup fences at every activation; F1–F11;
+backend: one acceptance merge rule, explicit decisions always recorded, re-sharing only from a DIRECT manager grant (owner
+B5/B5a), pre-upgrade companion grants keep beta.3 semantics (owner B6), 0010 rebuilds decisions from the audit log and
+withdraws overlapping waiting invitations (B4). FULL GATE GREEN on `88146cc` (`scripts/check.sh` + `E2E_CPUS=0.5` e2e);
+main.js 897,572 B (guard 900,000). NEXT (each needs the owner): merge beta4 → main + push; schema-10 roll per
+docs/deployment-runbook.md "No-trace access schema-10 roll"; `scripts/release.sh --beta 0.7.0-beta.4`; device check
+(test-matrix §14; also check F5 rename-callback timing). Backlog: B2-C1 review 12 non-blocking notes, B2-C2 NB3/NB4,
+backend NB (same-role audit, runbook column checks, owner-trash cascade), piece-1 backlog (b2-triage.md). Production is
+still schema 9 (`241d65094eb8`). Codex refused several plugin reviews on its content filter → Claude Opus took them.
+
 ## NOW (2026-12-14) — read first: no-trace access (piece 1 of the 2026-12-13 brainstorm) is on local `main`
 
 - **Merged into local `main` (fast-forward, owner's choice 2026-12-14); NOT pushed, NOT deployed, no beta.** 79 commits over
