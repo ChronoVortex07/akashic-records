@@ -144,8 +144,12 @@ Per device session, passes are limited to 600/minute, tree-operation batches to 
 
 All sharing routes require one device-session guard, API-version validation, and sync enabled. Access checks
 use the vault policy; inaccessible objects and unknown ids return the same 404 `not_found` envelope.
-Owners and managers may grant `viewer`, `editor`, or `manager`, change any non-owner's role, or remove any
-non-owner. Nobody can change or remove the owner, and the owner cannot leave.
+The owner may grant `viewer`, `editor`, or `manager`, change any non-owner's role, or remove any non-owner.
+A non-owner may invite others to an item, add companions to it, or change another person's role on it only
+while holding a **direct** `manager` grant on that exact item (an accepted standalone invitation to it, or the
+lead of an accepted group); a role that comes from companion coverage never confers these rights, and such a
+request returns 404 `not_found`. Removing a non-owner needs only effective manager access. Nobody can change
+or remove the owner, and the owner cannot leave.
 
 | Route | Request | Success response |
 |---|---|---|
@@ -191,6 +195,10 @@ while an inherited role remains. With inherited access alone, removal or Leave h
 The parent grant must be managed at its source.
 
 Removal and Leave also end the recipient's unsupported direct companion memberships in the same transaction.
+Companion grants that existed before the schema-10 upgrade keep their earlier semantics: ending the note's
+membership leaves them in place until they are removed explicitly. Grants made after the upgrade follow the
+rules below. The upgrade withdraws waiting invitations whose items overlap any earlier share of the same
+recipient; those invitations can be sent again.
 For the same invitation group, `companion_coverage` connects the effective lead and companion **share ids**.
 The invitation group id alone never authorizes removal. A separately accepted share survives, as does a companion
 reachable from another active visible source. A cycle alone supplies no access. An inherited role remains effective
