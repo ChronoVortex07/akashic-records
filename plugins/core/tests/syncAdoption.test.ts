@@ -419,9 +419,13 @@ describe('split adoption', () => {
           content: null, mount: { rootId: moved.id, kind: moved.kind } };
         f.api.listRoots = async () => [...roots.values()];
         const pending = f.registry.pendingAdoptions.bind(f.registry);
-        vi.spyOn(f.registry, 'pendingAdoptions').mockImplementationOnce(async () => {
-          mounting.resolve();
-          await resume.promise;
+        // Hold every read while this mount is in flight. A status refresh can read
+        // pending adoptions first, and a one-shot hold would then miss the mount.
+        vi.spyOn(f.registry, 'pendingAdoptions').mockImplementation(async () => {
+          if (f.engine.pendingMount(moved.id)) {
+            mounting.resolve();
+            await resume.promise;
+          }
           return pending();
         });
         const publish = () => tree(f.engine).applyRemote([{ seq: 1, kind: 'root.mounted', node_id: mount.id, node: mount }]);

@@ -1934,7 +1934,13 @@ export class TreeSync {
         if (source?.reason !== 'too-large' || !journal.sha256 || source.disk?.sha256 !== journal.sha256) {
           throw new Error('Missing conflict-copy admission');
         }
-        moved = { ...source, nodeId: journal.conflictNodeId, path: journal.conflictPath };
+        // The rename can restamp the file, and adoption skips the copy while its
+        // echo is in flight. Restamp here only for the same proven bytes.
+        const target = await this.adapter.stat(journal.conflictPath, true);
+        const disk = target && target.size === source.disk?.size && target.mtime !== source.disk.mtime &&
+          await recovery.tryAdmissionHash(journal.conflictPath, target) === journal.sha256
+          ? { ...target, sha256: journal.sha256 } : source.disk;
+        moved = { ...source, nodeId: journal.conflictNodeId, path: journal.conflictPath, disk };
       } else if (!tracked) {
         const linked = await this.createLocal(journal.conflictPath, journal.kind, {
           nodeId: journal.conflictNodeId, admission: journal.admission,

@@ -8248,15 +8248,17 @@ describe('SyncEngine multi-root core', () => {
 
     fixture.vault.emit({ type: 'delete', path: 'A', kind: 'folder' });
     fixture.clock.advance(250);
-    await delay(40);
-    const stopped = fixture.engine.runtime(ROOT_A) === null;
+    // Leave and its cleanup take about 130 IndexedDB transactions. Under a CPU quota, a fixed
+    // wall-clock slice can expire during a throttle before they finish. Wait for each end state
+    // instead. A bounded wait still fails on a stuck decision or a blocked router (2 s + 2 s < 5 s).
+    const settled = (check: () => boolean) => waitFor(check, 'not settled', 2_000).then(() => true, () => false);
+    const stopped = await settled(() => fixture.engine.runtime(ROOT_A) === null);
     if (!stopped) removeCleanupEngine(fixture.engine);
 
     await fixture.vault.writeText('B/Later.md', 'later');
     fixture.vault.emit({ type: 'create', path: 'B/Later.md', kind: 'file' });
-    await delay(40);
-    const laterRouted = vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
-      rootId === ROOT_B && operations.some(({ type, name }) => type === 'create' && name === 'Later.md'));
+    const laterRouted = await settled(() => vi.mocked(fixture.api.applyOps).mock.calls.some(([rootId, operations]) =>
+      rootId === ROOT_B && operations.some(({ type, name }) => type === 'create' && name === 'Later.md')));
 
     expect(api.leave).toHaveBeenCalledWith(ROOT_A);
     expect(stopped).toBe(true);

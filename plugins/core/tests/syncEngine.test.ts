@@ -2753,7 +2753,7 @@ describe('SyncEngine lifecycle', () => {
   it.each([
     'remote create', 'viewer file', 'changed file', 'first copy name taken',
     'interrupted after rename', 'unobserved rename', 'viewer replacement after failed rename',
-    'overlapping rename and download echoes',
+    'overlapping rename and download echoes', 'rename echo in flight through adoption',
   ] as const)('handles a remote create at a former too-large path during an upgrade retry (%s)', async (scenario) => {
     const server = { ...fileNodeView(), id: 'b'.repeat(32), name: 'large.bin',
       content: { seq: 1, version_id: THUMBNAIL_VERSION, sha256: await sha256('ok'), size: 2 } };
@@ -2768,7 +2768,17 @@ describe('SyncEngine lifecycle', () => {
     const failed = scenario === 'viewer replacement after failed rename';
     const unobserved = scenario === 'unobserved rename';
     const release = deferred<void>();
-    if (scenario === 'overlapping rename and download echoes') {
+    // A rename echo still in flight makes attachment adoption skip the copy, which
+    // otherwise restamps its receipt. Hold the echo until adoption has run (CI order).
+    const echoHeld = scenario === 'rename echo in flight through adoption';
+    const adopted = deferred<void>();
+    if (echoHeld) {
+      const adopt = TreeSync.prototype.adoptUntrackedFiles;
+      vi.spyOn(TreeSync.prototype, 'adoptUntrackedFiles').mockImplementation(async function (this: TreeSync, ...args) {
+        try { return await adopt.apply(this, args); } finally { adopted.resolve(); }
+      });
+    }
+    if (scenario === 'overlapping rename and download echoes' || echoHeld) {
       const rename = f.vault.rename.bind(f.vault);
       vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (from, to) => {
         await rename(from, to);
@@ -2797,7 +2807,8 @@ describe('SyncEngine lifecycle', () => {
     const relist = vi.spyOn(f.api, 'getTree');
     vi.spyOn(f.store, 'setBinding').mockImplementation(async (next) => {
       if (next?.accessReset && relist.mock.calls.length) {
-        release.resolve();
+        if (echoHeld) void adopted.promise.then(() => release.resolve());
+        else release.resolve();
         expect(f.engine.isReadOnly(path)).toBe(true);
         expect(f.vault.binary(path)).toEqual(shared);
         expect(f.vault.binary(copy)).toEqual(discard ? null : original);
@@ -3292,6 +3303,8 @@ describe('SyncEngine lifecycle', () => {
     f.api.capabilities = f.capabilities;
     await f.start(binding(f.server));
     await waitForAsync(async () => (await f.store.unsyncable()).some((row) => row.reason === 'preserved-local'), 'crash artifact was not recovered');
+    // Recovery writes the preserved row before it recreates the placeholder. Snapshot only the settled vault.
+    await waitForAsync(async () => (await f.store.fileStates()).some((row) => row.status === 'placeholder'), 'placeholder was not recreated');
     const before = await f.vault.list();
     await f.engine.clearBinding();
     expect(await f.vault.list()).toEqual(before);
