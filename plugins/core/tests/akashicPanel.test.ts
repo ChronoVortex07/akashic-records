@@ -516,10 +516,13 @@ describe('Akashic panel', () => {
     },
   );
 
-  it('keeps People read-only for a manager who holds the file only through its note', async () => {
+  // A companion grant made before the upgrade does not follow its note (owner
+  // ruling B6), so an effective manager must still be able to remove it.
+  it('lets a manager who holds a file only through its note remove people but not invite or change roles', async () => {
     const state = new TestUiState();
     signedIn(state);
-    state.roots = [{ ...root(), kind: 'file', path: 'Photo.png', role: 'manager', leadRootId: ROOT_B }];
+    const direct: RootView = { ...root(), kind: 'file', path: 'Photo.png', role: 'manager' };
+    state.roots = [{ ...direct, leadRootId: ROOT_B }];
     state.pathRoots.set('Photo.png', ROOT_A);
     state.people.set(ROOT_A, [
       { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
@@ -528,8 +531,26 @@ describe('Akashic panel', () => {
     vi.mocked(host.activeFilePath).mockReturnValue('Photo.png');
     await panel.onOpen();
     await flush();
-    expect(personRow(rootEl, 'Sam').tagName).toBe('div');
     expect(withClass(rootEl, 'akashic-panel-share')).toEqual([]);
+    personRow(rootEl, 'Sam').click();
+    expect((Menu as unknown as StubMenuStatic).shown?.items.map(({ title }) => title)).toEqual(['Remove access']);
+    menuItem('Remove access').click();
+    await flush();
+    expect(host.removePerson).toHaveBeenCalledExactlyOnceWith(ROOT_A, USER_SAM, state.generation);
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual(['Removed Sam.']);
+
+    // A role item opened while the file was held directly is refused once its note covers it.
+    state.roots = [direct];
+    state.emit({ type: 'state' });
+    await flush();
+    personRow(rootEl, 'Sam').click();
+    const viewer = menuItem('Viewer');
+    state.roots = [{ ...direct, leadRootId: ROOT_B }];
+    state.emit({ type: 'state' });
+    await flush();
+    viewer.click();
+    await flush();
+    expect(host.changePersonRole).not.toHaveBeenCalled();
   });
 
   it('choosing a role calls the host and reloads people', async () => {

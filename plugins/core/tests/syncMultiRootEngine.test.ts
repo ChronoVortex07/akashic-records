@@ -1216,6 +1216,75 @@ describe('SyncEngine multi-root core', () => {
       expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
     });
 
+  // B2-C2 concern 1: with no rebase, an unrelated event in the batch cleared the
+  // subtree receipt and an editor's mount deletion deleted the child root's note.
+  it.each(['before', 'after', 'between'])(
+    'keeps a mount deletion on the mount beside an unrelated event in its batch (%s)', async (mode) => {
+      const f = await placedNestedFixture('', 'editor');
+      refuseParentDeletes(f);
+      if (mode === 'between') {
+        f.nodes.get(ROOT_B)!.push(nodeView(NOTE_CLEAN, 'Other.md', 'note', await hash('charlie')));
+        const store = await openLocalStore('store-b', f.idb);
+        await store.mutate({ putNodes: [localNode(NOTE_CLEAN, 'Other.md', 'note', await hash('charlie'), 7)] });
+        await seedSyncedNote(store, NOTE_CLEAN, 'charlie');
+        store.close();
+        await f.vault.writeText('B/Other.md', 'charlie');
+      }
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      f.engine.setRootActions(actionFixture(f, async () => null).actions);
+      await f.vault.trash('A/Shared');
+      const unrelated = () => f.vault.emit({ type: 'modify', path: 'Outside.md', kind: 'file' });
+      if (mode === 'before') unrelated();
+      emitDeletes(f.vault, ['A/Shared/Note.md']);
+      if (mode !== 'before') unrelated();
+      if (mode === 'between') emitDeletes(f.vault, ['A/Shared/Other.md']);
+      f.clock.advance(250);
+      await f.engine['changeTail'];
+      await parentSettled(f);
+      f.clock.advance(60_000);
+      await f.engine['changeTail'];
+      await parentSettled(f);
+      expect(deleteOps(f)).toEqual([{ rootId: ROOT_A, operation: expect.objectContaining({ node_id: REMOTE_FOLDER }) }]);
+      expect(vi.mocked(f.api.applyOps).mock.calls.filter(([rootId, operations]) =>
+        rootId === ROOT_B && operations.some(({ type }) => type === 'delete'))).toEqual([]);
+      expect((await f.engine.runtime(ROOT_B)!.store.queued()).filter(({ type }) => type === 'delete')).toEqual([]);
+      expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+      if (mode === 'between') expect(await f.vault.readText('A/Shared/Other.md')).toBe('charlie');
+      expect(f.engine['uncertainDeletes'].size).toBe(0);
+    });
+
+  it('claims the callbacks of a synthesized mount delete whose folder returns without an event', async () => {
+    const f = await placedNestedFixture('', 'editor');
+    refuseParentDeletes(f);
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.setRootActions(actionFixture(f, async () => null).actions);
+    await f.vault.trash('A/Shared');
+    const stat = f.vault.stat.bind(f.vault);
+    const checked = deferred<void>(), release = deferred<void>();
+    vi.spyOn(f.vault, 'stat').mockImplementation(async (...args) => {
+      const value = await stat(...args);
+      if (args[0] === 'A/Shared' && value === null) checked.resolve();
+      return value;
+    });
+    const placement = f.engine['queuePlacement'](() => release.promise);
+    try {
+      emitDeletes(f.vault, ['A/Shared/Note.md']);
+      f.clock.advance(250);
+      await checked.promise;
+      // The folder is back with no event; Note.md is still absent.
+      f.vault.addHiddenFile('A/Shared/Other.md', 'other');
+    } finally { release.resolve(); await placement; }
+    await f.engine['changeTail'];
+    await parentSettled(f);
+    f.clock.advance(60_000);
+    await f.engine['changeTail'];
+    await parentSettled(f);
+    expect(deleteOps(f).filter(({ rootId }) => rootId === ROOT_B)).toEqual([]);
+    expect(f.engine['uncertainDeletes'].size).toBe(0);
+    expect([...f.engine['arrivals'].keys()].filter(({ path }) =>
+      path === 'A/Shared' || path.startsWith('A/Shared/'))).toEqual([]);
+  });
+
   it.each(['event', 'disk only'])('rechecks a synthesized mount delete after the placement wait (%s)', async (source) => {
     const f = await nestedFixture(true, 'editor');
     await f.engine.startAll(); await f.engine.rootsSettled();

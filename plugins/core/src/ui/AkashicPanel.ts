@@ -518,7 +518,7 @@ export class AkashicPanel extends ItemView {
   private renderPeople(section: HTMLElement, activeRoot: RootView | undefined): void {
     const account = this.host.uiState.account;
     for (const person of ownersFirst(this.people)) {
-      const canManage = activeRoot !== undefined && canShare(activeRoot)
+      const canManage = activeRoot !== undefined && managesPeople(activeRoot)
         && person.role !== 'owner' && account.kind === 'signed-in'
         && person.userId !== account.userId && !person.inherited;
       const line = canManage
@@ -577,17 +577,20 @@ export class AkashicPanel extends ItemView {
     if (this.personAccessBusy) return;
     const generation = this.currentGeneration();
     const menu = new Menu();
-    for (const role of SHARE_ROLES) {
-      menu.addItem((item) => item
-        .setTitle(roleLabel(role))
-        .setChecked(person.role === role)
-        .setDisabled(this.personAccessBusy)
-        .onClick(() => {
-          void this.changePersonRole(rootId, person, role, generation);
-        }));
+    const root = this.activePeopleRoot();
+    if (root !== undefined && canShare(root)) {
+      for (const role of SHARE_ROLES) {
+        menu.addItem((item) => item
+          .setTitle(roleLabel(role))
+          .setChecked(person.role === role)
+          .setDisabled(this.personAccessBusy)
+          .onClick(() => {
+            void this.changePersonRole(rootId, person, role, generation);
+          }));
+      }
+      menu.addSeparator();
     }
     menu
-      .addSeparator()
       .addItem((item) => item
         .setTitle('Remove access')
         .setIcon('user-minus')
@@ -603,6 +606,8 @@ export class AkashicPanel extends ItemView {
     role: ShareRole,
     generation: number,
   ): Promise<void> {
+    const root = this.activePeopleRoot();
+    if (root === undefined || !canShare(root)) return;
     await this.runPersonAccessChange(
       rootId,
       generation,
@@ -962,12 +967,18 @@ export class AkashicPanel extends ItemView {
     const activeRootId = activePath === null ? null : this.host.uiState.rootIdForPath(activePath);
     return this.isCurrent(generation) && this.peopleRootId === rootId
       && activeRootId === rootId && root?.rootId === rootId
-      && canShare(root) && account.kind === 'signed-in';
+      && managesPeople(root) && account.kind === 'signed-in';
   }
 
   private requireCurrent(generation: number): void {
     if (!this.isCurrent(generation)) throw new Error('Akashic account changed');
   }
+}
+
+/** Removal only reduces access, so any effective manager may remove a person.
+ * Invites and role changes follow `canShare` (owner ruling B5). */
+function managesPeople(root: RootView): boolean {
+  return root.role === 'owner' || root.role === 'manager';
 }
 
 const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];
