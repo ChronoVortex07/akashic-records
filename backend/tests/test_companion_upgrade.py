@@ -2,6 +2,7 @@
 
 import pytest
 
+from knowledge_api.audit import AuditLog
 from knowledge_api.clock import format_utc
 from knowledge_api.db import Database
 from knowledge_api.sync.policy import NotVisible
@@ -23,16 +24,21 @@ def database(tmp_path, monkeypatch):
     return db
 
 
-def _beta3_group(supplier, decisions, pending_for, image_status):
+def _beta3_group(supplier, decisions, pending_for, image_status, accept_second=False):
     # The tagged service stored only each item's last role. Distinct sequences
     # of set_role calls after sending B can leave identical schema 9 rows.
-    roles = {LEAD: supplier, IMAGE: supplier}
+    roles = {LEAD: supplier, IMAGE: "manager" if accept_second else supplier}
     roles.update(decisions)
     rows = [
         ("a", "a", LEAD, ANA, "active", roles[LEAD], ANA_EMAIL),
         ("ai", "a", IMAGE, ANA, image_status, roles[IMAGE], ANA_EMAIL),
     ]
-    if pending_for:
+    if accept_second:
+        rows.extend([
+            ("b", "b", SECOND, ANA, "active", "manager", ANA_EMAIL),
+            ("bi", "b", IMAGE, ANA, "removed", "manager", ANA_EMAIL),
+        ])
+    elif pending_for:
         rows.extend([
             ("b", "b", SECOND, None, "waiting", "manager", pending_for),
             ("bi", "b", IMAGE, None, "waiting", "manager", pending_for),
@@ -53,19 +59,172 @@ def _insert_shares(case, rows):
         )
 
 
+def _audit_share(case, share, vault, role, action="accepted", *, old_role=None):
+    details = {"vault_id": vault, "role": role}
+    if old_role:
+        details.update(user_id=ANA, old_role=old_role)
+    with case.database.connect() as conn:
+        AuditLog(case.database, case.clock).record(
+            conn, action=f"share.{action}", actor_user_id=ANA if action in ("accepted", "left") else OWNER,
+            device_session_id=SESSION, target_type="share", target_id=share, details=details,
+        )
+
+
 @pytest.fixture
 def beta3_case(invitation_group_case):
     case = invitation_group_case
     case.roots.create_root(OWNER, SESSION, root_id=SECOND, name="B.md", kind="file")
 
-    def upgrade(supplier, decisions=(), *, pending_for=None, image_status="active"):
-        _insert_shares(case, _beta3_group(supplier, decisions, pending_for, image_status))
+    def upgrade(supplier, decisions=(), *, pending_for=None, image_status="active", accept_second=False):
+        _insert_shares(case, _beta3_group(supplier, decisions, pending_for, image_status, accept_second))
+        # Replay the tagged service's share-targeted events in commit order.
+        # All timestamps intentionally tie. No-op set_role had no event on beta.3.
+        _audit_share(case, "a", LEAD, supplier)
+        _audit_share(case, "ai", IMAGE, supplier)
+        roles = {LEAD: supplier, IMAGE: supplier}
+        if accept_second:
+            _audit_share(case, "b", SECOND, "manager")
+            _audit_share(case, "bi", IMAGE, "manager")
+            roles[IMAGE] = "manager"
+        for vault, role in decisions:
+            if roles[vault] != role:
+                _audit_share(case, "a" if vault == LEAD else "ai", vault, role,
+                             "role_changed", old_role=roles[vault])
+                roles[vault] = role
+        if image_status != "active":
+            _audit_share(case, "ai", IMAGE, roles[IMAGE], image_status)
         with case.database.connect() as conn:
             conn.execute("INSERT INTO companions VALUES (?, ?, ?)", (IMAGE, LEAD, format_utc(case.clock.now())))
         assert case.database.migrate() == 10
         return case
 
     return upgrade
+
+
+@pytest.mark.parametrize(("supplier", "decisions", "expected", "saved"), [
+    pytest.param("manager", [(LEAD, "viewer")], "viewer", None, id="only-note-demoted"),
+    pytest.param("viewer", [(LEAD, "editor"), (IMAGE, "editor")], "editor", "editor", id="both-promoted"),
+    pytest.param("viewer", [(IMAGE, "manager"), (IMAGE, "editor")], "editor", "editor", id="latest"),
+])
+def test_upgrade_uses_audited_image_decision(beta3_case, supplier, decisions, expected, saved):
+    case = beta3_case(supplier, decisions)
+    case.shares.invite(OWNER, SESSION, SECOND, ANA_EMAIL, "viewer", [IMAGE])
+    other, = case.shares.my_invitations(ANA)
+    case.shares.accept(ANA, SESSION, other.id)
+    cursor = case.feed.page(ANA, 0).cursor
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA) == {SECOND: "viewer", IMAGE: expected}
+    assert case.rows(
+        "SELECT grant_origin, independent_role FROM vault_shares WHERE vault_id = ?", (IMAGE,),
+    ) == [("companion", saved)]
+    changes = [e for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE]
+    assert [(e.kind, e.root.role, e.root.lead_root_id) for e in changes] == [("root.updated", expected, SECOND)]
+    with pytest.raises(NotVisible):
+        case.shares.invite(ANA, SESSION, IMAGE, BEN_EMAIL, "viewer")
+    case.shares.remove(OWNER, SESSION, SECOND, ANA)
+    assert IMAGE not in case.roles(ANA)
+    assert case.shares.my_invitations(BEN) == [] and IMAGE not in case.roles(BEN)
+
+
+@pytest.mark.parametrize(("removed", "remaining", "role"), [
+    pytest.param(LEAD, SECOND, "manager", id="remove-first"),
+    pytest.param(SECOND, LEAD, "viewer", id="remove-second"),
+])
+def test_upgrade_retains_accepted_collision(beta3_case, removed, remaining, role):
+    case = beta3_case("viewer", accept_second=True)
+    case.shares.remove(OWNER, SESSION, removed, ANA)
+    assert case.roles(ANA)[IMAGE] == role
+    assert next(r for r in case.roots.list_roots(ANA, 7) if r.id == IMAGE).lead_root_id == remaining
+    with pytest.raises(NotVisible):
+        case.shares.invite(ANA, SESSION, IMAGE, BEN_EMAIL, "viewer")
+    case.shares.remove(OWNER, SESSION, remaining, ANA)
+    assert IMAGE not in case.roles(ANA)
+
+
+def test_upgrade_caps_both_accepted_selections_after_demotion(beta3_case):
+    case = beta3_case("editor", [(IMAGE, "viewer")], accept_second=True)
+    assert case.rows("SELECT role FROM companion_coverage") == [("viewer",), ("viewer",)]
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA)[IMAGE] == "viewer"
+
+
+def test_upgrade_later_collision_still_supplies_its_own_offer(invitation_group_case):
+    case = invitation_group_case
+    _insert_shares(case, [
+        ("a", "a", LEAD, ANA, "active", "editor", ANA_EMAIL),
+        ("ai", "a", IMAGE, ANA, "active", "manager", ANA_EMAIL),
+        ("b", "b", ATTACHMENT, ANA, "active", "manager", ANA_EMAIL),
+        ("bi", "b", IMAGE, ANA, "removed", "manager", ANA_EMAIL),
+    ])
+    _audit_share(case, "a", LEAD, "viewer")
+    _audit_share(case, "ai", IMAGE, "viewer")
+    _audit_share(case, "ai", IMAGE, "editor", "raised", old_role="viewer")
+    _audit_share(case, "a", LEAD, "editor", "raised", old_role="viewer")
+    _audit_share(case, "b", ATTACHMENT, "manager")
+    _audit_share(case, "bi", IMAGE, "manager")
+    assert case.database.migrate() == 10
+    assert case.rows("SELECT * FROM companion_coverage ORDER BY lead_share_id") == [
+        ("a", "ai", "viewer"), ("b", "ai", "manager"),
+    ]
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert case.roles(ANA)[IMAGE] == "editor"
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert IMAGE not in case.roles(ANA)
+
+
+@pytest.mark.parametrize("evidence", ["unclassified", "pre-group", "collision"])
+def test_upgrade_standalone_acceptance_on_an_ungrouped_row(invitation_group_case, evidence):
+    case = invitation_group_case
+    _insert_shares(case, [("i", None, IMAGE, ANA, "active", "manager", ANA_EMAIL)])
+    if evidence == "pre-group":
+        _audit_share(case, "i", IMAGE, "manager")
+    elif evidence == "collision":
+        _insert_shares(case, [("d", "d", IMAGE, ANA, "removed", "manager", ANA_EMAIL)])
+        _audit_share(case, "d", IMAGE, "manager")
+    assert case.database.migrate() == 10
+    assert case.roles(ANA)[IMAGE] == "manager"
+    if evidence == "unclassified":
+        assert case.rows("SELECT grant_origin, independent_role FROM vault_shares") == [(None, None)]
+        with pytest.raises(NotVisible):
+            case.shares.invite(ANA, SESSION, IMAGE, BEN_EMAIL, "viewer")
+    else:
+        case.shares.invite(ANA, SESSION, IMAGE, BEN_EMAIL, "viewer")
+        offer, = case.shares.my_invitations(BEN)
+        assert offer.vault_id == IMAGE
+
+
+def test_upgrade_does_not_attach_an_ended_share_to_a_regrant(invitation_group_case):
+    case = invitation_group_case
+    _insert_shares(case, [
+        ("a", "a", LEAD, ANA, "active", "manager", ANA_EMAIL),
+        ("ai", "a", IMAGE, ANA, "removed", "editor", ANA_EMAIL),
+        ("b", "b", ATTACHMENT, ANA, "active", "viewer", ANA_EMAIL),
+        ("bi", "b", IMAGE, ANA, "active", "viewer", ANA_EMAIL),
+    ])
+    _audit_share(case, "a", LEAD, "manager")
+    _audit_share(case, "ai", IMAGE, "manager")
+    _audit_share(case, "ai", IMAGE, "editor", "role_changed", old_role="manager")
+    _audit_share(case, "ai", IMAGE, "editor", "removed")
+    _audit_share(case, "b", ATTACHMENT, "viewer")
+    _audit_share(case, "bi", IMAGE, "viewer")
+    assert case.database.migrate() == 10
+    assert case.rows("SELECT * FROM companion_coverage") == [("b", "bi", "viewer")]
+    assert case.rows("SELECT independent_role FROM vault_shares WHERE id = 'bi'") == [(None,)]
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert case.roles(ANA) == {LEAD: "manager"}
+
+
+def test_upgrade_needs_evidence_for_a_role_decision_and_collision(invitation_group_case):
+    case = invitation_group_case
+    _insert_shares(case, [
+        ("a", "a", LEAD, ANA, "active", "viewer", ANA_EMAIL),
+        ("ai", "a", IMAGE, ANA, "active", "manager", ANA_EMAIL),
+        ("b", "b", ATTACHMENT, ANA, "active", "manager", ANA_EMAIL),
+        ("bi", "b", IMAGE, ANA, "removed", "manager", ANA_EMAIL),
+    ])
+    assert case.database.migrate() == 10
+    assert case.rows("SELECT independent_role FROM vault_shares WHERE id = 'ai'") == [(None,)]
+    assert case.coverage() == [("a", IMAGE)]
 
 
 def _assert_manager_offer_withdrawn(case, *, image_role=None):

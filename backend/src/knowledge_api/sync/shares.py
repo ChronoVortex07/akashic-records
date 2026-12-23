@@ -63,6 +63,23 @@ def _inherited_role(conn: sqlite3.Connection, vault_id: str, user_id: str) -> Va
     return policy.vault_role(conn, user_id, row["parent_root_id"])
 
 
+def _require_reshare(conn: sqlite3.Connection, actor_id: str, root_id: str) -> sqlite3.Row:
+    """Require share permission and acceptance of this item itself, unless owned."""
+    policy.require(conn, actor_id, root_id, Permission.SHARE)
+    root = conn.execute(
+        """SELECT id, owner_id, kind FROM vaults
+           WHERE id = :root AND (owner_id = :actor OR EXISTS (
+               SELECT 1 FROM vault_shares
+               WHERE vault_id = :root AND user_id = :actor AND status = 'active'
+                 AND accepted_directly = 1
+           ))""",
+        {"actor": actor_id, "root": root_id},
+    ).fetchone()
+    if root is None:
+        raise NotVisible()
+    return root
+
+
 def _require_single_level(conn: sqlite3.Connection, lead_id: str, file_ids: Sequence[str]) -> None:
     """A file cannot be both a companion and a supplier, in either creation order."""
     # Placement alone can predate a grant. Conversely, a skipped selection
@@ -169,27 +186,13 @@ class ShareService:
         lead_root_id: str,
         root_ids: Sequence[str],
     ) -> list[sqlite3.Row]:
-        policy.require(conn, actor_id, lead_root_id, Permission.SHARE)
-        lead = conn.execute(
-            "SELECT owner_id FROM vaults WHERE id = ?",
-            (lead_root_id,),
-        ).fetchone()
-        if lead is None:  # policy.require already conceals this case
-            raise NotVisible()
+        lead = _require_reshare(conn, actor_id, lead_root_id)
         companions = []
         for root_id in dict.fromkeys(root_ids):
             if root_id == lead_root_id:
                 raise NotVisible()
-            policy.require(conn, actor_id, root_id, Permission.SHARE)
-            root = conn.execute(
-                "SELECT id, owner_id, kind FROM vaults WHERE id = ?",
-                (root_id,),
-            ).fetchone()
-            if (
-                root is None
-                or root["kind"] != "file"
-                or root["owner_id"] != lead["owner_id"]
-            ):
+            root = _require_reshare(conn, actor_id, root_id)
+            if root["kind"] != "file" or root["owner_id"] != lead["owner_id"]:
                 raise NotVisible()
             companions.append(root)
         if companions:
@@ -868,7 +871,10 @@ class ShareService:
         notifications: list[tuple[str, int]] = []
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            policy.require(conn, actor_id, vault_id, Permission.SHARE)
+            if actor_id == user_id:
+                policy.require(conn, actor_id, vault_id, Permission.SHARE)
+            else:
+                _require_reshare(conn, actor_id, vault_id)
             row = self._member(conn, vault_id, user_id)
             inherited = _inherited_role(conn, vault_id, user_id)
             if inherited is not None and policy._ROLE_RANK[granted_role] <= policy._ROLE_RANK[inherited]:
@@ -909,17 +915,16 @@ class ShareService:
             else:
                 if row["grant_origin"] == "companion" and row["independent_role"]:
                     self._settle_standalone(conn, row["id"], granted_role)
-                # Lower the existing contributions as well as their materialized
-                # maximum. A later, temporary raise must not revive the old role.
-                if policy._ROLE_RANK[granted_role] <= policy._ROLE_RANK[VaultRole(row["role"])]:
-                    self._limit_pending_coverage(conn, row["id"], granted_role)
-                    conn.execute(
-                        """UPDATE companion_coverage SET role = :role
-                           WHERE companion_share_id = :member AND (:role = 'viewer' OR role = 'manager')
-                             AND lead_share_id IN (SELECT id FROM vault_shares
-                                                   WHERE user_id = :user AND status = 'active')""",
-                        {"member": row["id"], "user": user_id, "role": granted_role},
-                    )
+                # Even a promotion can be below an older contribution whose
+                # supplier temporarily fell below its original offer.
+                self._limit_pending_coverage(conn, row["id"], granted_role)
+                conn.execute(
+                    """UPDATE companion_coverage SET role = :role
+                       WHERE companion_share_id = :member AND (:role = 'viewer' OR role = 'manager')
+                         AND lead_share_id IN (SELECT id FROM vault_shares
+                                               WHERE user_id = :user AND status = 'active')""",
+                    {"member": row["id"], "user": user_id, "role": granted_role},
+                )
                 conn.execute(
                     """UPDATE vault_shares SET role = ?, updated_at = ?, independent_role = ?
                        WHERE id = ?""",
@@ -1190,6 +1195,11 @@ class ShareService:
                     else:
                         self._apply_to_survivor(conn, merge, contribution, now)
                         self._merge_coverage(conn, member["id"], merge.active["id"])
+                    if member["id"] == lead["id"]:
+                        # A collision can leave the standalone offer on a self-edge.
+                        # Acceptance belongs to the survivor regardless of its role.
+                        survivor = merge.active if merge.active is not None else member
+                        conn.execute("UPDATE vault_shares SET accepted_directly = 1 WHERE id = ?", (survivor["id"],))
                 if merge is None or merge.active is not None:
                     conn.execute(
                         """UPDATE vault_shares SET user_id = ?, status = ?, updated_at = ?

@@ -90,7 +90,7 @@ def test_invite_rate_limit_20_per_hour(share_api, clock):
     limited = request(second.access_token)
     _error(limited, 429, "rate_limited")
     assert limited.headers["retry-after"] == "3600"
-    make_share(app.database, VAULT, FRIEND, "manager")
+    _accept_friend_invite(app, pairs[OWNER].device_session_id, VAULT)
     assert request(pairs[FRIEND].access_token).status_code == 202
     # Mint a fresh session after moving the clock (access tokens are shorter lived).
     clock.advance(3600)
@@ -140,6 +140,124 @@ def _leave_state(app):
                 "vaults", "nodes", "companions", "companion_coverage",
             )
         }
+
+
+def _accept_friend_invite(app, session, root, role="manager", files=()):
+    app.share_service.invite(OWNER, session, root, "friend@example.com", role, files)
+    offer, = [i for i in app.share_service.my_invitations(FRIEND) if i.vault_id == root]
+    app.share_service.accept(FRIEND, session, offer.id)
+
+
+@pytest.mark.parametrize("source", ["group", "grant", "active-invite", "promotion"])
+def test_companion_manager_cannot_reshare_even_with_an_explicit_role(share_api, source):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[FRIEND].access_token), "X-Akashic-Client-Revision": "7"}
+    note, image, direct = ("11" * 16, "12" * 16, "13" * 16)
+    for root, name in ((note, "A.md"), (image, "I.png"), (direct, "D.png")):
+        app.root_service.create_root(OWNER, session, root_id=root, name=name, kind="file")
+    _accept_friend_invite(app, session, direct)
+    _accept_friend_invite(app, session, note, files=[image] if source in ("group", "promotion") else [])
+    if source == "grant":
+        app.share_service.grant_companions(OWNER, session, note, [image])
+    elif source == "active-invite":
+        app.share_service.invite(OWNER, session, note, "friend@example.com", "manager", [image])
+    elif source == "promotion":
+        app.share_service.set_role(OWNER, session, image, FRIEND, "viewer")
+        app.share_service.set_role(OWNER, session, image, FRIEND, "manager")
+    make_share(app.database, image, OTHER, "viewer")
+    assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)} == {
+        note: "manager", image: "manager", direct: "manager",
+    }
+    before = _leave_state(app)
+    invite = {"email": "new@example.com", "role": "viewer"}
+    for method, path, body in [
+        ("POST", f"vaults/{image}/invitations", invite),
+        ("POST", f"vaults/{note}/invitations", {**invite, "with_roots": [direct, image]}),
+        ("POST", f"roots/{note}/companions", {"root_ids": [direct, image]}),
+        ("POST", f"roots/{image}/companions", {"root_ids": [direct]}),
+        ("PUT", f"vaults/{image}/people/{OTHER}", {"role": "manager"}),
+    ]:
+        _error(client.request(method, f"/v2/{path}", headers=headers, json=body), 404, "not_found")
+        assert _leave_state(app) == before
+
+    # The accepted lead and a standalone file still support all three operations.
+    assert client.post(f"/v2/roots/{note}/companions", headers=headers, json={"root_ids": [direct]}).status_code == 204
+    assert client.post(f"/v2/vaults/{note}/invitations", headers=headers,
+                       json={**invite, "with_roots": [direct]}).status_code == 202
+    assert client.post(f"/v2/vaults/{direct}/invitations", headers=headers,
+                       json={"email": "other@example.com", "role": "viewer"}).status_code == 202
+    offer, = app.share_service.my_invitations(OTHER)
+    app.share_service.accept(OTHER, session, offer.id)
+    assert client.put(f"/v2/vaults/{direct}/people/{OTHER}", headers=headers, json={"role": "editor"}).status_code == 200
+
+
+def test_resharing_requires_acceptance_even_after_a_raise_over_inheritance(share_api):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[FRIEND].access_token), "X-Akashic-Client-Revision": "7"}
+    image = "12" * 16
+    app.root_service.create_root(OWNER, session, root_id=image, name="I.png", kind="file")
+    with app.database.connect() as conn:
+        conn.execute("UPDATE vaults SET parent_root_id = ? WHERE id = ?", (VAULT, image))
+    _accept_friend_invite(app, session, VAULT)
+    body = {"email": "other@example.com", "role": "editor"}
+    _error(client.post(f"/v2/vaults/{image}/invitations", headers=headers, json=body), 404, "not_found")
+    app.share_service.set_role(OWNER, session, VAULT, FRIEND, "viewer")
+    app.share_service.set_role(OWNER, session, image, FRIEND, "manager")
+    _error(client.post(f"/v2/vaults/{image}/invitations", headers=headers, json=body), 404, "not_found")
+
+
+def test_direct_acceptance_follows_the_survivor_but_not_a_regrant(share_api):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[FRIEND].access_token), "X-Akashic-Client-Revision": "7"}
+    image = "12" * 16
+    app.root_service.create_root(OWNER, session, root_id=image, name="I.png", kind="file")
+    app.share_service.invite(OWNER, session, image, "friend@example.com", "manager")
+    direct, = app.share_service.my_invitations(FRIEND)
+    _accept_friend_invite(app, session, VAULT)
+    app.share_service.grant_companions(OWNER, session, VAULT, [image])
+    path = f"/v2/vaults/{image}/invitations"
+    body = {"email": "other@example.com", "role": "viewer"}
+    _error(client.post(path, headers=headers, json=body), 404, "not_found")
+    app.share_service.accept(FRIEND, session, direct.id)
+    assert client.post(path, headers=headers, json=body).status_code == 202
+    app.share_service.remove(OWNER, session, image, FRIEND)
+    app.share_service.grant_companions(OWNER, session, VAULT, [image])
+    _error(client.post(path, headers=headers, json={**body, "email": "new@example.com"}), 404, "not_found")
+
+
+def test_explicit_editor_promotion_caps_stale_manager_coverage(share_api):
+    app, client, _, pairs = share_api
+    session = pairs[OWNER].device_session_id
+    headers = {**_auth(pairs[FRIEND].access_token), "X-Akashic-Client-Revision": "7"}
+    a, b, c, image = (f"{n:02x}" * 16 for n in range(17, 21))
+    for root, name in ((a, "A.md"), (b, "B.md"), (c, "C.md"), (image, "I.png")):
+        app.root_service.create_root(OWNER, session, root_id=root, name=name, kind="file")
+
+    def assert_image(role):
+        assert {r.id: r.role for r in app.root_service.list_roots(FRIEND, 7)}[image] == role
+        response = client.post(f"/v2/vaults/{image}/invitations", headers=headers,
+                               json={"email": "other@example.com", "role": "viewer"})
+        _error(response, 404, "not_found")
+        assert app.share_service.my_invitations(OTHER) == []
+
+    _accept_friend_invite(app, session, a, "manager", [image])
+    _accept_friend_invite(app, session, b, "viewer", [image])
+    app.share_service.set_role(OWNER, session, a, FRIEND, "viewer")
+    app.share_service.remove(OWNER, session, b, FRIEND)
+    assert_image("viewer")
+    app.share_service.set_role(OWNER, session, a, FRIEND, "manager")
+    app.share_service.set_role(OWNER, session, image, FRIEND, "editor")
+    assert_image("editor")
+    _accept_friend_invite(app, session, c, "manager", [image])
+    assert_image("manager")
+    app.share_service.remove(OWNER, session, c, FRIEND)
+    assert_image("editor")
+    app.share_service.remove(OWNER, session, a, FRIEND)
+    assert not app.root_service.list_roots(FRIEND, 7)
+    assert not app.root_service.list_roots(OTHER, 7)
 
 
 @pytest.mark.parametrize("route", ["companions", "invitations"])

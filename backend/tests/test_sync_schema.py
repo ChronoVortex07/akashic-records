@@ -15,6 +15,7 @@ SYNC_COLUMNS = {
     "vault_shares": [
         "id", "vault_id", "user_id", "email", "role", "status", "invited_by",
         "created_at", "updated_at", "expires_at", "group_id", "grant_origin", "independent_role",
+        "accepted_directly",
     ],
     "vaults": [
         "id",
@@ -910,7 +911,10 @@ def test_migration_0010_from_schema_9(tmp_path: Path) -> None:
         }
         assert dict(conn.execute(
             "SELECT id, independent_role FROM vault_shares WHERE id IN ('direct', 'legacy', 'accepted-image')"
-        )) == {"direct": "viewer", "legacy": "viewer", "accepted-image": None}
+        )) == {"direct": "viewer", "legacy": None, "accepted-image": None}
+        assert {r[0] for r in conn.execute("SELECT id FROM vault_shares WHERE accepted_directly")} == {
+            accepted_lead, "direct",
+        }
         # Ben already holds attachment under "other-user". Ana has image
         # and a removed attachment. Only these waiting offers may change.
         withdrawn = {waiting_lead, "waiting-file", "other-email", "mixed"}

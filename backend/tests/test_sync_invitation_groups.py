@@ -1363,7 +1363,9 @@ def test_same_role_promotion_survives_temporary_editor_loss(invitation_group_cas
 @pytest.mark.parametrize("decision", ["viewer", "editor"])
 def test_same_role_manager_decision_records_both_limits(invitation_group_case, decision):
     case = invitation_group_case
-    make_share(case.database, IMAGE, OTHER_OWNER, "manager")
+    case.shares.invite(OWNER, SESSION, IMAGE, "other-owner@example.com", "manager")
+    direct, = case.shares.my_invitations(OTHER_OWNER)
+    case.shares.accept(OTHER_OWNER, SESSION, direct.id)
     older = _pending_image_offer(case, "group-member", initial=decision)
     cursor = case.feed.page(ANA, 0).cursor
     case.shares.set_role(OTHER_OWNER, SESSION, IMAGE, ANA, decision)

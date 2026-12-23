@@ -201,7 +201,8 @@ def test_reinvite_after_decline_creates_a_new_waiting_invitation(sharing, databa
 
 
 def test_manager_can_grant_manager_and_remove_other_managers(sharing, database):
-    make_share(database, VAULT, FRIEND, "manager")
+    invite(sharing, role="manager")
+    sharing.accept(FRIEND, SESSION, waiting_id(database))
     sharing.invite(FRIEND, SESSION, VAULT, "other@example.com", "manager")
     sharing.accept(OTHER, SESSION, waiting_id(database))
     assert sharing.set_role(FRIEND, SESSION, VAULT, OTHER, "editor").role == "editor"

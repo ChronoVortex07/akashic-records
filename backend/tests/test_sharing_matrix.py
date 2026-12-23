@@ -286,6 +286,7 @@ def test_grant_companions_requires_share_on_lead_and_file_root(
     inherited: bool,
 ):
     case = sharing_case
+    shares = ShareService(case.db, case.audit, case.clock)
     companion = "44" * 16
     roots = RootService(case.db, case.clock)
     roots.create_root(
@@ -313,11 +314,12 @@ def test_grant_companions_requires_share_on_lead_and_file_root(
         if role != "owner":
             make_share(case.db, parent, GRANTEE, role)
     elif role != "owner":
-        make_share(case.db, VAULT, GRANTEE, role)
-        make_share(case.db, companion, GRANTEE, role)
+        for root in (VAULT, companion):
+            shares.invite(OWNER, OWNER_SESSION, root, f"{GRANTEE}@example.com", role)
+            invite, = shares.my_invitations(GRANTEE)
+            shares.accept(GRANTEE, GRANTEE_SESSION, invite.id)
 
-    shares = ShareService(case.db, case.audit, case.clock)
-    if role in {"owner", "manager"}:
+    if role == "owner" or (role == "manager" and not inherited):
         shares.grant_companions(
             actor,
             GRANTEE_SESSION if actor == GRANTEE else OWNER_SESSION,

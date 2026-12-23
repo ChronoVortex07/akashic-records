@@ -652,7 +652,12 @@ owner-gated step in section C.
       for schema in ("old", "main"):
           require(db.execute(f"SELECT max(version) FROM {schema}.schema_version").fetchone() == (9,),
                   schema + " schema 9")
+      def now():
+          return db.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").fetchone()[0]
+
+      start = now()
       require(Database(path).migrate() == 10, "schema 10")
+      finish = now()
       require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity")
       require(not db.execute("PRAGMA foreign_key_check").fetchall(), "zero foreign-key violations")
 
@@ -660,34 +665,89 @@ owner-gated step in section C.
           for a, b in ((before, after), (after, before)):
               require(db.execute(f"SELECT count(*) FROM ({a} EXCEPT {b})").fetchone() == (0,), label)
 
-      for table in ("vaults", "vault_shares", "companions", "vault_feed_state", "account_feed_state",
+      for table in ("vaults", "companions", "audit_events", "vault_feed_state", "account_feed_state",
                     "feed_events", "account_feed_events", "sqlite_sequence"):
           cols = ",".join('"' + r[1].replace('"', '""') + '"'
                           for r in db.execute(f"PRAGMA old.table_info({table})"))
           same(table, f"SELECT {cols} FROM old.{table}", f"SELECT {cols} FROM main.{table}")
 
-      expected = """SELECT l.id, m.id FROM old.vault_shares l
+      # Compute whole invitations from the backup, including pre-group standalone offers.
+      def shares(schema):
+          rows = db.execute(f"SELECT * FROM {schema}.vault_shares")
+          cols = [c[0] for c in rows.description]
+          return {row[0]: dict(zip(cols, row)) for row in rows}
+
+      old, new = shares("old"), shares("main")
+      require(old.keys() == new.keys(), "all share ids")
+      emails = dict(db.execute("SELECT id, email FROM old.users"))
+      history = {(s["vault_id"], s["email"] if s["user_id"] is None else emails[s["user_id"]])
+                 for s in old.values() if s["status"] != "waiting"}
+      def group(s):
+          return s["email"], s["group_id"] if s["group_id"] is not None else s["id"]
+
+      withdrawn = {group(s) for s in old.values() if s["status"] == "waiting"
+                   and (s["vault_id"], s["email"]) in history}
+      print("withdrawn invitations", len(withdrawn))
+      for key, s in old.items():
+          expected = s.copy()
+          if s["status"] == "waiting" and group(s) in withdrawn:
+              stamp = new[key]["updated_at"]
+              if not start <= stamp <= finish:
+                  raise SystemExit("failed withdrawal timestamp")
+              expected.update(status="withdrawn", updated_at=stamp)
+          if expected != {col: new[key][col] for col in s}:
+              raise SystemExit("failed historical share comparison")
+      print("ok historical shares")
+
+      # A collision is an acceptance in the current uninterrupted membership.
+      live = {(s["vault_id"], s["user_id"]): k for k, s in old.items() if s["status"] == "active"}
+      accepted = {}
+      for action, key, actor, vault, role in db.execute("""
+              SELECT action,target_id,actor_user_id,json_extract(details_json,'$.vault_id'),
+                     json_extract(details_json,'$.role') FROM old.audit_events
+              WHERE target_type='share' AND action IN ('share.accepted','share.removed','share.left')
+              ORDER BY seq"""):
+          if key not in old:
+              continue
+          s = old[key]
+          pair = s["vault_id"], s["user_id"]
+          if action != "share.accepted":
+              accepted.pop(pair, None)
+          elif pair == (vault, actor) and role in ("viewer", "editor", "manager"):
+              accepted.setdefault(pair, set()).add(key)
+      resolved = {k: k for k, s in old.items() if s["status"] in ("active", "waiting")}
+      direct = {k for k in live.values() if old[k]["group_id"] == k}
+      for pair, survivor in live.items():
+          for key in accepted.get(pair, ()):
+              if old[key]["status"] in ("active", "removed"):
+                  resolved[key] = survivor
+                  if old[key]["group_id"] in (None, key):
+                      direct.add(survivor)
+      edges = {(resolved[l], resolved[m]) for l, m in db.execute("""
+          SELECT l.id, m.id FROM old.vault_shares l
           JOIN old.vault_shares m ON m.group_id=l.id AND m.id<>l.id AND m.vault_id<>l.vault_id
           JOIN old.vaults r ON r.id=l.vault_id
           JOIN old.vaults f ON f.id=m.vault_id AND f.owner_id=r.owner_id AND f.kind='file'
-          WHERE l.group_id=l.id AND l.status=m.status AND
-            ((l.status='active' AND l.user_id=m.user_id) OR
-             (l.status='waiting' AND l.email=m.email AND l.user_id IS NULL AND m.user_id IS NULL))"""
-      actual = "SELECT lead_share_id, companion_share_id FROM main.companion_coverage"
-      for label, query in (("expected", expected), ("actual", actual)):
-          print(label, "grouped edges", db.execute(f"SELECT count(*) FROM ({query})").fetchone()[0])
-      same("grouped edges", expected, actual)
-      same("companion origins", expected,
-           "SELECT group_id, id FROM main.vault_shares WHERE grant_origin='companion'")
-      same("independent origins", "SELECT id FROM old.vault_shares WHERE status='active' AND id=group_id",
-           "SELECT id FROM main.vault_shares WHERE grant_origin='independent'")
+          WHERE l.group_id=l.id AND ((l.status IN ('active','removed') AND m.status IN ('active','removed')
+              AND l.user_id=m.user_id) OR
+              (l.status='waiting' AND m.status='waiting' AND l.email=m.email
+               AND l.user_id IS NULL AND m.user_id IS NULL))""") if l in resolved and m in resolved}
+      require(edges == set(db.execute("SELECT lead_share_id, companion_share_id FROM main.companion_coverage")),
+              "grouped edges including accepted collisions")
+      members = {m for _, m in edges if old[m]["group_id"] not in (None, m)} - direct
+      require(members == {k for k, s in new.items() if s["grant_origin"] == "companion"}, "companion origins")
+      require(direct == {k for k, s in new.items() if s["grant_origin"] == "independent"}
+              == {k for k, s in new.items() if s["accepted_directly"]}, "direct acceptances")
       PY
       count_3r1_db /data/akashic.db > "$ARCHIVE/post-counts.txt"
       ```
 
       Compare the count files. Only the new schema version row and the new coverage table are expected.
-      All existing share columns, feed rows, sequences, watermarks and revision floors must match. Never
-      infer missing historical secondary edges from the first-lead `companions` table. Keep unknown origins null.
+      The only historical share changes allowed are `waiting` to `withdrawn` and a refreshed `updated_at`
+      for every waiting row of an invitation that overlaps this recipient's history on any included item.
+      Record the withdrawal count. Owners can send fresh invitations after rollout. All other historical
+      fields, feed rows, sequences, watermarks and revision floors must match. Keep unknown origins null.
+      Use the acceptance audit for collisions. The first-lead `companions` table cannot prove a second supplier.
    4. **Start the matched pair together.** Run `docker compose up -d knowledge-api sync-server`, then
       `docker compose ps`. Check both image ids, both health checks and schema 10 in the startup log.
       Verify uid/gid 1000:1000, `/run/akashic` mode 0770 and `kapi.sock` and `sync.sock` mode 0660.

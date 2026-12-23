@@ -407,7 +407,7 @@ def test_parent_role_controls_nested_sharing_actions(access_case, role, action):
         args = {"invite": ("new@example.com", "viewer"), "set_role": (DIRECT, "editor"), "remove": (DIRECT,)}[action]
         return getattr(case.shares, action)(actor, SESSION, NESTED, *args)
 
-    if action == "people" or role in {"owner", "manager"}:
+    if action == "people" or role == "owner" or (role == "manager" and action == "remove"):
         result = invoke()
         if action == "people":
             assert {p.user_id for p in result.people} == {OWNER, DIRECT, actor}
