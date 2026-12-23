@@ -670,17 +670,24 @@ export class SyncEngine {
         if (node) this.fileNodes.set(record.rootId, { id: node.id, path: node.path });
       }
       const snapshot = await held.runtime.freezeForCleanup();
-      return { record, binding, snapshot };
+      const tracked = record.kind === 'folder' && snapshot.entries.length &&
+        (group.reason === 'removed' || group.reason === 'left')
+        ? new Set(ownedTreeNodes(await held.store.nodes()).filter((node) => node.kind !== 'folder').map((node) => node.path))
+        : undefined;
+      return { record, binding, snapshot, tracked };
     }));
     this.checkActive();
     const files = new Set<string>();
+    const trackedFiles = new Set<string>();
     const boundAt: Record<string, number> = {};
-    for (const { record, binding, snapshot } of participants) {
+    for (const { record, binding, snapshot, tracked } of participants) {
       boundAt[record.rootId] = binding.boundAt;
       for (const entry of snapshot.entries) {
         if (entry.kind === 'folder' || entry.state === 'refused') continue;
         const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${entry.path}` : entry.path;
-        files.add(pathKey(path));
+        const key = pathKey(path);
+        files.add(key);
+        if (!tracked || tracked.has(entry.path)) trackedFiles.add(key);
       }
     }
     const leadBinding = participants.find(({ record }) => record.rootId === lead.rootId)!.binding;
@@ -693,6 +700,7 @@ export class SyncEngine {
     }
     const intent: CleanupIntent = {
       id: newId(), leadRootId: lead.rootId, roots, boundAt, reason: group.reason, count: files.size,
+      ...(trackedFiles.size !== files.size && { trackedCount: trackedFiles.size }),
       moves: [], cleared: [], noticeClaimed: !!leadBinding.accessLossNotified,
       ...(!registered && { restricted: true }),
     };
@@ -920,6 +928,7 @@ export class SyncEngine {
       if (intent.swept?.includes(id)) await this.retireCleanupRoot(intent, root);
       else tracked.set(id, await this.withCleanupStore(intent, root, (store) => store.nodes()));
     }
+    let trackedOnly = 0;
     if (tracked.size) {
       const { results } = await this.relocateAndSweep(intent, visible, tracked, uninterrupted);
       const swept: RootRecord[] = [];
@@ -928,6 +937,7 @@ export class SyncEngine {
         // A migrated vault-top binding has only tracked authority. It can finish
         // without claiming absence. A blocked placement or move must stay pending.
         if (result.gone || result.keptLocal || !root.path && !root.pendingPlacement && !result.protectedPaths.includes('')) swept.push(root);
+        else if (result.trackedOnly) trackedOnly++;
       }
       if (swept.length) {
         // Persist a veto, never a reusable proof of absence. A replacement
@@ -937,16 +947,18 @@ export class SyncEngine {
         for (const root of swept) await this.retireCleanupRoot(intent, root);
       }
     }
-    if (intent.cleared.length !== intent.roots.length) return;
+    if (intent.cleared.length + trackedOnly !== intent.roots.length) return;
     this.checkActive();
-    if (intent.reason === 'removed' || intent.reason === 'left') {
+    if (!intent.noticeClaimed && (intent.reason === 'removed' || intent.reason === 'left')) {
       const announce = await this.registry.claimCleanupNotice(intent.id) && !visible.has(lead.rootId);
       this.checkActive();
       if (announce) {
         const message = accessLossMessage(intent.reason, lead.name, lead.ownerName);
-        new Notice(message + discardSuffix(intent.count));
+        const count = trackedOnly || intent.restricted || !lead.path ? intent.trackedCount ?? intent.count : intent.count;
+        new Notice(message + discardSuffix(count));
       }
     }
+    if (trackedOnly) return;
     await this.registry.completeCleanup(intent.id);
     this.checkActive();
     if (!visible.has(lead.rootId)) this.onAccessLost();
@@ -1298,13 +1310,14 @@ export class SyncEngine {
       throw new Error('Cleanup is no longer pending');
     }
     const visible = await this.visibleRoots();
+    const revoked = saved.reason === 'removed' || saved.reason === 'left';
     let ownerNotes: Map<string, LocalNode> | undefined;
     let fileStates: Map<string, FileState> | undefined;
     let pendingNoteUploads: Set<string> | undefined;
     const placeholders = new Set<string>();
     const files = tracked.some((node) => node.kind === 'file');
     const notes = record.kind === 'folder' && tracked.some((node) => node.kind === 'note');
-    if (saved.reason === 'owner-trash' || saved.reason === 'remote-delete' || notes || record.kind === 'folder' && files) {
+    if (!revoked) {
       if (saved.reason === 'owner-trash') ownerNotes = new Map();
       await this.withCleanupStore(saved, record, async (store) => {
         if (files) {
@@ -1313,7 +1326,6 @@ export class SyncEngine {
         if (!ownerNotes && notes) {
           pendingNoteUploads = new Set((await store.noteUploads()).map((row) => row.nodeId));
         }
-        if (!ownerNotes && saved.reason !== 'remote-delete') return;
         for (const node of tracked) {
           const path = record.kind === 'file' ? record.path : record.path ? `${record.path}/${node.path}` : node.path;
           const receipt = fileStates?.get(node.id);
@@ -1400,7 +1412,8 @@ export class SyncEngine {
       return roots.find((root) => root.rootId === rootId) ?? null;
     };
     const prune = record.kind === 'file' || saved.reason === 'owner-trash' || located();
-    const result = await sweepPlacement({ record, current, tracked, protectedPaths, vacated: skipped, adapter: this.adapter,
+    const result = await sweepPlacement({ record, current, revoked, tracked: revoked ? ownedTreeNodes([...tracked]) : tracked,
+      protectedPaths, vacated: skipped, adapter: this.adapter,
       sealed, sealTop, placeholders, fileStates, pendingNoteUploads, stillCurrent: (path) => stillCurrent(path),
       partial: {
         located,

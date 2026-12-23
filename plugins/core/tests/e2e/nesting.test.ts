@@ -762,11 +762,11 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
     expect(messages(c.id)).toEqual([`You left ${LEAVE}`]);
   }, TEST_TIMEOUT);
 
-  it('a restarted recipient keeps offline edits unresolved without sending them', async () => {
+  it('a restarted recipient discards tracked offline changes without sending them and keeps untracked files', async () => {
     await offlineLoss(OFFLINE, true);
   }, TEST_TIMEOUT);
 
-  it("Leave on one device keeps another device's offline edit local on restart", async () => {
+  it("Leave on one device discards another device's tracked offline edit on restart", async () => {
     await offlineLoss(OTHER_DEVICE, false);
   }, TEST_TIMEOUT);
 });
@@ -821,12 +821,17 @@ async function offlineLoss(name: string, withFile: boolean) {
   } finally {
     await stopRuntime(d);
   }
-  // A fresh reader proves the pending edits survived shutdown.
-  const local = await diskUnder(d.vault, placed);
+  // The queued attachment already has a tree node. The new note created
+  // while the app is closed has none, and must not add to the discard notice.
+  const privatePath = `${placed}/Private.md`;
+  await d.vault.writeText(`${placed}/${PENDING_NOTE}`, OFFLINE_EDIT + PENDING_TEXT);
+  await d.vault.writeText(privatePath, 'personal');
   const saved = await openLocalStore(storeName, d.idb);
   try {
     expect(await saved.noteUploads()).toMatchObject([{ nodeId: noteId }]);
     if (withFile) expect(await saved.queued()).toMatchObject([{ type: 'create', name: PENDING_FILE }]);
+    expect((await saved.nodes()).map(({ path }) => path).sort()).toEqual(
+      (withFile ? [PENDING_NOTE, PENDING_FILE] : [PENDING_NOTE]).sort());
   } finally { saved.close(); }
 
   expect(messages(c.id)).toEqual([]);
@@ -836,6 +841,7 @@ async function offlineLoss(name: string, withFile: boolean) {
   await c.engine.accessSettled;
   const removed = `${OWNER_NAME} stopped sharing ${name} with you`;
   const initiating = withFile ? removed : `You left ${name}`;
+  const discarded = `${removed} · ${withFile ? 2 : 1} unsent changes discarded`;
   expect(messages(c.id)).toEqual([initiating]);
   expect(messages(d.id)).toEqual([]);
   const writes: string[] = [];
@@ -857,15 +863,17 @@ async function offlineLoss(name: string, withFile: boolean) {
     expect(restarted.engine.status().roots.get(rootId)?.state).toBe('error');
     expect(restarted.engine.runtime(rootId)?.canHandleChanges()).toBeFalsy();
     expect(await restarted.registry.pendingCleanups()).toMatchObject([{ leadRootId: rootId, cleared: [] }]);
-    expect(messages(restarted.id)).toEqual([]);
+    expect(messages(restarted.id)).toEqual([discarded]);
     expect(await restarted.vault.pathExists(placed)).toBe(true);
-    expect(await diskUnder(restarted.vault, placed)).toEqual(local);
+    expect(await restarted.vault.pathExists(`${placed}/${PENDING_NOTE}`)).toBe(false);
+    expect(await filesUnder(restarted.vault, placed)).toEqual([privatePath]);
+    expect(await restarted.vault.readText(privatePath)).toBe('personal');
     expect(await persistedText(noteId)).toBe(PENDING_TEXT);
     expect(await a.vault.readText(`${name}/${PENDING_NOTE}`)).toBe(PENDING_TEXT);
     expect((await deviceA.api.getTree(rootId)).nodes.map(({ id }) => id)).toEqual([noteId]);
   } finally { await stopRuntime(restarted); }
   expect(messages(c.id)).toEqual([initiating]);
-  expect(messages(d.id)).toEqual([]);
+  expect(messages(d.id)).toEqual([discarded]);
 }
 
 async function openEditor(runtime: Runtime, path: string) {

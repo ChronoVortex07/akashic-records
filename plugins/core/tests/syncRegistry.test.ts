@@ -419,12 +419,12 @@ describe('sync registry', () => {
     const a = await openRegistry(INSTALL_ID, idb, scope);
     const b = await openRegistry(INSTALL_ID, idb, scope);
     const folderCtimes = { [ROOT_ID]: 123 };
-    await a.putCleanup({ ...intent, moves: [], folderCtimes });
+    await a.putCleanup({ ...intent, moves: [], folderCtimes, trackedCount: 1 });
     const [stale] = await b.pendingCleanups();
-    const sealed = { ...intent, sealed: [ROOT_ID], folderCtimes };
+    const sealed = { ...intent, sealed: [ROOT_ID], folderCtimes, trackedCount: 1 };
     await a.putCleanup(sealed, undefined, ROOT_ID);
     await expect(b.putCleanup(sealed, undefined, ROOT_ID)).rejects.toThrow('already attempted');
-    await b.putCleanup({ ...stale!, reason: 'stop', count: 0, leadRootId: FILE_ID, noticeClaimed: true,
+    await b.putCleanup({ ...stale!, reason: 'stop', count: 0, trackedCount: 0, leadRootId: FILE_ID, noticeClaimed: true,
       folderCtimes: { [ROOT_ID]: 456 },
       roots: [{ ...root, path: 'Elsewhere', name: 'Changed', storeName: 'other-store' }], cleared: [ROOT_ID] });
     expect(await a.pendingCleanups()).toEqual([{ ...sealed, cleared: [ROOT_ID] }]);
@@ -524,6 +524,7 @@ describe('sync registry', () => {
     const move = intent.moves[0]!;
     for (const invalid of [
       { id: 'bad' }, { reason: 'trash' }, { leadRootId: '' }, { count: -1 }, { count: 0.1 },
+      { trackedCount: -1 }, { trackedCount: 0.5 }, { trackedCount: intent.count + 1 },
       { roots: [] }, { roots: [root, root] }, { roots: [{ ...root, path: 'a/../b' }] },
       { roots: [{ ...root, leadRootId: 'bad' }] }, { cleared: [FILE_ID] }, { noticeClaimed: 0 },
       { sealed: [FILE_ID] }, { retained: [ROOT_ID] }, { retained: [FILE_ID], cleared: [ROOT_ID] },

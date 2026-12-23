@@ -49,10 +49,12 @@ export interface SweepInput {
   };
   record: RootRecord;
   current: () => Promise<RootRecord | null>;
+  /** Revocation and Leave cover every owned file path in the frozen tree. */
+  revoked?: boolean;
   /** Synchronous veto for changes during adapter verification. */
   stillCurrent?: (path: string) => boolean;
-  /** With an unresolved top, use the frozen tree's one-shot removal proofs
-   * for files. Only a located placement can prune empty folders. */
+  /** Only a located placement can prune empty folders. For partial remote
+   * deletes and unlocated neighbours, keep the tree's one-shot checks. */
   partial?: {
     located(): boolean;
     unlocated(): boolean;
@@ -125,7 +127,7 @@ export function exactKind(adapter: VaultAdapter, path: string): Promise<RootReco
     path, removalSegments(path, adapter.configDir));
 }
 
-/** Without the original placement, a tracked name alone proves nothing about its occupant. */
+/** Owner trash and remote item deletion still require proof outside the original placement. */
 async function matchingRevision(input: SweepInput, path: string, node: LocalNode): Promise<number | null> {
   // A live editor save can update the disk hash before the server has
   // acknowledged the edit. Its local receipt alone cannot authorize removal.
@@ -158,7 +160,9 @@ async function matchingRevision(input: SweepInput, path: string, node: LocalNode
 }
 
 /** The caller serializes this walk with placement publication. Re-read its proof after disk waits. */
-export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean; keptLocal?: boolean; protectedPaths: string[] }> {
+export async function sweepPlacement(input: SweepInput): Promise<{
+  gone: boolean; keptLocal?: boolean; trackedOnly?: boolean; protectedPaths: string[];
+}> {
   const { adapter, protectedPaths, receipts, current } = input;
   const record = { ...input.record }, top = record.path;
   const vacated = (path: string) => input.vacated?.some((other) => containsPath(other, path));
@@ -179,14 +183,17 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   const wholeFolder = !fallback && sharedFolder;
   const detached = () => sharedFolder && !input.partial?.located();
   let partial = false;
-  const remove = async (path: string, kind: RootRecord['kind'], revision?: number) => {
+  const remove = async (path: string, kind: RootRecord['kind'], proof?: number | 'tracked') => {
     if (overlaps(protectedPaths, path) || (kind === 'folder' && !await empty(adapter, path))) return;
     if (!await verify() || overlaps(protectedPaths, path)) return;
     if (fallback && kind === 'folder' && !(await input.createdFolders()).includes(path)) return;
     // The unrestricted walk can lose its authority during adapter verification.
-    const allowed = () => fallback
-      ? !detached() || kind === 'file' && revision !== undefined
-      : !detached() && (kind === 'folder' || !wholeFolder || !input.partial?.unlocated());
+    let revision = typeof proof === 'number' ? proof : undefined;
+    const allowed = () => {
+      if (proof === 'tracked') return kind === 'file';
+      if (fallback) return !detached() || kind === 'file' && revision !== undefined;
+      return !detached() && (kind === 'folder' || !wholeFolder || !input.partial?.unlocated());
+    };
     if (!allowed()) return;
     const check = () => allowed() && input.stillCurrent?.(path) !== false &&
       (revision === undefined || adapter.fileRevision(path) === revision);
@@ -283,6 +290,29 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (!invalid) await remove(path, kind);
   };
 
+  const safe = (path: string) => path.split('/').every((part) => validateName(part) === null) &&
+    !vacated(path) && !isAlwaysLocal(path, adapter.configDir) && !overlaps(protectedPaths, path);
+  const removeTrackedPaths = async () => {
+    for (const node of input.tracked) {
+      if (node.kind === 'folder' || node.mount) continue;
+      const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
+      if (!safe(path)) {
+        if (input.revoked) deferred = true;
+        continue;
+      }
+      if (input.revoked) {
+        // Loss covers the file at this path even after an edit or an
+        // interrupted per-file attempt. A folder here must stay untouched.
+        if (await exactKind(adapter, path) === 'file') await remove(path, 'file', 'tracked');
+        if (overlaps(protectedPaths, path)) deferred = true;
+      } else if (!missing && !detached()) await remove(path, 'file');
+      else {
+        const revision = await matchingRevision(input, path, node);
+        if (revision !== null) await remove(path, 'file', revision);
+      }
+    }
+  };
+  let trackedOnly = false;
   let gone = false;
   if (input.sealed) {
     // The removal may have failed, or a different occupant may have returned.
@@ -293,25 +323,15 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
   if (fallback) {
     report();
     // Conflicting identities or outstanding moves give no authority over either location.
-    // Without a registry row require an independent content match at a tracked address.
     if (missing || samePlacement(record, initial)) {
-      const safe = (path: string) => path.split('/').every((part) => validateName(part) === null) &&
-        !vacated(path) && !isAlwaysLocal(path, adapter.configDir) && !overlaps(protectedPaths, path);
-      for (const node of input.tracked) {
-        const path = record.kind === 'file' ? top : top ? `${top}/${node.path}` : node.path;
-        if (node.kind === 'folder' || node.mount || !safe(path)) continue;
-        if (!missing && !detached()) await remove(path, 'file');
-        else {
-          const revision = await matchingRevision(input, path, node);
-          if (revision !== null) await remove(path, 'file', revision);
-        }
-      }
+      await removeTrackedPaths();
+      trackedOnly = !!input.revoked;
       // A retry may find different bytes after an interrupted owner write.
       // Skipping an unproven file must not retire the pending edit with its store.
       for (const path of input.ownerTrash?.pending.keys() ?? []) {
         if (!safe(path) || await adapter.pathExists(path)) deferred = true;
       }
-      for (const path of (detached() ? [] : await input.createdFolders()).sort((a, b) => b.length - a.length)) {
+      for (const path of (trackedOnly || detached() ? [] : await input.createdFolders()).sort((a, b) => b.length - a.length)) {
         if (record.kind === 'folder' && (!top || path === top || path.startsWith(`${top}/`)) &&
           safe(path) && await adapter.pathExists(path)) await remove(path, 'folder');
       }
@@ -321,7 +341,10 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
     if (kind && kind !== record.kind) throw new Error('Unexpected placement kind');
     if (!kind && !overlaps(protectedPaths, top) && await verify()) await input.sealTop?.();
     if (kind && await verify()) {
-      if (wholeFolder && input.partial && (detached() || input.partial.unlocated())) {
+      if (input.revoked && detached()) {
+        await removeTrackedPaths();
+        trackedOnly = true;
+      } else if (wholeFolder && input.partial && (detached() || input.partial.unlocated())) {
         partial = true;
         await input.partial.removeFiles(async (path, node) => {
           if (!path.startsWith(`${top}/`) || vacated(path) || overlaps(protectedPaths, path)) return null;
@@ -333,14 +356,19 @@ export async function sweepPlacement(input: SweepInput): Promise<{ gone: boolean
           return check() ? check : null;
         });
       }
-      if (!detached()) await walk(top, kind);
+      if (!trackedOnly && !detached()) await walk(top, kind);
     }
     gone = !invalid && await exactKind(adapter, top) === null && await verify() && !overlaps(protectedPaths, top);
   }
   if (keptLocal && !gone && !invalid && !deferred && await verify() && !overlaps(protectedPaths, top)) {
     return { gone, keptLocal, protectedPaths: [...protectedPaths] };
   }
-  // Even a tracked-only sweep must wait for a deferred owner note.
+  // A retained folder still needs attention, but the discard notice need
+  // not wait for its removal once all tracked files have been handled.
+  if (trackedOnly && !deferred) {
+    if (await verify()) return { gone, trackedOnly, protectedPaths: [...protectedPaths] };
+    deferred = true;
+  }
   return { gone, protectedPaths: deferred ? [...protectedPaths, top] : [...protectedPaths] };
 }
 

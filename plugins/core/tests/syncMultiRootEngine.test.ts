@@ -408,7 +408,7 @@ describe('SyncEngine multi-root core', () => {
     expect(f.vault.calls).toContainEqual({ method: 'trash', path: 'B/Note.md' });
   });
 
-  it.each(['removed', 'absent', 'changed'])('does not treat a replacement as the tracked file on a partial sweep (%s)', async (when) => {
+  it.each(['removed', 'absent', 'changed'])('resumes a partial loss at the tracked path even after replacement (%s)', async (when) => {
     const f = await withForeignTop('Outside');
     await f.vault.trash('Outside');
     f.vault.addHiddenFile('A/.extra', 'wait');
@@ -431,7 +431,8 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.stop();
     const next = engineFixture(f);
     await next.engine.startAll();
-    expect(await f.vault.readText('A/Note.md')).toBe('other');
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.vault.readText('A/.extra')).toBe('wait');
     expect(await f.registry.pendingCleanups()).toHaveLength(1);
   });
 
@@ -1187,7 +1188,7 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.vault.pathExists('A/Empty')).toBe(true);
     await engine.resumeCleanups();
     expect(await f.vault.readText('A/Private.md')).toBe('replacement');
-    expect(await f.vault.readText('A/Other.md')).toBe('mine!');
+    expect(await f.vault.pathExists('A/Other.md')).toBe(false);
     expect(await registry.pendingCleanups()).toHaveLength(1);
     expect(engine.runtime(ROOT_A)).toBeNull();
     expect(await liveTop(engine, ROOT_A)).toBeUndefined();
@@ -1219,16 +1220,16 @@ describe('SyncEngine multi-root core', () => {
     expect(engine.status().roots.get(ROOT_A)?.state).toBe('error');
   });
 
-  it.each(['after shutdown', 'journal retry'])('limits loss cleanup to committed bytes on first check %s', async (when) => {
+  it.each(['after shutdown', 'journal retry'])('removes edited tracked paths on first check %s', async (when) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll(); await f.engine.rootsSettled();
     if (when === 'after shutdown') {
       await f.engine.stop();
       f.visibleRoots = f.visibleRoots.slice(1);
       await f.vault.trash('A');
-      await f.vault.writeText('A/Note.md', 'alpha');
       expect(await f.registry.pendingCleanups()).toEqual([]);
     } else await interruptLoss(f);
+    await f.vault.writeText('A/Note.md', 'edited after shutdown');
     await f.vault.writeText('A/Private.md', 'personal');
     const { engine, registry } = when === 'after shutdown' ? await reopenAfterLoss(f) : f;
     if (when === 'after shutdown') await engine.accessSettled;
@@ -1240,7 +1241,7 @@ describe('SyncEngine multi-root core', () => {
     expect(engine.status().roots.get(ROOT_A)?.state).toBe('error');
   });
 
-  it.each(['journal', 'first discovery'])('keeps a saved edit with an unacknowledged note upload on cold recovery (%s)', async (when) => {
+  it.each(['journal', 'first discovery'])('deletes an offline-edited tracked note on cold recovery (%s)', async (when) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const server = await startTestServer();
     try {
@@ -1253,22 +1254,49 @@ describe('SyncEngine multi-root core', () => {
       await a.ingestDisk(NOTE_A, edit);
       expect(await a.store.noteUploads()).toMatchObject([{ nodeId: NOTE_A }]);
       expect(await a.store.nodes()).toMatchObject([{ syncedSha256: await hash(edit), size: edit.length }]);
+      const start = Notice.messages.length;
+      await f.vault.writeText('A/Private.md', 'untracked');
       if (when === 'journal') await interruptLoss(f);
       else {
         a.pauseNetwork();
-        await f.vault.writeBinary('A/Pending.bin', new Uint8Array([1, 2]));
         f.visibleRoots = f.visibleRoots.slice(1);
       }
       await f.engine.stop();
+      expect(await f.vault.readText('A/Note.md')).toBe(edit);
+      expect(Notice.messages.slice(start)).toEqual([]);
       const { engine } = await reopenAfterLoss(f);
       await engine.accessSettled;
       await engine.rootsSettled();
+      expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+      expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
       await engine.resumeCleanups();
-      expect(await f.vault.readText('A/Note.md')).toBe(edit);
-      if (when !== 'journal') expect(await f.vault.readBinary('A/Pending.bin')).toEqual(new Uint8Array([1, 2]));
+      expect(await f.vault.readText('A/Private.md')).toBe('untracked');
+      expect(Notice.messages.slice(start)).toHaveLength(1);
       expect(engine.status().roots.get(ROOT_A)?.state).toBe('error');
       expect(engine.runtime(ROOT_A)?.canHandleChanges()).toBeFalsy();
     } finally { await f.engine.stop(); await server.stop(); }
+  });
+
+  it('distinguishes a queued offline attachment from an untracked file on restart', async () => {
+    const f = await twoRootFixture({ roleA: 'editor' });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const a = f.engine.runtime(ROOT_A)!;
+    a.pauseNetwork();
+    await f.vault.writeBinary('A/Pending.bin', new Uint8Array([1, 2]));
+    await vi.waitFor(async () => expect(await a.store.queued()).toMatchObject([{ type: 'create', name: 'Pending.bin' }]));
+    expect((await a.store.nodes()).map(({ path }) => path)).toContain('Pending.bin');
+    await f.engine.stop();
+    await f.vault.writeText('A/Note.md', 'offline edit');
+    await f.vault.writeText('A/Private.md', 'personal');
+    const start = Notice.messages.length;
+    f.visibleRoots = f.visibleRoots.slice(1);
+    const { engine } = await reopenAfterLoss(f);
+    await engine.accessSettled;
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.vault.pathExists('A/Pending.bin')).toBe(false);
+    expect(await f.vault.readText('A/Private.md')).toBe('personal');
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 2 unsent changes discarded']);
+    expect(engine.status().roots.get(ROOT_A)?.state).toBe('error');
   });
 
   it('removes the whole live folder on uninterrupted in-session revocation', async () => {
@@ -1406,7 +1434,7 @@ describe('SyncEngine multi-root core', () => {
     expect(await registry.pendingCleanups()).toHaveLength(1);
   });
 
-  it.each(['original', 'same size replacement'])('checks a downloaded PDF by committed content (%s)', async (occupant) => {
+  it.each(['original', 'same size replacement'])('deletes the file at a tracked PDF path (%s)', async (occupant) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const bytes = new TextEncoder().encode('%PDF-1.4\nshared');
     const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
@@ -1429,12 +1457,11 @@ describe('SyncEngine multi-root core', () => {
     await f.vault.writeText('A/Private.md', 'replacement');
     const { engine } = await restartWithRejectedFolder(f);
     await engine.resumeCleanups();
-    if (occupant === 'original') expect(await f.vault.pathExists('A/Shared.pdf')).toBe(false);
-    else expect(await f.vault.readBinary('A/Shared.pdf')).toEqual(privateBytes);
+    expect(await f.vault.pathExists('A/Shared.pdf')).toBe(false);
     expect(await f.vault.readText('A/Private.md')).toBe('replacement');
   });
 
-  it.each(['previous', 'current', 'edited'])('checks both committed PDF receipts while V2 is pending (%s)', async (which) => {
+  it.each(['previous', 'current', 'edited'])('removes a tracked PDF while V2 is pending (%s)', async (which) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const v1 = new TextEncoder().encode('%PDF-1.4\nshared');
     const v2 = new TextEncoder().encode('%PDF-1.4\nsecond version');
@@ -1463,12 +1490,11 @@ describe('SyncEngine multi-root core', () => {
     await f.vault.writeBinary('A/Shared.pdf', which === 'edited' ? edited : which === 'previous' ? v1 : v2);
     const { engine } = await reopenAfterLoss(f);
     await engine.resumeCleanups();
-    if (which === 'edited') expect(await f.vault.readBinary('A/Shared.pdf')).toEqual(edited);
-    else expect(await f.vault.pathExists('A/Shared.pdf')).toBe(false);
+    expect(await f.vault.pathExists('A/Shared.pdf')).toBe(false);
     expect(await f.vault.pathExists('A')).toBe(true);
   });
 
-  it.each(['other node', 'placeholder', 'uncommitted'] as const)('rejects an unrelated PDF receipt (%s)', async (receipt) => {
+  it.each(['other node', 'placeholder', 'uncommitted'] as const)('requires no receipt at a tracked PDF path (%s)', async (receipt) => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const store = await openLocalStore('store-a', f.idb);
     const node = localNode(FILE_A, 'Other.pdf', 'file', null, 4);
@@ -1482,7 +1508,7 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.startAll();
     await f.engine.accessSettled;
     expect(await f.vault.pathExists('A/Note.md')).toBe(false);
-    expect(await f.vault.readText('A/Other.pdf')).toBe('mine');
+    expect(await f.vault.pathExists('A/Other.pdf')).toBe(false);
   });
 
   it('rechecks the lost folder identity inside a pending removal', async () => {
@@ -1498,8 +1524,11 @@ describe('SyncEngine multi-root core', () => {
       await remove(...args);
     });
     await expect(f.engine.stopRoot(ROOT_A, 'removed')).rejects.toThrow('Cleanup boundary changed');
-    await f.engine.resumeCleanups();
     expect(await f.vault.readText('A/Note.md')).toBe('private');
+    await f.vault.writeText('A/Private.md', 'untracked');
+    await f.engine.resumeCleanups();
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(await f.vault.readText('A/Private.md')).toBe('untracked');
   });
 
   it('finishes Stop with a second mounted child and an unlocated foreign placement', async () => {
@@ -2718,8 +2747,8 @@ describe('SyncEngine multi-root core', () => {
       expect(f.vault.calls.filter((c) => c.method === 'removePermanent' && c.path.startsWith('Shared with me'))).toEqual([]);
     });
 
-  it('revalidates an empty created folder replaced while fallback hashing is suspended', async () => {
-    const f = await cleanupFixture();
+  it('revalidates an empty created folder replaced while remote-delete fallback hashing is suspended', async () => {
+    const f = await cleanupFixture(false, 'remote-delete');
     await f.registry.deleteRoot(ROOT_A);
     const folder = 'A/Made';
     await f.engine.ensurePlacementParents(folder, true);
@@ -2742,8 +2771,8 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.createdFolders()).not.toContain(folder);
   });
 
-  it('defers large replacement hashing during an active transfer and releases the shared lease on failure', async () => {
-    const f = await cleanupFixture();
+  it('defers large remote-delete fallback hashing during a transfer and releases the shared lease on failure', async () => {
+    const f = await cleanupFixture(false, 'remote-delete');
     await f.registry.deleteRoot(ROOT_A);
     const budget = f.engine['byteBudget'];
     const end = await budget.beginTransfer();
@@ -4085,11 +4114,12 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
-  it('a missing registry record restricts cleanup to proven tracked bytes and retains the reservation', async () => {
+  it('a missing registry record restricts cleanup to tracked paths and retains the reservation', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();
     await f.engine.rootsSettled();
     await f.registry.deleteRoot(ROOT_A, { placementGone: true });
+    await f.vault.writeText('A/Note.md', 'offline edit');
     await f.vault.writeText('A/Other.md', 'private');
     f.visibleRoots = f.visibleRoots.filter(({ id }) => id !== ROOT_A);
     await f.engine.stopRoot(ROOT_A, 'removed');
@@ -4332,13 +4362,13 @@ describe('SyncEngine multi-root core', () => {
     const next = engineFixture(f);
     await next.engine.startAll();
     expect(await f.vault.readText('Shared with me/Owner · Shared/Note.md')).toBe('bravo');
-    expect(await f.vault.readText('A/Note.md')).toBe('discard me');
-    expect((await f.registry.pendingCleanups())[0]).toMatchObject({ count: 1, cleared: [], noticeClaimed: false });
-    expect(Notice.messages.slice(start)).toEqual([]);
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect((await f.registry.pendingCleanups())[0]).toMatchObject({ count: 1, cleared: [], noticeClaimed: true });
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
     expect(f.deleted).toEqual([]);
   });
 
-  it('the cleanup timer preserves edits and the frozen count after an interrupted walk', async () => {
+  it('the cleanup timer discards tracked edits and reports the frozen count after an interrupted walk', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     await f.engine.startAll();
     await f.engine.rootsSettled();
@@ -4353,8 +4383,8 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.accessSettled;
     expect(await f.registry.pendingCleanups()).toMatchObject([{ count: 1, cleared: [] }]);
     expect(await f.vault.readText('A/New.md')).toBe('after freeze');
-    expect(await f.vault.readText('A/Note.md')).toBe('discard me');
-    expect(Notice.messages.slice(start)).toEqual([]);
+    expect(await f.vault.pathExists('A/Note.md')).toBe(false);
+    expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
   });
 
   it.each(['live', 'failed append', 'disk ahead', 'clean'] as const)(
@@ -4897,13 +4927,17 @@ describe('SyncEngine multi-root core', () => {
     await f.vault.trash('A');
     await f.vault.writeText('A/Private.md', 'personal');
     await f.vault.rename('Note.md', 'A/Note.md');
+    await f.vault.writeText('A/Note.md', 'offline edit');
     f.api.listRoots = async () => visible;
+    const start = Notice.messages.length;
     const { engine, registry } = await reopenAfterLoss(f);
     await engine.accessSettled;
     await engine.resumeCleanups();
     expect(await f.vault.pathExists('A/Note.md')).toBe(false);
     expect(await f.vault.readText('A/Private.md')).toBe('personal');
     expect(await registry.pendingCleanups()).toMatchObject([{ reason: when === 'Leave' ? 'left' : 'removed', cleared: [] }]);
+    const notice = when === 'Leave' ? 'You left A' : 'Owner stopped sharing A with you';
+    expect(Notice.messages.slice(start)).toEqual([`${notice} · 1 unsent changes discarded`]);
   });
 
   it('protects an unseen replacement of a mount in the same pre-journal loss', async () => {

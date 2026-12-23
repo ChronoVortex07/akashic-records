@@ -91,6 +91,8 @@ export interface CleanupIntent {
   leadRootId: string;
   roots: RootRecord[];
   count: number;
+  /** Frozen subset for a tracked-only retry. Older journals only saved the full count. */
+  trackedCount?: number;
   /** An existing binding must still belong to the original installation on retry. */
   boundAt?: Record<string, number>;
   /** Legacy journals only. A timestamp cannot identify a folder. */
@@ -1663,6 +1665,7 @@ function cleanupRecords(value: unknown, writing = false): CleanupIntent[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || !value.every((row): row is CleanupIntent => {
     if (!isObject(row) || !isId(row.id) || !isId(row.leadRootId) || !isCursor(row.count) ||
+      row.trackedCount !== undefined && (!isCursor(row.trackedCount) || row.trackedCount > row.count) ||
       !['removed', 'left', 'stop', 'remote-delete', 'owner-trash'].includes(row.reason as string) ||
       typeof row.noticeClaimed !== 'boolean' || !Array.isArray(row.roots) || !row.roots.length ||
       !row.roots.every(isRootRecord) || !Array.isArray(row.moves) || !Array.isArray(row.cleared)) return false;

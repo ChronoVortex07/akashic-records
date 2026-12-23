@@ -117,6 +117,39 @@ describe('access cleanup', () => {
     expect(vault.calls).not.toContainEqual({ method: 'listPath', path: 'A/Group/Keep' });
   });
 
+  it('cold loss removes only files at tracked paths without reading their contents', async () => {
+    const vault = new MemoryVault({ 'A/Note.md': 'edited', 'A/Sub/Private.md': 'mine',
+      'A/WasFile/Private.md': 'mine too' }, '.obsidian', { 'A/Sub/Raw.bin': 'unindexed' });
+    const sweep = input(vault);
+    sweep.partial!.located = () => false;
+    const read = vi.spyOn(vault, 'readBinary');
+    const tracked = [note, { ...note, path: 'Sub', kind: 'folder' as const },
+      { ...note, path: 'Sub/Raw.bin', kind: 'file' as const }, { ...note, path: 'WasFile' }];
+    expect(await sweepPlacement({ ...sweep, tracked, revoked: true })).toMatchObject({ gone: false, trackedOnly: true });
+    expect(read).not.toHaveBeenCalled();
+    expect(await vault.pathExists('A/Note.md')).toBe(false);
+    expect(await vault.pathExists('A/Sub/Raw.bin')).toBe(false);
+    expect(await vault.readText('A/Sub/Private.md')).toBe('mine');
+    expect(await vault.readText('A/WasFile/Private.md')).toBe('mine too');
+    expect(vault.calls).not.toContainEqual({ method: 'listPath', path: 'A/WasFile' });
+  });
+
+  it('defers the cold loss notice when a tracked path becomes protected during verification', async () => {
+    const vault = new MemoryVault({ 'A/Note.md': 'private' });
+    const sweep = input(vault);
+    sweep.partial!.located = () => false;
+    const protectedPaths: string[] = [];
+    const remove = vault.removePermanent.bind(vault);
+    vi.spyOn(vault, 'removePermanent').mockImplementationOnce(async (...args) => {
+      protectedPaths.push('A/Note.md');
+      await remove(...args);
+    });
+    const cold = { ...sweep, revoked: true, protectedPaths };
+    await expect(sweepPlacement(cold)).rejects.toThrow('Cleanup boundary changed');
+    expect((await sweepPlacement(cold)).trackedOnly).toBeFalsy();
+    expect(await vault.readText('A/Note.md')).toBe('private');
+  });
+
   it.each(['existing', 'hidden', 'protected', 'empty', 'replaced'])('prunes only empty created parents of a file (%s)', async (mode) => {
     const group = 'Shared with me/Group', path = `${group}/Local.md`;
     const vault = new MemoryVault();
@@ -446,12 +479,12 @@ describe('host cleanup recovery', () => {
       if (point === 'intent' || point === 'file') {
         await next.resumeCleanups();
         expect(await vault.pathExists(`${placement}/image.png`)).toBe(false);
-        if (point === 'intent') expect(await vault.readText(`${placement}/Note.md`)).toBe('offline');
+        expect(await vault.pathExists(`${placement}/Note.md`)).toBe(false);
         expect(await vault.pathExists(placement)).toBe(true);
-        expect(await registry.pendingCleanups()).toMatchObject([{ count: 1, cleared: [] }]);
+        expect(await registry.pendingCleanups()).toMatchObject([{ count: 1, cleared: [], noticeClaimed: true }]);
         expect(next.status().roots.get(record.rootId)?.state).toBe('error');
         expect(complete).not.toHaveBeenCalled();
-        expect(Notice.messages.slice(start)).toEqual([]);
+        expect(Notice.messages.slice(start)).toEqual(['Alex stopped sharing Test vault with you · 1 unsent changes discarded']);
         return;
       }
       if (point === 'prune with replacement') {
