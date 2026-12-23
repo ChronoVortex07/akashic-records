@@ -63,8 +63,8 @@ def beta3_case(invitation_group_case):
 def test_upgrade_preserves_demotion_against_pending_manager(beta3_case):
     case = beta3_case("editor", "viewer", pending_manager=True)
     assert case.rows(
-        "SELECT independent_role FROM vault_shares WHERE vault_id = ? AND status = 'waiting'", (IMAGE,),
-    ) == [(None,)]
+        "SELECT role, independent_role FROM vault_shares WHERE vault_id = ? AND status = 'waiting'", (IMAGE,),
+    ) == [("manager", "viewer")]
     older, = case.shares.my_invitations(ANA)
     assert older.vault_id == SECOND
     case.shares.accept(ANA, SESSION, older.id)
@@ -79,6 +79,38 @@ def test_upgrade_preserves_demotion_against_pending_manager(beta3_case):
     assert case.rows(
         "SELECT independent_role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,),
     ) == [("viewer",)]
+
+
+def test_upgrade_survivor_ends_before_answer(beta3_case):
+    case = beta3_case("editor", "viewer", pending_manager=True)
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    pending, = case.shares.my_invitations(ANA)
+    assert pending.vault_id == SECOND
+    case.shares.leave(ANA, SESSION, LEAD)
+    assert IMAGE not in case.roles(ANA)
+
+    case.shares.accept(ANA, SESSION, pending.id)
+    assert case.roles(ANA)[SECOND] == "manager"
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    with pytest.raises(NotVisible):
+        case.shares.invite(ANA, SESSION, IMAGE, "ben@example.com", "viewer")
+    assert case.shares.my_invitations(BEN) == []
+    assert IMAGE not in case.roles(BEN)
+
+    case.shares.remove(OWNER, SESSION, SECOND, ANA)
+    assert IMAGE not in case.roles(ANA)
+    assert IMAGE not in case.roles(BEN)
+    assert case.feed.page(BEN, 0).events == []
+
+
+@pytest.mark.parametrize("decision", ["editor", None])
+def test_upgrade_pending_offer_after_supplier_removal(beta3_case, decision):
+    case = beta3_case("viewer", decision, pending_manager=True)
+    pending, = case.shares.my_invitations(ANA)
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert IMAGE not in case.roles(ANA)
+    case.shares.accept(ANA, SESSION, pending.id)
+    assert case.roles(ANA)[IMAGE] == (decision or "manager")
 
 
 def test_upgrade_preserves_promotion_after_incidental_removal(beta3_case):

@@ -53,5 +53,13 @@ FROM vault_shares AS lead
 WHERE member.grant_origin = 'companion' AND member.group_id = lead.id
   AND member.role <> lead.role;
 
+-- Schema 9 cannot order the offer and the decision. Keep the same ceiling
+-- as set_role on every pending offer, even if the active grant ends first.
+UPDATE vault_shares AS pending SET independent_role = active.independent_role
+FROM vault_shares AS active JOIN users ON users.id = active.user_id
+WHERE active.status = 'active' AND active.independent_role IS NOT NULL
+  AND pending.status = 'waiting' AND pending.email = users.email
+  AND pending.vault_id = active.vault_id;
+
 INSERT INTO companion_coverage(lead_share_id, companion_share_id, role)
 SELECT group_id, id, role FROM vault_shares WHERE grant_origin = 'companion';
