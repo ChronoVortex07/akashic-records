@@ -21,7 +21,7 @@ import { DocManager } from '../src/sync/docs';
 import { FileManager, type FileManagerDeps, type FileManagerStartState } from '../src/sync/files';
 import type { WebSocketLike } from '../src/sync/feed';
 import { sha256Bytes } from '../src/sync/hash';
-import { migrateLegacyBinding, openRegistry, type CleanupIntent, type Registry, type RootRecord } from '../src/sync/registry';
+import { ActivationBlocked, migrateLegacyBinding, openRegistry, type CleanupIntent, type Registry, type RootRecord } from '../src/sync/registry';
 import { RoleGate } from '../src/sync/roleGate';
 import { RootActionCoordinator } from '../src/sync/rootActionCoordinator';
 import { RootActions } from '../src/sync/rootActions';
@@ -3681,6 +3681,49 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.rootsSettled();
     expect(f.engine.mountedPath(ROOT_B)).toBe('A/Shared');
     expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+  });
+
+  it('a hand-over that commits before it publishes never reads as a Stop for the moving root', async () => {
+    const f = await nestedFixture(true, 'editor');
+    const engine = f.engine as unknown as { buildIndex(records: ReadonlyMap<string, RootRecord>): Promise<unknown> };
+    const build = engine.buildIndex.bind(engine);
+    const entered = deferred<void>(), release = deferred<void>(), fenced = deferred<void>();
+    let hold = true;
+    // Pause the hand-over after the registry commits B under A, before B's held record follows.
+    vi.spyOn(engine, 'buildIndex').mockImplementation(async (records) => {
+      if (hold && records.get(ROOT_B)?.path === 'A/Shared') {
+        hold = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return build(records);
+    });
+    const check = f.registry.checkActivation.bind(f.registry);
+    let staleRead: unknown;
+    vi.spyOn(f.registry, 'checkActivation').mockImplementation(async (record, activation) => {
+      const stale = !hold && record.rootId === ROOT_B && record.path === 'B';
+      try { return await check(record, activation); }
+      catch (error) { if (stale) staleRead = error; throw error; }
+      finally { if (stale) fenced.resolve(); }
+    });
+    const starting = f.engine.startAll();
+    try {
+      await entered.promise;
+      const runtime = f.engine.runtime(ROOT_B)!;
+      // B's activation fence reads the committed hand-over with its standalone record.
+      const activation = (runtime as unknown as { checkActivation(): Promise<void> }).checkActivation();
+      void activation.catch(() => undefined);
+      await fenced.promise;
+      expect(staleRead).toBeInstanceOf(ActivationBlocked);
+      release.resolve();
+      await expect(activation).resolves.toBeUndefined();
+      await starting;
+      await f.engine.rootsSettled();
+      expect(runtime.cleanupFrozen).toBe(false);
+      expect(f.engine.runtime(ROOT_B)).toBe(runtime);
+      expect(runtime.canHandleChanges()).toBe(true);
+      expect(f.engine.mountedPath(ROOT_B)).toBe('A/Shared');
+    } finally { release.resolve(); await starting.catch(() => undefined); }
   });
 
   it('a mounted account role downgrade immediately closes the write gate', async () => {

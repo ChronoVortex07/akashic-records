@@ -8,6 +8,8 @@ docker build -q -t akashic-records-node -f "$ROOT/tools/node.Dockerfile" "$ROOT/
 run() {
   local release_env=()
   [[ -v AKASHIC_RELEASE_VERSION ]] && release_env=(-e AKASHIC_RELEASE_VERSION)
+  # CI sets AKASHIC_TEST_WORKERS to cap vitest parallelism on the smaller hosted runner.
+  [[ -v AKASHIC_TEST_WORKERS ]] && release_env+=(-e AKASHIC_TEST_WORKERS)
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=1 "${release_env[@]}" ${DOCKER_EXTRA:-} \
     -v "$ROOT":/repo -w /repo akashic-records-node "$@"
 }

@@ -3026,11 +3026,21 @@ export class SyncEngine {
       // Access rechecks and reconnects can restart the producers internally.
       // Refuse this generation without waiting for its own lifecycle queue.
       checkActivation: async () => {
-        if (held.runtime.cleanupFrozen || this.held.get(record.rootId) !== held) throw new ActivationBlocked();
-        try { await this.registry.checkActivation(held.record, { since: held.since }); }
-        catch (error) {
-          if (error instanceof ActivationBlocked) held.runtime.closeForCleanup();
-          throw error;
+        for (;;) {
+          if (held.runtime.cleanupFrozen || this.held.get(record.rootId) !== held) throw new ActivationBlocked();
+          const checked = held.record;
+          try { return await this.registry.checkActivation(checked, { since: held.since }); }
+          catch (error) {
+            // A placement change commits the registry before it publishes held.record. Judge
+            // only a published record: this root's own hand-over in flight is not a Stop.
+            const publishing = this.placementChanges.get(record.rootId);
+            if (error instanceof ActivationBlocked && (publishing !== undefined || held.record !== checked)) {
+              await publishing?.catch(() => undefined);
+              continue;
+            }
+            if (error instanceof ActivationBlocked) held.runtime.closeForCleanup();
+            throw error;
+          }
         }
       },
       ensurePlacement: () => this.ensureRootPlacement(held),

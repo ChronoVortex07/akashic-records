@@ -13,3 +13,5 @@ jobs:
       # Every gate runs in containers, exactly as on the development server:
       # backend tests, plugin lint/typecheck/tests/build/packaging, live client-server e2e, compose checks.
       - run: scripts/check.sh
+        env:
+          AKASHIC_TEST_WORKERS: '2'
