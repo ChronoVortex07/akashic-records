@@ -1,5 +1,6 @@
 import { TFile, TFolder, type Menu, type MenuItem, type TAbstractFile } from 'obsidian';
 
+import { canShare } from '../sync/companions';
 import type { DownloadMode } from '../sync/registry';
 import type { ShareTarget } from '../sync/rootActions';
 import type { RootKind, RootRole } from '../sync/rootsContract';
@@ -11,6 +12,7 @@ export interface MenuRootContext {
   path: string;
   rel: string;
   role: RootRole;
+  leadRootId?: string | null;
   generation: number;
   /** The root hangs off a parent root at this path (a split-off nested root). */
   mounted?: boolean;
@@ -105,16 +107,15 @@ function addRootItems(
 ): void {
   const rootTop = context.rel === '';
   const folderMode = file instanceof TFolder || rootTop;
-  const canShare = roleRank(context.role) >= 2;
   addSeparator(menu);
-  if (canShare) {
+  if (canShare(context)) {
     const nodeId = host.shareNodeId(file, shareTarget(file, context));
     menu.addItem((item) => item
       .setTitle('Share…')
       .setIcon('share')
       .onClick(() => {
         const live = current(host, context, file.path);
-        if (!nodeId || !live || roleRank(live.role) < 2) return;
+        if (!nodeId || !live || !canShare(live)) return;
         const target = shareTarget(file, live);
         if (host.shareNodeId(file, target) === nodeId) host.share(target, live.generation);
       }));

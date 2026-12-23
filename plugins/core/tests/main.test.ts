@@ -3135,6 +3135,7 @@ describe('plugin account wiring', () => {
         await flush();
       }
       return { app, access, records, people, split, grant, open, modal, buttons, update, settle, note, files, identities, submit, ready,
+        workspaceHandlers: harness.workspaceHandlers,
         clock, unresolved, uploading, resolved, committed, transition, indexed, change, fire,
         renameNote: async (path: string) => {
           const old = note.path;
@@ -3808,6 +3809,45 @@ describe('plugin account wiring', () => {
       }
       expect(f.split.mock.calls.map((call) => call[1])).toEqual(['first', 'second']);
       expect(f.split.mock.calls[1]![2]).not.toBe(f.split.mock.calls[0]![2]);
+    });
+
+    it.each(['through its note', 'directly', 'as owner'])('offers re-sharing a file from its menu and dialog only when held %s', async (origin) => {
+      const f = await linkedFixture();
+      const file = f.files[1]!;
+      const id = '9'.repeat(32);
+      f.records.unshift({ ...f.records[0]!, rootId: id, kind: 'file', name: file.name, path: file.path, mount: undefined,
+        role: origin === 'as owner' ? 'owner' : 'manager', leadRootId: origin === 'directly' ? null : noteRoot });
+      const menu = new Menu() as unknown as FakeMenu;
+      f.workspaceHandlers.get('file-menu')!(menu, file);
+      expect(menu.items.some(({ title }) => title === 'Version history')).toBe(true);
+      expect(menu.items.some(({ title }) => title === 'Share…')).toBe(origin !== 'through its note');
+      plugin.openShareModalForRoot(id);
+      expect(f.open).toHaveBeenCalledTimes(origin === 'through its note' ? 0 : 1);
+    });
+
+    it.each(['Invite', 'Done', 'link'])('never re-shares an image held only through its note via %s', async (via) => {
+      const f = await linkedFixture();
+      const file = f.files[1]!;
+      const id = '9'.repeat(32);
+      f.records[0]!.role = 'manager';
+      f.records.unshift({ ...f.records[0]!, rootId: id, name: file.name, path: file.path, mount: undefined, leadRootId: noteRoot });
+      const managers = [{ ...owner, role: 'manager' as const }, { ...lee, role: 'owner' as const }];
+      f.access.set(noteRoot, [...managers, sam]);
+      f.access.set(id, managers);
+      const invite = vi.spyOn(SyncApi.prototype, 'invite').mockResolvedValue({} as never);
+      f.update([file.name], via === 'link');
+      await f.settle();
+      if (via === 'link') {
+        expect(f.open).not.toHaveBeenCalled();
+        return;
+      }
+      plugin.openShareModalForRoot(noteRoot);
+      await f.ready();
+      expect((f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds-file')).toBeFalsy();
+      await f.submit(via);
+      if (via === 'Invite') expect(invite).toHaveBeenCalledWith(noteRoot, 'other@example.com', 'editor', [], expect.any(Object));
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(f.split).not.toHaveBeenCalled();
     });
 
     it.each([true, false])('checks a binary root top without splitting it (committed = %s)', async (committed) => {

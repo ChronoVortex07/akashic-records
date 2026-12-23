@@ -8,7 +8,7 @@ import type { AcceptInvitationResponse, InvitationsResponse, InviteResponse, Nod
 import type { InitialBindResult } from './engine';
 import { selectPlacement } from './accountSync';
 import {
-  captureFileRevision, companionLeads, groupFolderName, matchesNode, noteBasename, shareNodeId,
+  canShare, captureFileRevision, companionLeads, groupFolderName, matchesNode, noteBasename, shareNodeId,
   type CompanionCandidate, type CompanionEngine, type CompanionNode,
 } from './companions';
 import { pathKey } from './paths';
@@ -326,7 +326,7 @@ export class RootActions {
 
   private primarySplit(target: ShareTarget, primary: SharePrimary | null, items: readonly CompanionCandidate[]): PinnedSplit {
     const root = this.requiredRoot(target.rootId);
-    if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
+    if (!canShare(root)) throw new Error('Sharing requires an owner or manager');
     if (!primary) throw new Error('Item is not synced yet');
     const { kind } = primary;
     const check = () => {
@@ -486,7 +486,7 @@ export class RootActions {
     const rootId = this.verifiedRoot(target, pin.node, pin.kind);
     if (target.rel === '' || rootId !== target.rootId) return { rootId, key };
     const root = this.requiredRoot(target.rootId);
-    if (root.role !== 'owner' && root.role !== 'manager') throw new Error('Sharing requires an owner or manager');
+    if (!canShare(root)) throw new Error('Sharing requires an owner or manager');
     let intent = this.splitIntents.get(key);
     if (intent === undefined) {
       intent = { nodeId: pin.node.nodeId, newRootId: newId(), intentId: newId() };

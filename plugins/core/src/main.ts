@@ -22,7 +22,7 @@ import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
 import {
-  captureFileRevision, embeddedCompanions, noteBasename, type CompanionSource,
+  canShare, captureFileRevision, embeddedCompanions, noteBasename, type CompanionSource,
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
@@ -778,6 +778,7 @@ export default class AkashicRecordsPlugin extends Plugin {
       path,
       rel,
       role: record.role,
+      leadRootId: record.leadRootId,
       generation,
       ...(record.mount === undefined ? {} : { mounted: true }),
     };
@@ -2013,9 +2014,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   }
 
   private canShareRoot(rootId: string): boolean {
-    const role = this.syncEngine?.rootRecord(rootId)?.role
-      ?? (this.syncBinding?.vaultId === rootId ? this.syncBinding.role ?? 'owner' : null);
-    return role === 'owner' || role === 'manager';
+    const record = this.syncEngine?.rootRecord(rootId);
+    const role = record?.role ?? (this.syncBinding?.vaultId === rootId ? this.syncBinding.role ?? 'owner' : null);
+    return !!role && canShare({ role, leadRootId: record?.leadRootId });
   }
 
   private restartInvitationPolling(): void {

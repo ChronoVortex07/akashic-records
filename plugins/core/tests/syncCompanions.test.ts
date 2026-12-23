@@ -177,6 +177,19 @@ describe('embedded companions', () => {
     ]);
   });
 
+  it('rejects a selection of a file the manager holds only through its note', async () => {
+    const fx = actions();
+    const image = { ...candidate('b.png', true), rootId: IMG, rel: '' };
+    Object.assign(fx.engine.rootRecord(IMG)!, { role: 'manager', leadRootId: LEAD });
+    const invite = { email: 'sam@example.com', role: 'editor' as const, withRoots: [] };
+    await expect(fx.actions.shareItem(image, invite)).rejects.toThrow();
+    await expect(fx.actions.shareItem({ rootId: LEAD, rel: '', name: 'Plan.md', kind: 'file' },
+      { ...invite, companions: [image] })).rejects.toThrow();
+    await expect(fx.actions.shareCompanions(LEAD, [image])).rejects.toThrow();
+    expect(fx.api.invite).not.toHaveBeenCalled();
+    expect(fx.api.grantCompanions).not.toHaveBeenCalled();
+  });
+
   it('later embeds are split and granted to the lead root through the engine', async () => {
     const fx = actions();
     const ids = await fx.actions.shareCompanions(LEAD, [

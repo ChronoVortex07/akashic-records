@@ -516,6 +516,22 @@ describe('Akashic panel', () => {
     },
   );
 
+  it('keeps People read-only for a manager who holds the file only through its note', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.roots = [{ ...root(), kind: 'file', path: 'Photo.png', role: 'manager', leadRootId: ROOT_B }];
+    state.pathRoots.set('Photo.png', ROOT_A);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.activeFilePath).mockReturnValue('Photo.png');
+    await panel.onOpen();
+    await flush();
+    expect(personRow(rootEl, 'Sam').tagName).toBe('div');
+    expect(withClass(rootEl, 'akashic-panel-share')).toEqual([]);
+  });
+
   it('choosing a role calls the host and reloads people', async () => {
     const state = new TestUiState();
     signedIn(state);
@@ -1431,6 +1447,9 @@ describe('Akashic UI state', () => {
     expect(ui.isLocalItem('Visible/Private/Note.md')).toBe(false);
     expect(localItemForPath).toHaveBeenCalledWith('Visible/Private');
     expect(localItemForPath).toHaveBeenCalledWith('Visible/Private/Note.md');
+    rootRecords[0] = { ...rootRecords[0]!, kind: 'file', role: 'manager', leadRootId: ROOT_B };
+    await ui.refresh();
+    expect(ui.roots[0]).toMatchObject({ role: 'manager', leadRootId: ROOT_B });
     ui.dispose();
   });
 

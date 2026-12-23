@@ -1,6 +1,7 @@
 import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
+import { canShare } from '../sync/companions';
 import type { Invitation, Person, ShareRole } from '../sync/contract';
 import type { InvitationActions } from '../sync/invitationActions';
 import type { ShareTarget } from '../sync/rootActions';
@@ -967,10 +968,6 @@ export class AkashicPanel extends ItemView {
   private requireCurrent(generation: number): void {
     if (!this.isCurrent(generation)) throw new Error('Akashic account changed');
   }
-}
-
-function canShare(root: RootView): boolean {
-  return root.role === 'owner' || root.role === 'manager';
 }
 
 const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];

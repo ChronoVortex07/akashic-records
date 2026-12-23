@@ -54,10 +54,16 @@ type PeopleOf = (rootId: string) => Promise<Person[]>;
 const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'svg', 'webp', 'avif']);
 const NOTE_EXTENSIONS: ReadonlySet<string> = new Set(['md', 'canvas', 'base']);
 
+/** A manager re-shares only what they hold directly. A projected covering
+ * lead means the file follows its note (owner ruling B5). */
+export function canShare(root: Pick<RootRecord, 'role' | 'leadRootId'>): boolean {
+  return root.role === 'owner' || root.role === 'manager' && !root.leadRootId;
+}
+
 export function sharingRoot(engine: CompanionEngine, path: string): RootRecord | null {
   const rootId = engine.rootForPath(path)?.rootId;
   const root = rootId === undefined ? null : engine.rootRecord(rootId);
-  return root?.state === 'active' && (root.role === 'owner' || root.role === 'manager') ? root : null;
+  return root?.state === 'active' && canShare(root) ? root : null;
 }
 
 export function companionNote(engine: CompanionEngine, path: string): CompanionNode | null {
@@ -150,7 +156,7 @@ export function noteBasename(name: string): string {
 export function companionLeads(engine: CompanionEngine, rootId: string): Set<string> {
   const leads = new Set<string>();
   let root = engine.rootRecord(rootId);
-  while (root?.state === 'active' && (root.role === 'owner' || root.role === 'manager') && !leads.has(root.rootId)) {
+  while (root?.state === 'active' && canShare(root) && !leads.has(root.rootId)) {
     leads.add(root.rootId);
     root = root.mount ? engine.rootRecord(root.mount.parentRootId) : null;
   }

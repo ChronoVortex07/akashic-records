@@ -71,6 +71,27 @@ describe('Akashic note header', () => {
     const stateSelector = phone ? '.view-actions .akashic-note-action-state' : '.akashic-note-header-state';
     const panelSelector = phone ? '.view-actions .akashic-note-action' : '.akashic-note-header button';
 
+    it('removes Share when a manager holds the file only through its note', () => {
+      const view = new AttachmentView(undefined as never);
+      view.containerEl.doc = document;
+      view.file = { path: 'Photo.png' } as never;
+      const workspace = {
+        iterateAllLeaves: (visit: (leaf: { view: FileView }) => void) => visit({ view }),
+        on: vi.fn(), offref: vi.fn(),
+      };
+      const ui = state('manager');
+      ui.rootIdForPath = () => FILE_ROOT;
+      const attachment = ui.roots[1]!;
+      attachment.path = 'Photo.png';
+      const header = new NoteHeader(workspace as never, document, ui, { openPanel: vi.fn(), share: vi.fn() }, phone);
+      header.start();
+      expect(view.containerEl.querySelector('[aria-label="Share"]')).not.toBeNull();
+      attachment.leadRootId = ROOT;
+      header.refresh();
+      expect(view.containerEl.querySelector('[aria-label="Share"]')).toBeNull();
+      header.stop();
+    });
+
     it('a pending note or attachment has one upload badge and acknowledgement removes it', async () => {
       const files = [
         { view: new MarkdownView(undefined as never), path: 'Physics/Lecture.md', rootId: ROOT },

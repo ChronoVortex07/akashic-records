@@ -1,6 +1,6 @@
 import { ID_PATTERN, nameKey, newId, validateName } from '@akashic-records/sync-shared';
 
-import { containsPath, overlaps, placementRenames, samePlacement } from './accessCleanup';
+import { containsPath, overlaps, placementRenames, sameCleanupDestination, samePlacement } from './accessCleanup';
 import { pathKey } from './paths';
 import type { LocalChange, PlacementIdentity, RawVaultAdapter } from './adapter';
 import type { RootKind, RootRole } from './rootsContract';
@@ -447,7 +447,7 @@ class IndexedDbRegistry implements Registry {
   }
 
   /** A staged publication follows a completed local move. Retire only the
-   * publication captured by this cleanup, atomically with its journal copy. */
+   * publication of that destination, atomically with its journal copy. */
   async retireCleanupPublication(intentId: string, root: RootRecord): Promise<RootRecord> {
     const tx = this.database.transaction([ROOTS, META], 'readwrite');
     const roots = tx.objectStore(ROOTS), meta = tx.objectStore(META);
@@ -456,13 +456,10 @@ class IndexedDbRegistry implements Registry {
     const intent = rows.find((row) => row.id === intentId);
     const saved = intent?.roots.find((row) => row.rootId === root.rootId);
     const pending = root.pendingPlacement;
-    const physical = { ...root };
-    delete physical.pendingPlacement;
     if (!intent || intent.cleared.includes(root.rootId) || intent.restricted || !pending || pending.path !== root.path ||
       !saved || saved.pendingPlacement?.path !== root.path || !samePlacement(root, saved, pending.intentId) ||
       !isRootRecord(current) || current.state === 'setting-up' ||
-      !(samePlacement(physical, current) || current.pendingPlacement?.path === root.path &&
-        samePlacement(root, current, pending.intentId))) throw new Error('Cleanup placement changed');
+      !sameCleanupDestination(root, current, intent.reason)) throw new Error('Cleanup placement changed');
     delete saved.pendingPlacement;
     delete current.pendingPlacement;
     roots.put(current);

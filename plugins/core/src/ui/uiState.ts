@@ -40,6 +40,7 @@ export interface RootView {
   name: string;
   kind: RootKind;
   role: RootRole;
+  leadRootId?: string | null;
   ownerName: string;
   path: string;
   state: EngineStatus['aggregate']['state'];
@@ -237,6 +238,7 @@ function rootView(record: RootRecord, status: EngineStatus): RootView {
     name: record.name,
     kind: record.kind,
     role: record.role,
+    leadRootId: record.leadRootId,
     ownerName: record.ownerName,
     path: record.path,
     state: root?.state ?? 'off',

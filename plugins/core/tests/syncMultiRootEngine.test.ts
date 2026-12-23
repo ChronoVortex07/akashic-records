@@ -896,6 +896,75 @@ describe('SyncEngine multi-root core', () => {
     await f.engine.finishLeave(ROOT_A, false);
   });
 
+  it('Leave needs consent for a paused upload on a companion whose write access the left note supplies', async () => {
+    const f = await fileRootFixture('manager');
+    const note = await openLocalStore('store-a', f.idb);
+    await seedSyncedNote(note, NOTE_A, 'alpha');
+    note.close();
+    // The file was placed with the viewer note. Manager note A, accepted later, supplies write access.
+    const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
+    const file = { ...b, kind: 'file' as const, name: 'Data.bin', path: 'B/Data.bin',
+      role: 'manager' as const, ownerName: 'Owner', leadRootId: ROOT_OTHER };
+    await f.registry.putRoot(file);
+    const store = await openLocalStore(b.storeName, f.idb);
+    await store.setBinding(rootBinding(ROOT_B, file.name, file.role, file.ownerName));
+    await store.mutate({ deleteNodeIds: [NOTE_B] });
+    store.close();
+    const bytes = new TextEncoder().encode('data'), edit = new TextEncoder().encode('edit');
+    const content = { seq: 1, version_id: VERSION_A, size: bytes.length, sha256: await sha256Bytes(bytes) };
+    f.nodes.set(ROOT_B, [nodeView(FILE_A, file.name, 'file', null, content)]);
+    f.api.downloadRange = vi.fn(async () => bytes);
+    const viewer: RootInfo = { ...f.visibleRoots[0]!, id: ROOT_OTHER, name: 'Viewer.md', kind: 'file', role: 'viewer' };
+    const writer: RootInfo = { ...f.visibleRoots[0]!, name: 'Note.md', kind: 'file' };
+    // B2-A projects the supplier that sustains the companion's write access.
+    const image: RootInfo = { ...f.visibleRoots[1]!, ...file, leadRootId: writer.id };
+    f.api.listRoots = async () => [viewer, writer, image];
+    f.api.startUpload = vi.fn(async () => ({ status: 'open' as const, upload_id: FILE_A,
+      piece_bytes: 4_194_304, missing: [0], result: null }));
+    f.api.commitUpload = vi.fn(async () => {
+      const node = nodeView(FILE_A, file.name, 'file', null,
+        { ...content, seq: 2, version_id: OP_A, sha256: await sha256Bytes(edit) });
+      f.nodes.set(ROOT_B, [node]);
+      f.api.downloadRange = vi.fn(async () => edit);
+      return { node, version_id: OP_A, replaced: null };
+    });
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    f.engine.pauseTransfers();
+    await f.vault.writeBinary(file.path, edit);
+    await vi.waitFor(() => expect(f.engine.transfers()).toMatchObject([{ state: 'paused', direction: 'up' }]));
+    const controller = new AbortController();
+    const progress = vi.fn(() => controller.abort(new Error('Paused upload cannot progress')));
+    await expect(f.engine.prepareLeave(ROOT_A, progress, controller.signal)).resolves.toEqual({ state: 'blocked', count: 1 });
+    await f.engine.finishLeave(ROOT_A, false);
+    // Deleting the note and choosing Move back sends no Leave and restores it.
+    await f.vault.trash(writer.name);
+    const { actions, api } = actionFixture(f, async ({ actions }) => actions[0]?.id === 'leave' ? 'leave' : 'move-back');
+    await expect(actions.onTopDeleted(ROOT_A)).resolves.toBe('kept');
+    expect(api.leave).not.toHaveBeenCalled();
+    expect(await f.vault.readText(writer.name)).toBe('alpha');
+    await expect(f.engine.prepareLeave(ROOT_A, progress, controller.signal)).resolves.toEqual({ state: 'blocked', count: 1 });
+    expect(progress).not.toHaveBeenCalled();
+    expect(f.api.putPiece).not.toHaveBeenCalled();
+    // Resuming makes the former consent stale before POST, and the edit drains.
+    f.engine.resumeTransfers();
+    const send = vi.fn(async () => undefined);
+    await expect(f.engine.postLeave(ROOT_A, send)).resolves.toBe('changed');
+    expect(send).not.toHaveBeenCalled();
+    await f.engine.finishLeave(ROOT_A, false);
+    await vi.waitFor(() => expect(f.api.commitUpload).toHaveBeenCalledOnce());
+    expect(vi.mocked(f.api.putPiece).mock.calls[0]![2]).toEqual(edit);
+    // A fresh Leave succeeds. The server then projects the viewer note and its role.
+    await expect(f.engine.prepareLeave(ROOT_A, vi.fn(), new AbortController().signal)).resolves.toEqual({ state: 'ready', count: 0 });
+    const retained = { ...image, role: 'viewer' as const, leadRootId: viewer.id };
+    await expect(f.engine.postLeave(ROOT_A, async () => {
+      f.api.listRoots = async () => [viewer, retained];
+    })).resolves.toBe('left');
+    await f.engine.finishLeave(ROOT_A, true);
+    await f.engine.updateRootFromAccount(retained);
+    expect(f.engine.rootRecord(ROOT_B)).toMatchObject({ role: 'viewer', leadRootId: viewer.id, path: file.path });
+    expect(f.vault.binary(file.path)).toEqual(edit);
+  });
+
   it('Leave ignores a separately placed file from another owner even when parked or offline', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;
@@ -1084,6 +1153,68 @@ describe('SyncEngine multi-root core', () => {
     expect(decision).toHaveBeenCalledExactlyOnceWith(ROOT_A, false);
     expect(deleteOps(f)).toHaveLength(1);
   });
+
+  it.each(['unrelated rebase', 'interleaved event', 'changed mount', 'recreated mount', 'superseded callback'])(
+    'keeps a synthesized mount delete on the mount across a placement reload (%s)', async (mode) => {
+      const f = await placedNestedFixture('', 'editor');
+      refuseParentDeletes(f);
+      await f.registry.putRoot({ ...f.parent, rootId: ROOT_OTHER, storeName: 'store-c', name: 'C', path: 'C' });
+      const store = await openLocalStore('store-c', f.idb);
+      await store.setBinding(rootBinding(ROOT_OTHER, 'C', 'editor', 'Owner'));
+      store.close();
+      await f.vault.createFolder('C');
+      f.nodes.set(ROOT_OTHER, []);
+      f.api.listRoots = async () => [f.outer, f.nested, { ...f.outer, id: ROOT_OTHER, name: 'C' }];
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      f.engine.setRootActions(actionFixture(f, async () => null).actions);
+      const original = f.engine.rootRecord(ROOT_B)!;
+      const entered = deferred<void>(), release = deferred<void>(), checked = deferred<void>();
+      const rebase = f.registry.rebasePaths.bind(f.registry);
+      // A real rebase of the unrelated root C holds the placement queue and rebuilds every record.
+      vi.spyOn(f.registry, 'rebasePaths').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return rebase(...args);
+      });
+      const moving = f.engine.moveRootLocally(ROOT_OTHER, 'D');
+      try {
+        await entered.promise;
+        await f.vault.trash('A/Shared');
+        const stat = f.vault.stat.bind(f.vault);
+        vi.spyOn(f.vault, 'stat').mockImplementation(async (...args) => {
+          const value = await stat(...args);
+          if (args[0] === 'A/Shared' && value === null) checked.resolve();
+          return value;
+        });
+        if (mode === 'interleaved event') f.vault.emit({ type: 'modify', path: 'Outside.md', kind: 'file' });
+        emitDeletes(f.vault, ['A/Shared/Note.md']);
+        f.clock.advance(250);
+        await checked.promise;
+        if (mode === 'recreated mount') await f.vault.writeText('A/Shared/Note.md', 'new work');
+        if (mode === 'superseded callback') {
+          await f.vault.writeText('A/Shared/Note.md', 'new work');
+          await f.vault.trash('A/Shared');
+        }
+        if (mode === 'changed mount') await f.registry.putRoot({ ...original,
+          mount: { parentRootId: ROOT_A, mountNodeId: MOUNT_OTHER } });
+      } finally { release.resolve(); await moving; }
+      await f.engine['changeTail'];
+      expect(f.engine.rootRecord(ROOT_B)).not.toBe(original);
+      await parentSettled(f);
+      if (mode === 'recreated mount' || mode === 'superseded callback') {
+        expect(deleteOps(f)).toEqual([]);
+        if (mode === 'recreated mount') expect(await f.vault.readText('A/Shared/Note.md')).toBe('new work');
+        return;
+      }
+      if (mode === 'changed mount') {
+        // The mount is reclassified on retry, never routed as child-note deletes.
+        expect(deleteOps(f)).toEqual([]);
+        expect(f.engine['uncertainDeletes'].size).toBe(1);
+        return;
+      }
+      expect(deleteOps(f)).toEqual([{ rootId: ROOT_A, operation: expect.objectContaining({ node_id: REMOTE_FOLDER }) }]);
+      expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+    });
 
   it.each(['event', 'disk only'])('rechecks a synthesized mount delete after the placement wait (%s)', async (source) => {
     const f = await nestedFixture(true, 'editor');
@@ -1741,6 +1872,96 @@ describe('SyncEngine multi-root core', () => {
     expect(await f.registry.pendingCleanups()).toEqual([]);
     expect(f.engine.rootRecord(ROOT_A)).toBeNull();
   });
+
+  it.each(['loss', 'binding', 'destination', 'physical move', 'replacement', 'regrant', 'restart'])(
+    'retires a publication rotated during loss cleanup only at the same destination (%s)', async (mode) => {
+      const f = await twoRootFixture({ roleA: 'editor' });
+      await f.engine.startAll(); await f.engine.rootsSettled();
+      const { actions, api, coordinator } = actionFixture(f, async () => null);
+      api.putPlacement.mockRejectedValueOnce(new Error('offline'));
+      api.listPlacements.mockRejectedValueOnce(new Error('offline'));
+      await f.vault.rename('A', 'Moved');
+      await expect(actions.placementMoved(ROOT_A, 'Moved')).rejects.toThrow('offline');
+      const original = f.visibleRoots;
+      f.visibleRoots = original.slice(1);
+      const account = new AccountSync(f.engine, f.registry, {
+        getAccountFeed: async () => ({ cursor: 1, reset: true, events: [] }),
+        listRoots: async () => { throw new Error('interrupted reset'); },
+        listPlacements: api.listPlacements,
+      }, { onAccount: () => () => undefined }, coordinator);
+      const runtime = f.engine.runtime(ROOT_A)!;
+      const save = f.registry.putCleanup.bind(f.registry);
+      vi.spyOn(f.registry, 'putCleanup').mockImplementationOnce(async (intent) => {
+        // The account snapshot defers the failed publication under a fresh ID before the journal commits.
+        await expect(account.catchUp()).rejects.toThrow('interrupted reset');
+        const current = f.engine.rootRecord(ROOT_A)!;
+        expect(current.pendingPlacement!.intentId).not.toBe(intent.roots[0]!.pendingPlacement!.intentId);
+        if (mode === 'destination') await f.registry.putRoot({ ...current,
+          pendingPlacement: { ...current.pendingPlacement!, path: 'Other' } });
+        if (mode === 'physical move') {
+          await f.vault.rename('Moved', 'Other');
+          await f.engine['livePlacements'].refresh();
+        }
+        if (mode === 'binding') {
+          const binding = (await runtime.store.getBinding())!;
+          await runtime.store.setBinding({ ...binding, boundAt: binding.boundAt + 1 });
+        }
+        if (mode === 'replacement') {
+          await f.vault.trash('Moved');
+          await f.vault.writeText('Moved/Private.md', 'private');
+        }
+        if (mode === 'regrant') f.visibleRoots = original;
+        return save(intent);
+      });
+      if (mode === 'restart') vi.spyOn(f.registry, 'retireCleanupPublication').mockRejectedValueOnce(new Error('interrupted'));
+      expect(await runtime.checkAccess('kick')).toBe('lost');
+      if (mode === 'restart') {
+        await expect(f.engine.accessSettled).rejects.toThrow('interrupted');
+        actions.stop();
+        await f.engine.stop();
+        await f.vault.writeText('Moved/Private.md', 'local');
+        const next = engineFixture(f);
+        await next.engine.startAll();
+        await next.engine.resumeCleanups();
+        expect(await f.vault.pathExists('Moved/Note.md')).toBe(false);
+        expect(await f.vault.readText('Moved/Private.md')).toBe('local');
+        expect(next.engine.status().roots.get(ROOT_A)?.state).toBe('error');
+        expect((await f.registry.roots()).find((r) => r.rootId === ROOT_A)?.pendingPlacement).toBeUndefined();
+        return;
+      }
+      if (mode === 'physical move') {
+        await expect(f.engine.accessSettled).rejects.toThrow('Cleanup placement changed');
+        expect(await f.vault.readText('Other/Note.md')).toBe('alpha');
+        expect(await f.registry.pendingCleanups()).toHaveLength(1);
+        return;
+      }
+      if (mode === 'binding' || mode === 'destination') {
+        await expect(f.engine.accessSettled).rejects.toThrow(/changed/);
+        expect(await f.vault.readText('Moved/Note.md')).toBe('alpha');
+        expect(await f.registry.pendingCleanups()).toHaveLength(1);
+        return;
+      }
+      await f.engine.accessSettled;
+      if (mode === 'regrant') {
+        expect(await f.vault.readText('Moved/Note.md')).toBe('alpha');
+        expect(f.engine.rootRecord(ROOT_A)).not.toBeNull();
+        return;
+      }
+      if (mode === 'replacement') {
+        expect(await f.vault.readText('Moved/Private.md')).toBe('private');
+        return;
+      }
+      expect(await f.vault.pathExists('Moved')).toBe(false);
+      expect(await f.registry.pendingCleanups()).toEqual([]);
+      await f.engine.resumeCleanups();
+      actions.stop();
+      await f.engine.stop();
+      const next = engineFixture(f);
+      await next.engine.startAll();
+      expect(await f.vault.pathExists('Moved/Note.md')).toBe(false);
+      expect(next.engine.rootRecord(ROOT_A)).toBeNull();
+      expect(await f.registry.pendingCleanups()).toEqual([]);
+    });
 
   it.each(['before', 'after claim but before', 'after'])('distinguishes a top failure %s the verified removal attempt', async (when) => {
     const f = await fileRootFixture('editor');
@@ -2999,6 +3220,16 @@ describe('SyncEngine multi-root core', () => {
     const other = await openRegistry('cleanup-host', idb, { serviceUrl: SERVICE_URL, userId: ROOT_OTHER });
     expect(await other.localPaths()).toEqual(['Retained']);
     other.close();
+  });
+
+  it('refreshes sharing controls when the covering lead changes without a role change', async () => {
+    const f = await fileRootFixture('manager');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const changed = vi.fn(() => f.engine.rootRecord(ROOT_A)?.leadRootId);
+    const off = f.engine.subscribe(changed);
+    await f.engine.updateRootFromAccount({ ...f.visibleRoots[0]!, name: 'Note.md', kind: 'file', leadRootId: ROOT_B });
+    off();
+    expect(changed).toHaveReturnedWith(ROOT_B);
   });
 
   it('two auto-placed files share one durable, exclusively created group folder', async () => {
@@ -4420,6 +4651,38 @@ describe('SyncEngine multi-root core', () => {
     expect((await f.registry.pendingCleanups())[0]).toMatchObject({ count: 1, cleared: [], noticeClaimed: true });
     expect(Notice.messages.slice(start)).toEqual(['Owner stopped sharing A with you · 1 unsent changes discarded']);
     expect(f.deleted).toEqual([]);
+  });
+
+  it.each(['echo', 'independent rename'])('retires the parent after its verified survivor rename callback (%s)', async (event) => {
+    const f = await nestedFixture(true, 'editor');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const target = 'Shared with me/Owner · Shared';
+    const rename = f.vault.rename.bind(f.vault);
+    vi.spyOn(f.vault, 'rename').mockImplementationOnce(async (oldPath, path) => {
+      await rename(oldPath, path);
+      // Obsidian delivers the callback before vault.rename resolves, while routing waits on cleanup.
+      f.vault.emit({ type: 'rename', kind: 'folder', oldPath, path });
+      if (event === 'independent rename') f.vault.emit({ type: 'rename', kind: 'folder', oldPath, path: 'Elsewhere' });
+    });
+    f.api.listRoots = async () => [{ ...f.nested, parent: null }];
+    await f.engine.stopRoot(ROOT_A, 'removed');
+    await f.engine['changeTail'];
+    expect(f.vault.rename).toHaveBeenCalledWith('A/Shared', target);
+    expect(await f.vault.readText(`${target}/Note.md`)).toBe('bravo');
+    if (event === 'independent rename') {
+      expect(await f.vault.pathExists('A')).toBe(true);
+      expect(await f.registry.pendingCleanups()).toHaveLength(1);
+      return;
+    }
+    expect(await f.vault.pathExists('A')).toBe(false);
+    expect(f.engine.rootRecord(ROOT_A)).toBeNull();
+    expect(await f.registry.pendingCleanups()).toEqual([]);
+    // A later loss of the survivor removes its placement.
+    f.api.listRoots = async () => [];
+    await f.engine.stopRoot(ROOT_B, 'removed');
+    expect(await f.vault.pathExists(target)).toBe(false);
+    expect(await f.registry.roots()).toEqual([]);
+    expect(await f.registry.pendingCleanups()).toEqual([]);
   });
 
   it('the cleanup timer discards tracked edits and reports the frozen count after an interrupted walk', async () => {
@@ -8249,6 +8512,30 @@ describe('SyncEngine multi-root core', () => {
     await actions.retryPending();
     expect(api.putPlacement.mock.calls).toEqual([[ROOT_A, 'C'], [ROOT_A, 'E'], [ROOT_A, 'E']]);
     expect(await f.vault.readText('E/Note.md')).toBe('alpha');
+    expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
+  });
+
+  it.each(['C.md', 'D.md'])('keeps the next offline owner rename after a GET confirms the lost write (server %s)', async (server) => {
+    const f = await fileRootFixture('owner');
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const { actions, api } = actionFixture(f, async () => null);
+    // The first PUT commits but its reply is lost; the GET then confirms C.md.
+    api.putPlacement.mockRejectedValueOnce(new Error('lost reply')).mockRejectedValueOnce(new Error('offline'));
+    api.listPlacements.mockResolvedValueOnce([{ rootId: ROOT_A, path: 'C.md' }])
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue([{ rootId: ROOT_A, path: server }]);
+    await f.vault.rename('Note.md', 'C.md');
+    await expect(actions.placementMoved(ROOT_A, 'C.md')).rejects.toThrow('lost reply');
+    expect(api.renameRoot).not.toHaveBeenCalled();
+    await f.vault.rename('C.md', 'E.md');
+    await expect(actions.placementMoved(ROOT_A, 'E.md')).rejects.toThrow('offline');
+    await actions.retryPending();
+    const local = server === 'C.md';
+    const path = local ? 'E.md' : server;
+    expect(f.engine.rootRecord(ROOT_A)?.path).toBe(path);
+    expect(await f.vault.readText(path)).toBe('alpha');
+    expect(api.putPlacement).toHaveBeenCalledTimes(local ? 3 : 2);
+    if (local) expect(api.putPlacement).toHaveBeenLastCalledWith(ROOT_A, 'E.md');
+    expect(api.renameRoot.mock.calls).toEqual(local ? [[ROOT_A, 'E.md']] : []);
     expect(f.engine.rootRecord(ROOT_A)?.pendingPlacement).toBeUndefined();
   });
 

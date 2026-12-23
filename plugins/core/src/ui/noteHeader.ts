@@ -1,5 +1,6 @@
 import { FileView, setIcon, type EventRef, type Workspace } from 'obsidian';
 
+import { canShare } from '../sync/companions';
 import type { SyncEngine } from '../sync/engine';
 import { awarenessNames, roleRank, rootForPath } from './presenceProjection';
 import type { AkashicUiStateReader, RootView } from './uiState';
@@ -179,7 +180,7 @@ export class NoteHeader {
       };
       this.phoneActions.set(view, owned);
     }
-    const signature = JSON.stringify([path, root.rootId, root.role, label, names, this.state.generation]);
+    const signature = JSON.stringify([path, root.rootId, canShare(root), label, names, this.state.generation]);
     if (owned.signature === signature) return;
     owned.signature = signature;
     owned.rootId = root.rootId;
@@ -209,7 +210,7 @@ export class NoteHeader {
       owned.people.replaceChildren(...avatars);
     }
 
-    if (roleRank(root.role) < 2) {
+    if (!canShare(root)) {
       owned.share?.remove();
       owned.share = null;
     } else if (owned.share === null) {
@@ -244,7 +245,7 @@ export class NoteHeader {
   private render(group: HTMLElement, path: string, root: RootView): void {
     const { label, title, icon } = this.panelAction(path, root);
     const names = this.names.get(path) ?? [];
-    const signature = JSON.stringify([path, root.rootId, root.role, label, names, this.state.generation]);
+    const signature = JSON.stringify([path, root.rootId, canShare(root), label, names, this.state.generation]);
     if (group.dataset.state === signature) return;
     group.dataset.state = signature;
     group.replaceChildren();
@@ -281,7 +282,7 @@ export class NoteHeader {
       panel.append(stateLabel);
     }
     group.append(panel);
-    if (roleRank(root.role) >= 2) {
+    if (canShare(root)) {
       const share = group.ownerDocument.createElement('button');
       share.type = 'button';
       share.className = 'mod-cta akashic-note-header-share';
@@ -301,7 +302,7 @@ export class NoteHeader {
   private shareContextCurrent(path: string | undefined, rootId: string, generation: number): boolean {
     if (!this.started || path === undefined || generation !== this.state.generation) return false;
     const root = rootForPath(this.state, path);
-    return root?.rootId === rootId && roleRank(root.role) >= 2;
+    return root?.rootId === rootId && canShare(root);
   }
 
   private loadNames(path: string): void {

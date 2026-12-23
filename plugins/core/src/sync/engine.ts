@@ -10,7 +10,8 @@ import { accessLossMessage, listAccessRoots } from './access';
 import { SyncApiError } from './api';
 import { discardSuffix, type UploadSnapshot } from './uploadStatus';
 import {
-  containedRoots, containsPath, exactKind, lossGroup, overlaps, placementRenames, prunePlacementParents, samePlacement, sweepPlacement,
+  containedRoots, containsPath, exactKind, lossGroup, overlaps, placementRenames, prunePlacementParents,
+  sameCleanupDestination, samePlacement, sweepPlacement,
 } from './accessCleanup';
 import { adoptSubtree, transferAdoption, type AdoptionStep } from './adoption';
 import { inventoryLocalNotes, planBinding, type BindingPlan, type BindingProgress } from './binding';
@@ -916,10 +917,7 @@ export class SyncEngine {
       if (current && !retained && !intent.restricted && root.pendingPlacement && intent.boundAt?.[id] !== undefined) {
         current = await this.queuePlacement(async () => {
           await this.withCleanupStore(intent, root, async () => undefined);
-          const live = this.records.get(id);
-          const physical = { ...root };
-          delete physical.pendingPlacement;
-          if (!samePlacement(physical, live) && !samePlacement(root, live, root.pendingPlacement?.intentId)) {
+          if (!sameCleanupDestination(root, this.records.get(id), intent.reason)) {
             throw new Error('Cleanup placement changed');
           }
           const settled = await this.registry.retireCleanupPublication(intent.id, root);
@@ -1075,7 +1073,8 @@ export class SyncEngine {
 
   /** The placement queue cannot serialize an incoming vault callback or
    * a different account. Recheck both at the synchronous mutation boundary. */
-  private async placementProtection(loss?: { id: string; visible: ReadonlyMap<string, RootInfo> }) {
+  private async placementProtection(loss?: { id: string; visible: ReadonlyMap<string, RootInfo> },
+    echoes?: ReadonlySet<LocalChange>) {
     const revision = this.registry.placementRevision;
     const [live, deferred, records, journals] = await Promise.all([
       this.livePlacements.refresh(), this.registry.deferredVaultChanges(),
@@ -1106,7 +1105,8 @@ export class SyncEngine {
         if (!own) boundaries.push(path ?? identity?.lastPath ?? root.physicalPath ?? root.path);
         if (own && path != null && path !== root.path) boundaries.push(root.path, path);
       }
-      return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...this.arrivals.keys()])];
+      const arrived = [...this.arrivals.keys()].filter((change) => !echoes?.has(change));
+      return [...boundaries, ...placementRenames([...placements, ...moves], [...changes, ...arrived])];
     };
     const current = (path: string) => revision === this.registry.placementRevision && !overlaps(paths(), path);
     return { paths: paths(), current, unlocated, records, journals, moves, changes };
@@ -1151,6 +1151,8 @@ export class SyncEngine {
       }
       const reservations = [...paths, ...moves];
       const vacated: string[] = [];
+      // The callbacks of this walk's own verified survivor renames.
+      const echoes = new Set<LocalChange>();
       const registered = new Map(records.map((root) => [root.rootId, root]));
       const lost = new Set(remaining.map((root) => root.rootId));
       const protect = (...paths: string[]) => { for (const path of paths) protectedPaths.add(path); };
@@ -1202,8 +1204,9 @@ export class SyncEngine {
               !survivor || protectedAt(child.path) || overlaps(reservations, child.path) ||
               containedRoots(child, records).some((r) => r.state === 'setting-up') ||
               child.pendingPlacement) throw new Error('Unverified survivor placement');
-            await this.moveSurvivor(child, survivor, { intent: saved, parentPath: parent.path, vacated, reservations });
+            const echo = await this.moveSurvivor(child, survivor, { intent: saved, parentPath: parent.path, vacated, reservations });
             vacated.push(child.path);
+            if (echo) echoes.add(echo);
             if (child.state === 'active') moved.push(child);
           } catch (error) {
             const pending = saved.moves.find((m) => m.rootId === child.rootId);
@@ -1214,7 +1217,7 @@ export class SyncEngine {
         }
         const nodes = tracked.get(parent.rootId);
         if (nodes) {
-          const result = await this.sweepLostPlacementNow(saved.id, parent.rootId, nodes, protectedPaths, vacated, uninterrupted);
+          const result = await this.sweepLostPlacementNow(saved.id, parent.rootId, nodes, protectedPaths, vacated, uninterrupted, echoes);
           sweeps.set(parent.rootId, result);
           if (result.gone) vacated.push(parent.path);
         }
@@ -1298,8 +1301,9 @@ export class SyncEngine {
         !proof.records.some((root) => overlaps([root.path], to) || root.state === 'setting-up' && overlaps([root.path], from));
       if (!verified()) throw new Error('Cleanup boundary changed');
       this.checkActive();
+      let echo: LocalChange | undefined;
       if (source) {
-        await this.renamePlacement(from, to, verified);
+        echo = await this.renamePlacement(from, to, verified);
         if (await exactKind(this.adapter, from) || await exactKind(this.adapter, to) !== child.kind) {
           throw new Error('Unverified survivor rename');
         }
@@ -1315,6 +1319,7 @@ export class SyncEngine {
       this.adoptingRoots.delete(rootId);
       this.editorBindingToken = {};
       if (child.adoptionNeeded || pending) await this.registry.completeAdoption(rootId);
+      return echo?.kind === child.kind ? echo : undefined;
     });
   }
 
@@ -1332,7 +1337,7 @@ export class SyncEngine {
   }
 
   private async sweepLostPlacementNow(id: string, rootId: string, tracked: readonly LocalNode[],
-    paths: Iterable<string>, vacated: readonly string[] = [], uninterrupted = false) {
+    paths: Iterable<string>, vacated: readonly string[] = [], uninterrupted = false, echoes?: ReadonlySet<LocalChange>) {
     const saved = (await this.registry.pendingCleanups()).find((row) => row.id === id);
     const record = saved?.roots.find((root) => root.rootId === rootId);
     if (!saved || saved.reason === 'stop' || !record || saved.cleared.includes(rootId) || saved.swept?.includes(rootId)) {
@@ -1390,7 +1395,7 @@ export class SyncEngine {
     let unlocated: () => boolean = () => true;
     const current = async (pruning = false) => {
       this.checkActive();
-      const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }), this.registry.pendingAdoptions()]);
+      const [proof, adoptions] = await Promise.all([this.placementProtection({ id, visible }, echoes), this.registry.pendingAdoptions()]);
       const { journals, records: roots } = proof;
       stillCurrent = proof.current;
       unlocated = proof.unlocated;
@@ -2091,13 +2096,19 @@ export class SyncEngine {
     this.checkActive();
   }
 
-  private async renamePlacement(from: string, to: string, current?: () => boolean): Promise<void> {
+  private async renamePlacement(from: string, to: string, current?: () => boolean) {
     await this.livePlacements.refresh();
     await this.ensurePlacementParents(to, false);
     if (current && !current()) throw new Error('Cleanup boundary changed');
+    const before = this.arrivalSequence;
     this.receipts.record(from, to);
     await this.adapter.rename(from, to);
+    // Routing waits for the placement lock and still consumes the receipt.
+    // Identify only the callback delivered during this rename.
+    const echo = [...this.arrivals].find(([change, seq]) => seq > before &&
+      change.type === 'rename' && change.oldPath === from && change.path === to)?.[0];
     await this.livePlacements.refresh();
+    return echo;
   }
 
   async placementAvailable(path: string, rootId?: string): Promise<boolean> {
@@ -2383,7 +2394,8 @@ export class SyncEngine {
       if (pending.reconcile === 'failed' && (path === undefined || path === pending.baseline && path !== record.path ||
         path === record.path && pending.name !== undefined)) {
         // No competing placement resolved the failed write or its accompanying owner rename.
-        const retry = { ...pending };
+        // A confirmed path is the server's placement: a later local move retries against it.
+        const retry = { ...pending, baseline: path ?? pending.baseline };
         delete retry.reconcile;
         await this.updateRootRecord({ ...record, pendingPlacement: retry });
         return;
@@ -2527,6 +2539,8 @@ export class SyncEngine {
     if (record === undefined || this.lossPending(root.id)) return;
     await this.withPlacementChange(record.path, () => this.updateAccountPlacement(record, root));
     if (record.role !== root.role) await this.held.get(root.id)?.runtime.checkAccess('feed');
+    // Sharing controls follow the covering lead even when the role is unchanged.
+    else if (!record.leadRootId !== !root.leadRootId) this.emitStatus();
   }
 
   private async updateAccountPlacement(record: RootRecord, root: RootInfo): Promise<void> {
@@ -3563,23 +3577,33 @@ export class SyncEngine {
       this.uncertainDeletes.add(change);
       return false;
     });
-    // A replacement may already have arrived during the first failed stat.
-    if (uncertain.length) {
+    // The callbacks a missing mount stands for stay supersedable through the
+    // placement wait, and route only with it: an unrelated event can clear the
+    // router's subtree receipt before they arrive.
+    const sources = (path: string) => batch.filter((change) => change.type === 'delete' &&
+      this.arrivals.has(change) && containsPath(path, change.path));
+    for (const record of missingMounts) for (const change of sources(record.path)) this.uncertainDeletes.add(change);
+    // A replacement may already have arrived during a stat.
+    if (uncertain.length || missingMounts.length) {
       for (const later of this.arrivals.keys()) this.supersedeDeletes(later);
     }
     for (const record of missingMounts) {
       if (uncertainAncestor(record.path) || !hasDelete(record.path)) continue;
+      const claimed = sources(record.path);
       try {
         // A synthesized event has no arrival of its own. Keep the callbacks
         // that justify it alive until the final absence check after placement.
-        const current = () => this.records.get(record.rootId) === record && hasDelete(record.path);
-        if (!await this.routeVaultChange({ type: 'delete', path: record.path, kind: record.kind }, true, undefined, current)) {
-          failed(record.path, new Error(this.deleteError ?? 'Unverified mount deletion'));
-          for (const change of classified) {
-            if (change.type === 'delete' && containsPath(record.path, change.path)) this.uncertainDeletes.add(change);
-          }
-        }
-      } catch (error: unknown) { this.recordHostError(error); }
+        // A rebase rebuilds every record: compare the mount's identity, not the object.
+        const current = () => {
+          const live = this.records.get(record.rootId);
+          return live?.state === record.state && samePlacement(record, live, record.pendingPlacement?.intentId) &&
+            live.mount?.parentRootId === record.mount!.parentRootId && live.mount.mountNodeId === record.mount!.mountNodeId &&
+            hasDelete(record.path);
+        };
+        if (await this.routeVaultChange({ type: 'delete', path: record.path, kind: record.kind }, true, undefined, current)) {
+          for (const change of claimed) this.arrivals.delete(change);
+        } else failed(record.path, new Error(this.deleteError ?? 'Unverified mount deletion'));
+      } catch (error: unknown) { failed(record.path, error); }
     }
     for (const { rootId, path } of tops) {
       try {
@@ -3636,7 +3660,9 @@ export class SyncEngine {
     // Recheck physical absence and the arrival order at actual admission.
     if (change.type === 'delete' && (syntheticSource || this.uncertainDeletes.has(change))) {
       try {
-        if (await this.adapter.pathExists(change.path) || !(syntheticSource?.() ?? this.arrivals.has(change))) return true;
+        if (await this.adapter.pathExists(change.path)) return true;
+        // A changed mount is reclassified. Its descendants never route on their own.
+        if (!(syntheticSource?.() ?? this.arrivals.has(change))) return !syntheticSource;
       } catch (error) {
         this.deleteError = error instanceof Error ? error.message : String(error);
         return false;

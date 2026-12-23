@@ -82,10 +82,23 @@ export function containedRoots(lost: RootRecord, records: readonly RootRecord[])
     containsPath(lost.path, root.path) && nameKey(lost.path) !== nameKey(root.path));
 }
 
-export function samePlacement(record: RootRecord, current?: RootRecord | null, pendingId?: string): boolean {
+function sameAddress(record: RootRecord, current?: RootRecord | null): current is RootRecord {
   return current?.rootId === record.rootId && current.storeName === record.storeName &&
-    current.kind === record.kind && current.path === record.path && current.pendingPlacement?.intentId === pendingId &&
+    current.kind === record.kind && current.path === record.path;
+}
+
+export function samePlacement(record: RootRecord, current?: RootRecord | null, pendingId?: string): boolean {
+  return sameAddress(record, current) && current.pendingPlacement?.intentId === pendingId &&
     record.pendingPlacement?.intentId === pendingId;
+}
+
+/** A reconciliation read can rotate the ID of the publication a loss cleanup
+ * captured. Accept it only for the same completed local destination. */
+export function sameCleanupDestination(record: RootRecord, current: RootRecord | null | undefined, reason: CleanupReason): boolean {
+  const pending = current?.pendingPlacement;
+  return sameAddress(record, current) && (!pending || pending.path === record.path &&
+    (pending.intentId === record.pendingPlacement?.intentId ||
+      (reason === 'removed' || reason === 'left') && (current.physicalPath ?? current.path) === record.path));
 }
 
 export function overlaps(paths: readonly string[], path: string): boolean {
