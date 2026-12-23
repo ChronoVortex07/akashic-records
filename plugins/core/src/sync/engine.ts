@@ -2456,7 +2456,13 @@ export class SyncEngine {
       if (to) await this.registry.setCreatedFolder(to, false);
       throw error;
     }
-    for (const record of await this.registry.roots()) {
+    const saved = await this.registry.roots();
+    // Publish the moved records with their index. A placed read between the two
+    // would resolve the new path through the old index and miss its own files.
+    const next = new Map(this.records);
+    for (const record of saved) next.set(record.rootId, record);
+    const index = await this.buildIndex(next);
+    for (const record of saved) {
       this.records.set(record.rootId, record);
       const held = this.held.get(record.rootId);
       if (held !== undefined) {
@@ -2464,7 +2470,7 @@ export class SyncEngine {
         held.runtime.updateMetadata(record.name, record.ownerName);
       }
     }
-    await this.refreshIndex();
+    this.index = index;
     // Every boundary move can invalidate a running replay's snapshot, including local/account moves.
     void this.replayDeferredChanges().catch((error: unknown) => this.recordHostError(error));
   }

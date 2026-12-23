@@ -3653,6 +3653,36 @@ describe('SyncEngine multi-root core', () => {
     },
   );
 
+  it('a mounted root never reads its own files as absent while its move publishes', async () => {
+    const f = await nestedFixture(true);
+    const engine = f.engine as unknown as { buildIndex(records: ReadonlyMap<string, RootRecord>): Promise<unknown> };
+    const build = engine.buildIndex.bind(engine);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let hold = true;
+    // Pause the move's index build after the vault rename and registry commit.
+    vi.spyOn(engine, 'buildIndex').mockImplementation(async (records) => {
+      if (hold && records.get(ROOT_B)?.path === 'A/Shared') {
+        hold = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return build(records);
+    });
+    const starting = f.engine.startAll();
+    // B's own placed reads start inside the publication window, then the move finishes.
+    const listing = entered.promise.then(() => {
+      try {
+        return (f.engine.runtime(ROOT_B) as unknown as { adapter: { list(): Promise<{ path: string }[]> } }).adapter.list();
+      } finally { release.resolve(); }
+    });
+    expect((await listing).map(({ path }) => path)).toContain('Note.md');
+    await starting;
+    await f.engine.rootsSettled();
+    expect(f.engine.mountedPath(ROOT_B)).toBe('A/Shared');
+    expect(await f.vault.readText('A/Shared/Note.md')).toBe('bravo');
+  });
+
   it('a mounted account role downgrade immediately closes the write gate', async () => {
     const f = await nestedFixture(true, 'editor');
     await f.engine.startAll(); await f.engine.rootsSettled();

@@ -4163,7 +4163,8 @@ describe('plugin account wiring', () => {
         await flush();
         await f.submit(action === 'Done split' ? 'Done' : action, true);
       }
-      expect(refresh ? renew : acquire).toHaveBeenCalledOnce();
+      // Invite first re-hashes the note text. WebCrypto settles off the event loop, so one flush is not enough.
+      await vi.waitFor(() => expect(refresh ? renew : acquire).toHaveBeenCalledOnce(), { interval: 2 });
       if (change === 'removed embed') f.update([], false, false);
       else {
         const file = f.files[1]!;
