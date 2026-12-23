@@ -5,6 +5,13 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
+**2026-12-24: 0.7.0-beta.4 RELEASED** (BRAT pre-release from `main` `b9defbf`; production rolled to schema 10 on
+`353a2afac068`, backup `/srv/dev/archives/akashic-records-pre-no-trace-20261223`, 0 invitations withdrawn; rollback pair
+`241d65094eb8` kept). CI green on `353a2af` after 4 load-regression rounds (2 real races fixed incl. a beta.4 activation-
+fence race; CI caps plugin test workers at 2). NEXT: owner device check (test-matrix §14; watch nested sharing — one
+intermittent CI nesting e2e failure is undiagnosed — and F5 rename timing); then the cut-down receiver slice on
+`managed-media` (rebase onto main). The beta4 worktree is now on `main`.
+
 **Quick resume (2026-12-23) — beta.4 READY FOR OWNER CHECKPOINTS (branch `beta4` = local main `51bba96` + 18 commits,
 worktree `/srv/dev/worktrees/akashic-records/beta4`; ledger `.superpowers/sdd/2026-12-23-beta4/progress.md`, rulings B0–B6).**
 Owner re-scope L57/L58 (2026-12-22/23): ship piece 1 (no-trace access) as 0.7.0-beta.4 first, then the cut-down ledger slice
