@@ -105,6 +105,12 @@ class _ShareChange(NamedTuple):
     remaining_role: VaultRole | None  # None ends the direct membership.
 
 
+class _MergedOffer(NamedTuple):
+    active: sqlite3.Row | None
+    contribution: VaultRole
+    independent_role: VaultRole | None  # None preserves the survivor's origin and saved role.
+
+
 class ShareService:
     def __init__(
         self,
@@ -210,16 +216,72 @@ class ShareService:
             {"share": share_id, "role": role},
         )
 
+    @classmethod
+    def _merge_offer(
+        cls, conn: sqlite3.Connection, user_id: str, vault_id: str, offered: VaultRole,
+        *, waiting: sqlite3.Row | None = None, skipped: bool = False,
+    ) -> _MergedOffer | None:
+        """Bound one contribution before reconciling the group or moving any edges."""
+        active = conn.execute(
+            """SELECT id, role, independent_role, grant_origin FROM vault_shares
+               WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
+            (vault_id, user_id),
+        ).fetchone()
+        rank = policy._ROLE_RANK.__getitem__
+        saved = active["independent_role"] if active is not None else None
+        limit = None
+        if waiting is not None:
+            # A pending offer carries later decisions, including when the original
+            # supplier is gone. Older rows only recorded them on the survivor.
+            limit = waiting["independent_role"] or saved
+        elif skipped or cls._holds_at_least(policy.vault_role(conn, user_id, vault_id), None, offered):
+            # Immediate offers have no intervening decision. A skipped selection
+            # can only contribute what was actually granted directly.
+            if active is None:
+                return None
+            limit = active["role"]
+
+        contribution = min(offered, VaultRole(limit), key=rank) if limit else offered
+        if waiting is not None and contribution != offered:
+            # Include skipped selections and downstream files, even if another
+            # supplier currently grants a higher role.
+            cls._limit_pending_coverage(conn, waiting["id"], contribution)
+
+        independent = waiting is not None and waiting["group_id"] in (None, waiting["id"])
+        direct = contribution if independent else None
+        if independent and active is not None:
+            if active["grant_origin"] != "companion":
+                direct = max(contribution, VaultRole(saved or active["role"]), key=rank)
+            elif saved and rank(contribution) < rank(VaultRole(saved)):
+                # Keep the higher promotion conditional. A file cannot select
+                # itself, so a self-edge can hold its lower standalone offer.
+                cls._record_coverage(conn, active["id"], active["id"], contribution)
+                direct = None
+        return _MergedOffer(active, contribution, direct)
+
     @staticmethod
-    def _raise_share(conn: sqlite3.Connection, share_id: str, role: VaultRole, now: str) -> None:
-        # A legacy row with no proven origin still has its original direct role.
-        conn.execute(
-            """UPDATE vault_shares
-               SET independent_role = CASE WHEN grant_origin = 'companion' THEN independent_role
-                                           ELSE coalesce(independent_role, role) END,
-                   role = ?, updated_at = ? WHERE id = ?""",
-            (role, now, share_id),
-        )
+    def _apply_to_survivor(
+        conn: sqlite3.Connection, merge: _MergedOffer, contribution: VaultRole, now: str,
+    ) -> bool:
+        active = merge.active
+        assert active is not None
+        raised = policy._ROLE_RANK[contribution] > policy._ROLE_RANK[VaultRole(active["role"])]
+        if raised:
+            # A legacy row with no proven origin still has its original direct role.
+            conn.execute(
+                """UPDATE vault_shares
+                   SET independent_role = CASE WHEN grant_origin = 'companion' THEN independent_role
+                                               ELSE coalesce(independent_role, role) END,
+                       role = ?, updated_at = ? WHERE id = ?""",
+                (contribution, now, active["id"]),
+            )
+        if merge.independent_role is not None:
+            conn.execute(
+                """UPDATE vault_shares SET grant_origin = 'independent', independent_role = ?
+                   WHERE id = ?""",
+                (merge.independent_role, active["id"]),
+            )
+        return raised
 
     @staticmethod
     def _supported_roles(
@@ -256,8 +318,14 @@ class ShareService:
         # Start at independent or unclassified grants, never the materialized
         # maximum of a companion. Each path can only supply its weakest role.
         rank = policy._ROLE_RANK.__getitem__
+        # On waiting rows independent_role is a ceiling for acceptance. It
+        # cannot supply access or promote a selection during reconciliation.
+        saved = {
+            key: VaultRole(row["independent_role"]) for key, row in shares.items()
+            if row["status"] == "active" and row["independent_role"]
+        }
         roles = {
-            key: VaultRole(row["independent_role"] or row["role"])
+            key: saved.get(key) or VaultRole(row["role"])
             for key, row in shares.items() if row["grant_origin"] != "companion"
         }
 
@@ -279,8 +347,8 @@ class ShareService:
                     role = min(supported[source], contribution, key=rank)
                     # An explicit file role counts only once a surviving path reaches
                     # the file. It cannot sustain a disconnected companion cycle.
-                    if member["grant_origin"] == "companion" and member["independent_role"]:
-                        role = max(role, VaultRole(member["independent_role"]), key=rank)
+                    if member["grant_origin"] == "companion" and target in saved:
+                        role = max(role, saved[target], key=rank)
                     role = min(role, VaultRole(member["role"]), key=rank)
                     if target not in supported or rank(role) > rank(supported[target]):
                         supported[target] = role
@@ -427,6 +495,31 @@ class ShareService:
             policy._ROLE_RANK[role] for role in roles
         ) >= policy._ROLE_RANK[needed]
 
+    @classmethod
+    def _grant_companion(
+        cls, conn: sqlite3.Connection, lead_share_id: str, root_id: str, user_id: str,
+        email: str, role: VaultRole, actor_id: str, now: str, expires_at: str, *, skipped: bool = False,
+    ) -> bool:
+        """Return whether the selection created or raised the direct share."""
+        merge = cls._merge_offer(conn, user_id, root_id, role, skipped=skipped)
+        if merge is None:
+            return False
+        if merge.active is None:
+            changed = True
+            member_id = secrets.token_hex(16)
+            conn.execute(
+                """INSERT INTO vault_shares
+                   (id, vault_id, user_id, email, role, status, invited_by,
+                    created_at, updated_at, expires_at, grant_origin)
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
+                (member_id, root_id, user_id, email, merge.contribution, actor_id, now, now, expires_at),
+            )
+        else:
+            member_id = merge.active["id"]
+            changed = cls._apply_to_survivor(conn, merge, merge.contribution, now)
+        cls._record_coverage(conn, lead_share_id, member_id, merge.contribution)
+        return changed
+
     def invite(
         self,
         actor_id: str,
@@ -532,65 +625,38 @@ class ShareService:
                             normalized,
                             recipient_key,
                         )
+                        pending_id = companion_state["waiting_id"]
+                        if mode == "active":
+                            if pending_id is not None and companion_state["active_id"] is None:
+                                self._record_coverage(conn, lead_share_id, pending_id, group_role)
+                            elif self._grant_companion(
+                                conn, lead_share_id, root_id, recipient_key, normalized,
+                                group_role, actor_id, now, expires_at, skipped=pending_id is not None,
+                            ):
+                                self._link_companions(conn, vault_id, [root], now)
+                            continue
                         held = policy.vault_role(conn, recipient_key, root_id)
-                        if (
-                            companion_state["waiting_id"] is not None
-                            or self._holds_at_least(
-                                held,
-                                companion_state["active_role"],
-                                group_role,
-                            )
+                        if pending_id is not None or self._holds_at_least(
+                            held, companion_state["active_role"], group_role,
                         ):
                             # An already-held or pending direct grant can have multiple
                             # suppliers. Inheritance alone has no membership to cover.
-                            member_id = companion_state["active_id"] or companion_state["waiting_id"]
+                            member_id = companion_state["active_id"] or pending_id
                             if member_id is not None:
                                 self._record_coverage(conn, lead_share_id, member_id, group_role)
                             continue
-                        if mode == "active":
-                            member_id = companion_state["active_id"]
-                            if member_id is None:
-                                member_id = secrets.token_hex(16)
-                                conn.execute(
-                                    """INSERT INTO vault_shares
-                                       (id, vault_id, user_id, email, role,
-                                        status, invited_by, created_at,
-                                        updated_at, expires_at, grant_origin)
-                                       VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
-                                    (
-                                        member_id,
-                                        root_id,
-                                        recipient_id,
-                                        normalized,
-                                        group_role,
-                                        actor_id,
-                                        now,
-                                        now,
-                                        expires_at,
-                                    ),
-                                )
-                            else:
-                                self._raise_share(conn, member_id, group_role, now)
-                        else:
-                            member_id = secrets.token_hex(16)
-                            conn.execute(
-                                """INSERT INTO vault_shares
-                                   (id, vault_id, email, role, status,
-                                    invited_by, created_at, updated_at,
-                                    expires_at, group_id, grant_origin)
-                                   VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, 'companion')""",
-                                (
-                                    member_id,
-                                    root_id,
-                                    normalized,
-                                    group_role,
-                                    actor_id,
-                                    now,
-                                    now,
-                                    group_expires_at,
-                                    group_id,
-                                ),
-                            )
+                        member_id = secrets.token_hex(16)
+                        # A fresh selection over an active grant postdates its
+                        # saved role. Only a subsequent decision can cap it.
+                        initial_limit = group_role if companion_state["active_id"] else None
+                        conn.execute(
+                            """INSERT INTO vault_shares
+                               (id, vault_id, email, role, status, invited_by, created_at, updated_at,
+                                expires_at, group_id, grant_origin, independent_role)
+                               VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, 'companion', ?)""",
+                            (member_id, root_id, normalized, group_role, actor_id, now, now,
+                             group_expires_at, group_id, initial_limit),
+                        )
                         self._record_coverage(conn, lead_share_id, member_id, group_role)
                         self._link_companions(conn, vault_id, [root], now)
                     if mode == "active":
@@ -642,39 +708,10 @@ class ShareService:
             for grantee in grantees:
                 role = VaultRole(grantee["role"])
                 for root_id in companion_ids:
-                    existing = conn.execute(
-                        """SELECT id, role FROM vault_shares
-                           WHERE vault_id = ? AND user_id = ?
-                             AND status = 'active'""",
-                        (root_id, grantee["user_id"]),
-                    ).fetchone()
-                    held = policy.vault_role(conn, grantee["user_id"], root_id)
-                    if existing is None:
-                        if self._holds_at_least(held, None, role):
-                            continue
-                        member_id = secrets.token_hex(16)
-                        conn.execute(
-                            """INSERT INTO vault_shares
-                               (id, vault_id, user_id, email, role, status,
-                                invited_by, created_at, updated_at, expires_at, grant_origin)
-                               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 'companion')""",
-                            (
-                                member_id,
-                                root_id,
-                                grantee["user_id"],
-                                grantee["email"],
-                                role,
-                                actor_id,
-                                now,
-                                now,
-                                format_utc(now_value + INVITATION_TTL),
-                            ),
-                        )
-                    else:
-                        member_id = existing["id"]
-                        if not self._holds_at_least(held, existing["role"], role):
-                            self._raise_share(conn, member_id, role, now)
-                    self._record_coverage(conn, grantee["id"], member_id, role)
+                    self._grant_companion(
+                        conn, grantee["id"], root_id, grantee["user_id"], grantee["email"],
+                        role, actor_id, now, format_utc(now_value + INVITATION_TTL),
+                    )
             notifications = apply_access_change(
                 conn,
                 before,
@@ -692,10 +729,8 @@ class ShareService:
             details={"vault_id": share["vault_id"], "role": share["role"]},
         )
 
-    def _reconcile_waiting(
-        self, conn: sqlite3.Connection, group_id: str, actor_id: str, session_id: str, now: str,
-    ) -> list[sqlite3.Row]:
-        """Only selections reachable without another pending answer can activate."""
+    @staticmethod
+    def _waiting_group(conn: sqlite3.Connection, group_id: str) -> list[sqlite3.Row]:
         rows = conn.execute(
             """SELECT * FROM vault_shares WHERE group_id = ? AND status = 'waiting'
                ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, vault_id""",
@@ -703,9 +738,15 @@ class ShareService:
         ).fetchall()
         if not rows or any(row["email"] != rows[0]["email"] for row in rows):
             raise NotVisible()
+        return rows
+
+    def _reconcile_waiting(
+        self, conn: sqlite3.Connection, rows: list[sqlite3.Row], actor_id: str, session_id: str, now: str,
+    ) -> list[sqlite3.Row]:
+        """Only selections reachable without another pending answer can activate."""
         recipient = conn.execute("SELECT id FROM users WHERE email = ?", (rows[0]["email"],)).fetchone()
         supported = self._supported_roles(
-            conn, rows, recipient["id"] if recipient else None, waiting_group=group_id,
+            conn, rows, recipient["id"] if recipient else None, waiting_group=rows[0]["group_id"],
         )
         retained = []
         for member in rows:
@@ -763,7 +804,8 @@ class ShareService:
                     member,
                 )
             if row["group_id"] is not None and row["id"] != row["group_id"]:
-                self._reconcile_waiting(conn, row["group_id"], actor_id, session_id, now)
+                remaining = self._waiting_group(conn, row["group_id"])
+                self._reconcile_waiting(conn, remaining, actor_id, session_id, now)
 
     @staticmethod
     def _member(conn: sqlite3.Connection, vault_id: str, user_id: str) -> sqlite3.Row | None:
@@ -808,6 +850,16 @@ class ShareService:
                 inherited is not None
                 and before.get((user_id, vault_id)) == inherited
             )
+            if row is None or row["role"] != granted_role:
+                # Only offers already waiting for this recipient predate the
+                # decision. Keep their sent role visible, even if timestamps tie
+                # or the active supplier ends before the invitation is answered.
+                conn.execute(
+                    """UPDATE vault_shares SET independent_role = ?
+                       WHERE vault_id = ? AND status = 'waiting'
+                         AND email = (SELECT email FROM users WHERE id = ?)""",
+                    (granted_role, vault_id, user_id),
+                )
             if row is None:
                 # Inherited people already have access: a raise is active immediately.
                 share_id = secrets.token_hex(16)
@@ -1058,34 +1110,6 @@ class ShareService:
                 active_id if member == waiting_id else member, VaultRole(role),
             )
 
-    @classmethod
-    def _merge_standalone(
-        cls, conn: sqlite3.Connection, lead: sqlite3.Row, active: sqlite3.Row | None,
-    ) -> VaultRole | None:
-        """Return the independent role, or keep the higher promotion conditional."""
-        offered = VaultRole(lead["role"])
-        if active is None:
-            return offered
-        rank = policy._ROLE_RANK.__getitem__
-        if not active["independent_role"]:
-            if active["grant_origin"] == "companion":
-                return offered
-            return max(offered, VaultRole(active["role"]), key=rank)
-
-        # A standalone invitation cannot be sent over an active membership.
-        # The explicit decision on the survivor therefore came after the offer.
-        explicit = VaultRole(active["independent_role"])
-        if rank(offered) > rank(explicit):
-            # Limit skipped selections before reconciliation and remapping,
-            # even if another supplier temporarily raised the active role.
-            cls._limit_pending_coverage(conn, lead["id"], explicit)
-        elif rank(offered) < rank(explicit) and active["grant_origin"] == "companion":
-            # A self-edge records the standalone contribution on this share
-            # without replacing its explicit role or granting it independently.
-            cls._record_coverage(conn, active["id"], active["id"], offered)
-            return None
-        return explicit
-
     def _answer(self, user_id: str, session_id: str, invitation_id: str,
                 status: Literal["active", "declined"]) -> Vault | None:
         now = format_utc(self._clock.now())
@@ -1103,42 +1127,45 @@ class ShareService:
                 if lead is None or not _chain_live(conn, lead["vault_id"]):
                     raise NotVisible()
 
-            def survivor(member: sqlite3.Row) -> sqlite3.Row | None:
-                if status != "active":
-                    return None
-                return conn.execute(
-                    """SELECT id, role, independent_role, grant_origin FROM vault_shares
-                       WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
-                    (member["vault_id"], user_id),
-                ).fetchone()
-
-            active_lead = survivor(lead)
-            independent_role = self._merge_standalone(conn, lead, active_lead)
-            if row["group_id"] is None:
-                rows = [row]
-            else:
-                # Answer every waiting member, including trashed chains: the batch restores it already
-                # answered. The access diff stays silent for those chains until they become visible.
-                rows = self._reconcile_waiting(conn, lead["id"], user_id, session_id, now)
+            # Answer every waiting member, including trashed chains. Bound every
+            # edge before walking the group so member order cannot affect a grant.
+            rows = [row] if row["group_id"] is None else self._waiting_group(conn, lead["id"])
+            merges = {}
+            if status == "active":
+                for member in rows:
+                    merge = self._merge_offer(
+                        conn, user_id, member["vault_id"], VaultRole(member["role"]), waiting=member,
+                    )
+                    assert merge is not None
+                    merges[member["id"]] = merge
+            if row["group_id"] is not None:
+                rows = self._reconcile_waiting(conn, rows, user_id, session_id, now)
             root_ids = [member["vault_id"] for member in rows]
             before = capture_access(conn, root_ids)
             for member in rows:
-                member_status = status
-                is_lead = member["id"] == lead["id"]
-                active = active_lead if is_lead else survivor(member)
-                if active is not None:
-                    active_role = VaultRole(active["role"])
-                    invited_role = independent_role if is_lead else VaultRole(member["role"])
-                    if invited_role is not None and policy._ROLE_RANK[active_role] < policy._ROLE_RANK[invited_role]:
-                        self._raise_share(conn, active["id"], invited_role, now)
-                    self._merge_coverage(conn, member["id"], active["id"])
-                    member_status = "removed"
-                conn.execute(
-                    """UPDATE vault_shares
-                       SET user_id = ?, status = ?, updated_at = ?
-                       WHERE id = ?""",
-                    (user_id, member_status, now, member["id"]),
-                )
+                merge = merges.get(member["id"])
+                if merge is not None:
+                    # Reconciliation can further reduce a dependent selection.
+                    contribution = min(
+                        merge.contribution, VaultRole(member["role"]), key=policy._ROLE_RANK.__getitem__,
+                    )
+                    if merge.active is None:
+                        conn.execute(
+                            """UPDATE vault_shares
+                               SET user_id = ?, status = 'active', updated_at = ?, role = ?,
+                                   grant_origin = ?, independent_role = ? WHERE id = ?""",
+                            (user_id, now, contribution, "independent" if merge.independent_role else "companion",
+                             merge.independent_role, member["id"]),
+                        )
+                    else:
+                        self._apply_to_survivor(conn, merge, contribution, now)
+                        self._merge_coverage(conn, member["id"], merge.active["id"])
+                if merge is None or merge.active is not None:
+                    conn.execute(
+                        """UPDATE vault_shares SET user_id = ?, status = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (user_id, "declined" if merge is None else "removed", now, member["id"]),
+                    )
                 self._audit_change(
                     conn,
                     "accepted" if status == "active" else "declined",
@@ -1147,14 +1174,6 @@ class ShareService:
                     member,
                 )
             if status == "active":
-                # Only the invitation's lead was accepted in its own right. The
-                # unique active grant may be a survivor with its own coverage.
-                if independent_role is not None:
-                    conn.execute(
-                        """UPDATE vault_shares SET grant_origin = 'independent', independent_role = ?
-                           WHERE vault_id = ? AND user_id = ? AND status = 'active'""",
-                        (independent_role, lead["vault_id"], user_id),
-                    )
                 policy.require(conn, user_id, lead["vault_id"], Permission.READ)
                 role = policy.vault_role(conn, user_id, lead["vault_id"])
                 assert role is not None  # required above, in the same transaction

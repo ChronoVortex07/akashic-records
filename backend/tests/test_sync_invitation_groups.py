@@ -1273,6 +1273,171 @@ def test_accepting_a_standalone_file_keeps_it_independent_when_the_note_is_remov
     ) == [(survivor, IMAGE, "viewer")]
 
 
+def _pending_image_offer(case, branch, *, offered="manager", initial="editor"):
+    if branch == "group-member":
+        second = "15" * 16
+        case.roots.create_root(OWNER, SESSION, root_id=second, name="B.md", kind="file")
+        case.shares.invite(OWNER, SESSION, second, "ana@example.com", offered, [IMAGE])
+    else:
+        selections = [ATTACHMENT] if branch == "group-lead" else []
+        case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", offered, selections)
+    older, = case.shares.my_invitations(ANA)
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", initial)
+    first, = [item for item in case.shares.my_invitations(ANA) if item.vault_id == LEAD]
+    case.shares.accept(ANA, SESSION, first.id)
+    case.shares.grant_companions(OWNER, SESSION, LEAD, [IMAGE])
+    return older
+
+
+@pytest.mark.parametrize("branch", ["standalone", "group-lead", "group-member"])
+@pytest.mark.parametrize(
+    ("offered", "initial", "decision", "contribution"),
+    [
+        ("manager", "viewer", "editor", "editor"),
+        ("viewer", "viewer", "editor", "viewer"),
+        ("manager", "editor", "viewer", "viewer"),
+        ("manager", "viewer", None, "manager"),
+    ],
+    ids=["promotion", "promotion-above-offer", "demotion", "no-decision"],
+)
+def test_pending_offer_merge(invitation_group_case, branch, offered, initial, decision, contribution):
+    case = invitation_group_case
+    older = _pending_image_offer(case, branch, offered=offered, initial=initial)
+    if decision:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, decision)
+    assert case.shares.my_invitations(ANA) == [older]
+
+    case.shares.accept(ANA, SESSION, older.id)
+
+    assert case.roles(ANA)[IMAGE] == (decision or offered)
+    if branch == "group-member":
+        assert case.rows(
+            "SELECT role FROM companion_coverage WHERE lead_share_id = ?", (older.id,),
+        ) == [(contribution,)]
+        case.shares.remove(OWNER, SESSION, older.vault_id, ANA)
+        assert case.roles(ANA)[IMAGE] == (decision or initial)
+    elif branch == "group-lead":
+        assert case.roles(ANA)[ATTACHMENT] == contribution
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA).get(IMAGE) == (None if branch == "group-member" else contribution)
+
+
+@pytest.mark.parametrize("operation", ["grant_companions", "invite"])
+@pytest.mark.parametrize(
+    ("offered", "decision", "expected"),
+    [("viewer", "editor", "editor"), ("manager", "viewer", "viewer"), ("manager", None, "manager")],
+    ids=["promotion", "demotion", "no-decision"],
+)
+def test_immediate_offer_merge(invitation_group_case, operation, offered, decision, expected):
+    case = invitation_group_case
+
+    def add_image(note, role):
+        case.shares.invite(OWNER, SESSION, note, "ana@example.com", role)
+        invitation, = case.shares.my_invitations(ANA)
+        case.shares.accept(ANA, SESSION, invitation.id)
+        if operation == "grant_companions":
+            case.shares.grant_companions(OWNER, SESSION, note, [IMAGE])
+        else:
+            case.shares.invite(OWNER, SESSION, note, "ana@example.com", role, [IMAGE])
+
+    # These offers take effect at send time. Merge a second selection after
+    # the decision, then recompute with each of the two suppliers gone.
+    add_image(LEAD, offered)
+    assert case.roles(ANA)[IMAGE] == offered
+    if decision:
+        case.shares.set_role(OWNER, SESSION, IMAGE, ANA, decision)
+    add_image(ATTACHMENT, "viewer")
+    assert case.roles(ANA)[IMAGE] == expected
+    assert case.rows(
+        """SELECT c.role FROM companion_coverage AS c
+           JOIN vault_shares AS s ON s.id = c.lead_share_id WHERE s.vault_id = ?""", (ATTACHMENT,),
+    ) == [("viewer",)]
+    case.shares.remove(OWNER, SESSION, ATTACHMENT, ANA)
+    assert case.roles(ANA)[IMAGE] == expected
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert case.roles(ANA) == {}
+
+
+def test_older_group_member_cannot_restore_sharing_after_demotion(invitation_group_case):
+    case = invitation_group_case
+    older = _pending_image_offer(case, "group-member")
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+
+    def assert_sharing_refused():
+        with pytest.raises(NotVisible):
+            case.shares.invite(ANA, SESSION, IMAGE, "ben@example.com", "viewer")
+        assert case.shares.my_invitations(BEN) == []
+        assert IMAGE not in case.roles(BEN)
+        assert case.roles(ANA)[IMAGE] == "viewer"
+
+    assert_sharing_refused()
+    cursor = case.feed.page(ANA, 0).cursor
+    case.shares.accept(ANA, SESSION, older.id)
+    assert_sharing_refused()
+    assert case.roles(ANA)[older.vault_id] == "manager"
+    assert all(e.root.role == "viewer" for e in case.feed.page(ANA, cursor).events if e.root_id == IMAGE)
+    case.shares.remove(OWNER, SESSION, older.vault_id, ANA)
+    assert_sharing_refused()
+    assert case.rows(
+        """SELECT grant_origin, independent_role FROM vault_shares
+           WHERE vault_id = ? AND user_id = ? AND status = 'active'""", (IMAGE, ANA),
+    ) == [("companion", "viewer")]
+    assert case.feed.page(BEN, 0).events == []
+
+
+@pytest.mark.parametrize("branch", ["standalone", "group-member"])
+def test_pending_offer_merge_keeps_the_latest_cap_after_supplier_loss(invitation_group_case, branch):
+    case = invitation_group_case
+    older = _pending_image_offer(case, branch)
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "editor")
+    case.shares.remove(OWNER, SESSION, LEAD, ANA)
+    assert IMAGE not in case.roles(ANA)
+
+    case.shares.accept(ANA, SESSION, older.id)
+
+    assert case.roles(ANA)[IMAGE] == "editor"
+    if branch == "group-member":
+        case.shares.remove(OWNER, SESSION, older.vault_id, ANA)
+        assert IMAGE not in case.roles(ANA)
+
+
+@pytest.mark.parametrize("branch", ["standalone", "group-member"])
+def test_pending_offer_merge_respects_a_decision_saved_only_on_the_survivor(invitation_group_case, branch):
+    case = invitation_group_case
+    older = _pending_image_offer(case, branch)
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    # Before F10 a role change was recorded only on the active membership.
+    with case.database.connect() as conn:
+        conn.execute("UPDATE vault_shares SET independent_role = NULL WHERE status = 'waiting'")
+
+    case.shares.accept(ANA, SESSION, older.id)
+
+    assert case.roles(ANA)[IMAGE] == "viewer"
+
+
+def test_pending_offer_merge_limits_both_directions_before_remapping(invitation_group_case):
+    case = invitation_group_case
+    case.shares.invite(OWNER, SESSION, LEAD, "ana@example.com", "manager", [IMAGE])
+    case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", "manager", [ATTACHMENT])
+    older, = case.shares.my_invitations(ANA)
+    make_share(case.database, OUTER, ANA, "editor")
+    case.shares.grant_companions(OWNER, SESSION, OUTER, [IMAGE])
+    case.shares.set_role(OWNER, SESSION, IMAGE, ANA, "viewer")
+    temporary = "15" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=temporary, name="Temp.md", kind="file")
+    make_share(case.database, temporary, ANA, "manager")
+    case.shares.grant_companions(OWNER, SESSION, temporary, [IMAGE])
+
+    case.shares.accept(ANA, SESSION, older.id)
+
+    assert case.roles(ANA)[IMAGE] == "manager"
+    assert case.roles(ANA)[ATTACHMENT] == "viewer"
+    case.shares.remove(OWNER, SESSION, temporary, ANA)
+    assert case.roles(ANA)[IMAGE] == "viewer"
+    assert case.roles(ANA)[ATTACHMENT] == "viewer"
+
+
 def _pending_standalone_with_promoted_companion(case, offered, *, skipped=False):
     case.shares.invite(OWNER, SESSION, IMAGE, "ana@example.com", offered)
     standalone, = case.shares.my_invitations(ANA)
