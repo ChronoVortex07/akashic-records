@@ -3175,6 +3175,16 @@ describe('plugin account wiring', () => {
       expect(content.find('akashic-share-embeds-title')?.textContent).toBe('Also share 2 images it uses');
     });
 
+    it('a folder share offers the outside image its note embeds, not the one inside it', async () => {
+      const f = await linkedFixture(true, false, ['b.jpg', 'IMG_00567.png']);
+      plugin.openShareModalForRoot(folder);
+      await f.ready();
+      const list = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds')!;
+      expect(list.find('akashic-share-embeds-title')?.textContent).toBe('Also share 1 image its notes use');
+      expect(list.children.filter((row) => row.cls === 'akashic-share-embeds-file').map((row) => row.textContent))
+        .toEqual(['Media/b.jpg']);
+    });
+
     it.each(['Work', 'Home'])('identifies Notes/%s/Status in the linked-file prompt', async (dir) => {
       const f = await linkedFixture(true);
       await f.app.vault.createFolder(`Notes/${dir}`);

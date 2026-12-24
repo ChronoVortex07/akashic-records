@@ -1,5 +1,6 @@
 import type { EmbedCache, MetadataCache, TFile } from 'obsidian';
 
+import { containsPath } from './accessCleanup';
 import { SyncApiError } from './api';
 import type { NodeKind, Person } from './contract';
 import type { RootRecord } from './registry';
@@ -139,6 +140,41 @@ export async function embeddedCompanions(
   const candidates = await companionAccess(engine, { ...source, verifyText }, [...found.values()], peopleOf);
   if (candidates.length && verifyText && !await verifyText()) return [];
   return candidates.filter((item) => item.current());
+}
+
+/** A larger folder offers no linked files; sharing it proceeds as before. */
+export const FOLDER_SCAN_LIMIT = 500;
+
+/** A note's own checks for one offer, prepared before listing. */
+export interface NoteCheck {
+  current: (source: CompanionNode, embed: EmbedCache) => boolean;
+  verifyText?: () => Promise<boolean>;
+}
+
+/** The files notes in a folder embed from outside it, each once, offered to the folder's own people. */
+export async function folderCompanions(
+  cache: Pick<MetadataCache, 'getFileCache' | 'getFirstLinkpathDest'>,
+  notes: readonly TFile[],
+  folderPath: string,
+  engine: CompanionEngine,
+  peopleOf: PeopleOf,
+  noteCheck: (note: TFile) => NoteCheck | null,
+  folderLeads: ReadonlySet<string>,
+): Promise<CompanionCandidate[]> {
+  if (notes.length > FOLDER_SCAN_LIMIT) return [];
+  const found = new Map<string, CompanionCandidate>();
+  const ordered = [...notes].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  for (const note of ordered) {
+    const check = containsPath(folderPath, note.path) ? noteCheck(note) : null;
+    if (check === null) continue;
+    for (const item of await embeddedCompanions(cache, note, engine, peopleOf, check.current, check.verifyText)) {
+      // The folder's own grant already covers anything inside it.
+      if (containsPath(folderPath, item.path) || found.has(item.nodeId)) continue;
+      const grantFrom = item.grantFrom.filter((id) => folderLeads.has(id));
+      found.set(item.nodeId, { ...item, grantFrom, shared: item.shared || grantFrom.length === 0 });
+    }
+  }
+  return [...found.values()];
 }
 
 /** The recipient's flat folder for one note and the files it embeds. */

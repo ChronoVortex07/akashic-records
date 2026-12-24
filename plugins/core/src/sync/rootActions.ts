@@ -11,6 +11,7 @@ import {
   canShare, captureFileRevision, companionLeads, groupFolderName, matchesNode, noteBasename, shareNodeId,
   type CompanionCandidate, type CompanionEngine, type CompanionNode,
 } from './companions';
+import { containsPath } from './accessCleanup';
 import { pathKey } from './paths';
 import type { PendingPlacement, Registry, RootRecord, RootState, StopVersions } from './registry';
 import type { RootActionClaim, RootActionCoordinator } from './rootActionCoordinator';
@@ -134,7 +135,13 @@ interface ShareSelection {
 function selectionFor(items: readonly CompanionCandidate[], check: () => void, primary?: SharePrimary): ShareSelection {
   const splitKeys = items.map(splitKey);
   if (primary) splitKeys.push(splitKey(primary));
-  return { splitKeys, check, verifyText: items[0]?.source.verifyText };
+  // A folder's files can come from several notes; each one's saved text must still hold.
+  const checks = [...new Set(items.map(({ source }) => source.verifyText).filter((verify) => verify !== undefined))];
+  const verifyText = checks.length <= 1 ? checks[0] : async () => {
+    for (const verify of checks) if (!await verify()) return false;
+    return true;
+  };
+  return { splitKeys, check, verifyText };
 }
 
 interface PinnedSplit {
@@ -333,7 +340,15 @@ export class RootActions {
       this.checkActive();
       const verified = this.verifiedRoot(target, primary, kind);
       if (!primary.current()) throw new Error('The shared item changed');
-      for (const { source } of items) {
+      for (const { source, path } of items) {
+        if (kind === 'folder') {
+          // A note inside the folder, still that note, embedding a file the folder does not hold.
+          if (!containsPath(primary.path, source.path) || containsPath(primary.path, path)) throw new Error('The shared note changed');
+          const nodeId = this.engine.shareableNodeId(source.path, 'note');
+          if (nodeId === null) throw new PendingAdoptionError();
+          if (nodeId !== source.nodeId) throw new Error('The shared note changed');
+          continue;
+        }
         if (kind !== 'note' || source.nodeId !== primary.nodeId || source.path !== primary.path ||
           !(source.rootId === primary.rootId && source.rel === primary.rel ||
             source.rootId === verified && source.rel === '')) throw new Error('The shared note changed');
@@ -341,6 +356,17 @@ export class RootActions {
       this.checkFiles(items);
     };
     return { node: primary, kind, selection: selectionFor(items, check, primary) };
+  }
+
+  /** The root itself, or one mounted (at any depth) inside it, as a folder's notes can be. */
+  private heldUnder(rootId: string, leadRootId: string): boolean {
+    const seen = new Set<string>();
+    for (let root = this.engine.rootRecord(rootId); root !== null && !seen.has(root.rootId);
+      root = root.mount ? this.engine.rootRecord(root.mount.parentRootId) : null) {
+      if (root.rootId === leadRootId) return true;
+      seen.add(root.rootId);
+    }
+    return false;
   }
 
   /** Split each verified node once, then reuse only the resulting root ids for inherited grants. */
@@ -352,7 +378,7 @@ export class RootActions {
       const leads = companionLeads(this.engine, leadRootId);
       if (!current()) throw new Error('The linked files changed');
       for (const { source, grantFrom } of companions) {
-        if (source.rootId !== leadRootId || !grantFrom.length || !grantFrom.every((id) => leads.has(id))) {
+        if (!this.heldUnder(source.rootId, leadRootId) || !grantFrom.length || !grantFrom.every((id) => leads.has(id))) {
           throw new Error('The shared note changed');
         }
         if (!matchesNode(this.engine, source, 'note')) throw new Error('The shared note changed');
@@ -780,7 +806,7 @@ export class RootActions {
 
   /** The first `Shared with me/{owner} · {note}` folder (keep-both on collision) where every placed group file fits. */
   private async groupFolder(lead: RootInfo, placed: readonly RootInfo[], check: () => void): Promise<string> {
-    const base = `Shared with me/${groupFolderName(lead.ownerName, noteBasename(lead.name))}`;
+    const base = `Shared with me/${groupFolderName(lead.ownerName, lead.kind === 'folder' ? lead.name : noteBasename(lead.name))}`;
     for (let ordinal = 1; ; ordinal++) {
       const folder = ordinal === 1 ? base : `${base} (${ordinal})`;
       let free = true;

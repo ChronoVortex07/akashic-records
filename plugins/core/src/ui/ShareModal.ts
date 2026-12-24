@@ -240,7 +240,7 @@ export class ShareModal extends Modal {
     all.type = 'checkbox';
     all.checked = offered.every((candidate) => !this.excluded.has(candidate.path));
     all.disabled = this.busy;
-    master.createSpan({ cls: 'akashic-share-embeds-title', text: embedsTitle(offered) });
+    master.createSpan({ cls: 'akashic-share-embeds-title', text: embedsTitle(offered, this.target.kind === 'folder') });
     all.addEventListener('click', () => {
       if (!this.current(generation) || this.busy || this.view === null) return;
       for (const candidate of offered) {
@@ -511,10 +511,10 @@ class SelectionChangedError extends Error {}
 
 const NO_COMPANIONS: CompanionSource = { list: async () => [], grant: async () => undefined };
 
-function embedsTitle(offered: readonly CompanionCandidate[]): string {
+function embedsTitle(offered: readonly CompanionCandidate[], folder: boolean): string {
   const count = offered.length;
   const noun = offered.every((candidate) => candidate.isImage) ? 'image' : 'file';
-  return `Also share ${count} ${count === 1 ? noun : `${noun}s`} it uses`;
+  return `Also share ${count} ${count === 1 ? noun : `${noun}s`} ${folder ? 'its notes use' : 'it uses'}`;
 }
 
 function initial(name: string): string {

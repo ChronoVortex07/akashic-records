@@ -3,7 +3,10 @@ import { Notice } from 'obsidian';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  companionLeads,
   embeddedCompanions,
+  FOLDER_SCAN_LIMIT,
+  folderCompanions,
   groupFolderName,
   markShared,
   type CompanionCandidate,
@@ -216,6 +219,97 @@ describe('embedded companions', () => {
   });
 });
 
+describe('folder companions', () => {
+  const ONE = file('Notes/Shared/One.md');
+  const TWO = file('Notes/Shared/Two.md');
+  const OUTSIDE = file('Notes/a.png');
+  const INSIDE = file('Notes/Shared/in.png');
+  const folderCache = (embeds: Record<string, string[]>, files: Record<string, TFile>) => ({
+    getFileCache: (target: TFile) => ({ embeds: (embeds[target.path] ?? []).map((link) => ({ link, original: `![[${link}]]`, displayText: link })) }),
+    getFirstLinkpathDest: (link: string) => files[link] ?? null,
+  }) as unknown as MetadataCache;
+  const check = () => ({ current: () => true });
+
+  it('a folder offers outside files its notes embed, each once', async () => {
+    const engine = fakeEngine(records);
+    const cache = folderCache({ [TWO.path]: ['a.png'], [ONE.path]: ['a.png', 'Shared/in.png'] },
+      { 'a.png': OUTSIDE, 'Shared/in.png': INSIDE });
+    const found = await folderCompanions(cache, [TWO, ONE], 'Notes/Shared', engine, peopleOf, check, companionLeads(engine, FOLDER));
+    expect(found.map(({ path, source }) => [path, source.path])).toEqual([['Notes/a.png', 'Notes/Shared/One.md']]);
+  });
+
+  it('a folder over the scan limit offers nothing', async () => {
+    const engine = fakeEngine(records);
+    const notes = Array.from({ length: FOLDER_SCAN_LIMIT + 1 }, (_, i) => file(`Notes/Shared/N${i}.md`));
+    const cache = folderCache(Object.fromEntries(notes.map((note) => [note.path, ['a.png']])), { 'a.png': OUTSIDE });
+    expect(FOLDER_SCAN_LIMIT).toBe(500);
+    await expect(folderCompanions(cache, notes, 'Notes/Shared', engine, peopleOf, check, companionLeads(engine, FOLDER)))
+      .resolves.toEqual([]);
+  });
+
+  it('later folder embeds go only to the folder leads', async () => {
+    const NESTED = 'b'.repeat(32);
+    const SAM = 'c'.repeat(32);
+    const GAIL = 'e'.repeat(32);
+    const engine = fakeEngine([
+      rootRecord(NESTED, 'Notes/Shared/Sub', { mount: { parentRootId: FOLDER, mountNodeId: 'node:Notes/Shared/Sub' } }),
+      ...records,
+    ]);
+    const owner: Person = { userId: ME, displayName: 'Me', role: 'owner', email: null, inherited: false };
+    const people = async (rootId: string): Promise<Person[]> => rootId === NESTED
+      ? [owner, { ...owner, userId: SAM, role: 'editor' }, { ...owner, userId: GAIL, role: 'viewer', inherited: true }]
+      : [owner, { ...owner, userId: GAIL, role: 'viewer' }];
+    const note = file('Notes/Shared/Sub/Deep.md');
+    const cache = folderCache({ [note.path]: ['a.png'] }, { 'a.png': OUTSIDE });
+    const direct = await embeddedCompanions(cache, note, engine, people);
+    expect(direct.map(({ grantFrom, shared }) => ({ grantFrom, shared }))).toEqual([{ grantFrom: [NESTED], shared: false }]);
+    const found = await folderCompanions(cache, [note], 'Notes/Shared', engine, people, check, companionLeads(engine, FOLDER));
+    expect(found.map(({ grantFrom, shared }) => ({ grantFrom, shared }))).toEqual([{ grantFrom: [], shared: true }]);
+  });
+
+  const folderTarget = { rootId: FOLDER, rel: 'Sub', name: 'Sub', kind: 'folder' as const };
+  const fromNote = (item: CompanionCandidate, notePath: string): CompanionCandidate => ({
+    ...item, source: { path: notePath, nodeId: `node:${notePath}`, rootId: FOLDER, rel: notePath.slice('Notes/'.length) },
+    grantFrom: [FOLDER],
+  });
+
+  it('folder invite splits the folder and each ticked companion, then invites once with their roots', async () => {
+    const fx = actions();
+    const folderRoot = await fx.actions.shareItem(folderTarget, {
+      email: 'sam@example.com', role: 'viewer', withRoots: [], companions: [
+        fromNote(candidate('a.png', true), 'Notes/Sub/One.md'),
+        fromNote({ ...candidate('b.png', true), rootId: IMG, rel: '' }, 'Notes/Sub/Two.md'),
+      ],
+    });
+    expect(fx.api.splitRoot.mock.calls[0]!.slice(0, 2)).toEqual([FOLDER, 'node:Notes/Sub']);
+    const imageRoot = (await fx.api.splitRoot.mock.results[1]!.value as RootInfo).id;
+    expect(fx.api.invite).toHaveBeenCalledExactlyOnceWith(folderRoot, 'sam@example.com', 'viewer', [imageRoot, IMG], expect.any(Object));
+  });
+
+  it('a source note moved out of the folder before Invite shares nothing', async () => {
+    const fx = actions();
+    await expect(fx.actions.shareItem(folderTarget, {
+      email: 'sam@example.com', role: 'viewer', withRoots: [],
+      companions: [fromNote(candidate('a.png', true), 'Notes/Elsewhere/One.md')],
+    })).rejects.toThrow('The shared note changed');
+    expect(fx.api.splitRoot).not.toHaveBeenCalled();
+    expect(fx.api.invite).not.toHaveBeenCalled();
+  });
+
+  it('a folder lists the files its notes use', async () => {
+    const api = {
+      people: vi.fn(async () => ({ people: [], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ConstructorParameters<typeof ShareModal>[1];
+    const modal = new ShareModal({} as App, api, { rootId: FOLDER, rel: 'Sub', name: 'Sub', kind: 'folder' }, 0,
+      () => true, () => undefined, null, vi.fn() as never, undefined,
+      { list: async () => [candidate('a.png', true)], grant: async () => undefined });
+    modal.open();
+    await flush();
+    expect(rowText(modal)).toBe('Also share 1 image its notes use');
+  });
+});
+
 describe('recipient group folder', () => {
   beforeEach(() => { (Notice as unknown as { messages: string[] }).messages.length = 0; });
 
@@ -233,6 +327,17 @@ describe('recipient group folder', () => {
     busy.cancel();
     const accepted = await fx.actions.acceptInvitation(INVITE);
     expect(accepted.path).toBe('Shared with me/Alex · Plan/Plan.md');
+  });
+
+  it('a folder lead group folder keeps its full name', async () => {
+    const fx = actions({
+      invitation: { id: INVITE, vaultId: LEAD, vaultName: 'v1.2 notes', fromName: 'Alex', role: 'editor', createdAt: '',
+        companions: [{ rootId: IMG, name: 'img.png', kind: 'file' }] },
+      roots: [{ ...info(LEAD, 'v1.2 notes'), kind: 'folder' }, info(IMG, 'img.png')],
+    });
+    fx.api.acceptInvitation.mockResolvedValue({ vault: { id: LEAD, name: 'v1.2 notes', role: 'editor', ownerName: 'Alex' } });
+    const accepted = await fx.actions.acceptInvitation(INVITE);
+    expect(accepted.path).toBe('Shared with me/Alex · v1.2 notes/v1.2 notes');
   });
 
   it('names the folder after the owner and the note', () => {

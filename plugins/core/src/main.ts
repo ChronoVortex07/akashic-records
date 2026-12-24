@@ -21,8 +21,10 @@ import { NetworkError } from './client/transport';
 import { SyncApi, SyncApiError } from './sync/api';
 import { AccountSync } from './sync/accountSync';
 import { backupNotes } from './sync/backup';
+import { containsPath } from './sync/accessCleanup';
 import {
-  canShare, captureFileRevision, embeddedCompanions, noteBasename, type CompanionSource,
+  canShare, captureFileRevision, companionLeads, embeddedCompanions, FOLDER_SCAN_LIMIT, folderCompanions, noteBasename,
+  type CompanionCandidate, type CompanionFile, type CompanionSource, type NoteCheck,
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
@@ -673,7 +675,9 @@ export default class AkashicRecordsPlugin extends Plugin {
   private companionSource(target: ShareTarget, generation: number, primary: SharePrimary | null): CompanionSource {
     const none: CompanionSource = { list: async () => [], grant: async () => undefined };
     const engine = this.syncEngineGeneration === generation ? this.syncEngine : null;
-    if (engine === null || primary?.kind !== 'note') return none;
+    if (engine === null || primary === null) return none;
+    if (primary.kind === 'folder') return this.folderCompanionSource(target, generation, primary, engine);
+    if (primary.kind !== 'note') return none;
     const { path } = primary;
     return {
       list: async (isOpen, selected = []) => {
@@ -684,34 +688,74 @@ export default class AkashicRecordsPlugin extends Plugin {
         if (!(note instanceof TFile)) return [];
         // Pin at Invite, before even waiting for the note's index. A different
         // destination can be displayed for review but cannot join this invite.
-        const pins = new Map(selected.map((item) => [item.path, {
-          nodeId: item.nodeId, current: captureFileRevision(engine, item.path, item.nodeId),
-        }]));
-        const index = await this.embedIndexes.forShare(note);
-        if (!index?.links.size || !current()) return [];
+        const pinned = pinSelection(engine, selected);
+        const check = await this.noteCheck(note, engine, current);
+        if (check === null) return [];
         const api = this.createSyncApi();
-        const revision = engine.fileRevision(path);
-        if (revision === null) return [];
-        const unchanged = () => current() && engine.fileRevision(path) === revision &&
-          this.embedIndexes.get(note) === index;
-        const data = await this.app.vault.read(note);
-        const links = await verifiedLinks(index, data);
-        if (!links.size || !unchanged()) return [];
-        const text = data.replace(/\r\n/g, '\n');
-        const verifyText = async () => unchanged() && matchesSavedText(this.app, note, text);
         const candidates = await embeddedCompanions(this.app.metadataCache, note, engine, async (id) => {
-          if (!unchanged()) throw new Error('The shared note changed');
+          if (!check.unchanged()) throw new Error('The shared note changed');
           return (await api.people(id)).people;
-        }, (source, embed) => unchanged() && links.has(embed.link) &&
-          matchesNoteText(this.app, engine, note, source.nodeId, text), verifyText);
-        return candidates.filter((item) => {
-          const pin = pins.get(item.path);
-          return pin?.nodeId !== item.nodeId || pin.current?.();
-        });
+        }, check.current, check.verifyText);
+        return candidates.filter(pinned);
       },
       grant: async (leadRootId, items) => {
         await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
       },
+    };
+  }
+
+  /** The files the notes in a shared folder embed from outside it. */
+  private folderCompanionSource(target: ShareTarget, generation: number, primary: SharePrimary, engine: SyncEngine): CompanionSource {
+    const folder = primary.path;
+    return {
+      list: async (isOpen, selected = []) => {
+        const current = () => isOpen() && this.rootContextCurrent(target.rootId, generation) && primary.current();
+        if (!current()) return [];
+        const pinned = pinSelection(engine, selected);
+        const notes = this.app.vault.getFiles().filter((file) => file.extension === 'md' && containsPath(folder, file.path));
+        if (notes.length > FOLDER_SCAN_LIMIT) return [];
+        const checks = new Map<TFile, NoteCheck>();
+        for (const note of notes) {
+          const check = await this.noteCheck(note, engine, current);
+          if (!current()) return [];
+          if (check !== null) checks.set(note, check);
+        }
+        if (checks.size === 0) return [];
+        const api = this.createSyncApi();
+        // After the first invite splits the folder, its own root holds the people.
+        const leads = companionLeads(engine, engine.rootForPath(folder)?.rootId ?? primary.rootId);
+        const candidates = await folderCompanions(this.app.metadataCache, [...checks.keys()], folder, engine, async (id) => {
+          if (!current()) throw new Error('The shared folder changed');
+          return (await api.people(id)).people;
+        }, (note) => checks.get(note) ?? null, leads);
+        return candidates.filter(pinned);
+      },
+      grant: async (leadRootId, items) => {
+        await this.requireMenuActions(target.rootId, generation).shareCompanions(leadRootId, items);
+      },
+    };
+  }
+
+  /** One note's embed checks for an offer: its index, revision and saved text when listed. */
+  private async noteCheck(
+    note: TFile, engine: SyncEngine, current: () => boolean,
+  ): Promise<(NoteCheck & { unchanged: () => boolean }) | null> {
+    const { path } = note;
+    const index = await this.embedIndexes.forShare(note);
+    if (!index?.links.size || !current()) return null;
+    const revision = engine.fileRevision(path);
+    if (revision === null) return null;
+    const unchanged = () => current() && note.path === path && engine.fileRevision(path) === revision &&
+      this.embedIndexes.get(note) === index;
+    const data = await this.app.vault.read(note);
+    const links = await verifiedLinks(index, data);
+    if (!links.size || !unchanged()) return null;
+    const text = data.replace(/\r\n/g, '\n');
+    return {
+      unchanged,
+      current: (source, embed) => unchanged() && links.has(embed.link) &&
+        matchesNoteText(this.app, engine, note, source.nodeId, text),
+      verifyText: async () => unchanged() && matchesSavedText(this.app, note, text),
     };
   }
 
@@ -2431,4 +2475,15 @@ function signInFailureMessage(error: unknown): string {
     if (error.message === 'The sign-in link is incomplete') return 'This sign-in link is incomplete. Start signing in again.';
   }
   return 'Sign-in could not be completed. Try again.';
+}
+
+/** Pin a selection at Invite: a different destination can be shown for review but cannot join this invite. */
+function pinSelection(engine: SyncEngine, selected: readonly CompanionFile[]): (item: CompanionCandidate) => boolean {
+  const pins = new Map(selected.map((item) => [item.path, {
+    nodeId: item.nodeId, current: captureFileRevision(engine, item.path, item.nodeId),
+  }]));
+  return (item) => {
+    const pin = pins.get(item.path);
+    return pin?.nodeId !== item.nodeId || pin.current?.() === true;
+  };
 }
