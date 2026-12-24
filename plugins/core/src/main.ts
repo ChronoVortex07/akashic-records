@@ -28,7 +28,7 @@ import {
 } from './sync/companions';
 import type { VaultAdapter } from './sync/adapter';
 import { inventoryLocalNotes, planBinding, type BindingProgress } from './sync/binding';
-import type { Invitation, ShareRole, VaultInfo } from './sync/contract';
+import type { Invitation, Person, ShareRole, VaultInfo } from './sync/contract';
 import type { EditorSyncEngine } from './sync/editor';
 import { syncEditorExtension } from './sync/editor';
 import { EmbedIndexes, verifiedLinks } from './sync/embedIndexes';
@@ -724,10 +724,19 @@ export default class AkashicRecordsPlugin extends Plugin {
         const api = this.createSyncApi();
         // After the first invite splits the folder, its own root holds the people.
         const leads = companionLeads(engine, engine.rootForPath(folder)?.rootId ?? primary.rootId);
-        const candidates = await folderCompanions(this.app.metadataCache, [...checks.keys()], folder, engine, async (id) => {
+        // Many notes share the same roots: ask for each root's people once per listing.
+        const asked = new Map<string, Promise<Person[]>>();
+        const peopleOf = async (id: string): Promise<Person[]> => {
           if (!current()) throw new Error('The shared folder changed');
-          return (await api.people(id)).people;
-        }, (note) => checks.get(note) ?? null, leads);
+          let people = asked.get(id);
+          if (people === undefined) {
+            people = api.people(id).then((view) => view.people);
+            asked.set(id, people);
+          }
+          return people;
+        };
+        const candidates = await folderCompanions(this.app.metadataCache, [...checks.keys()], folder, engine, peopleOf,
+          (note) => checks.get(note) ?? null, leads);
         return candidates.filter(pinned);
       },
       grant: async (leadRootId, items) => {

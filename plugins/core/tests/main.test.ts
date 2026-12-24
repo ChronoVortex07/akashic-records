@@ -3185,6 +3185,24 @@ describe('plugin account wiring', () => {
         .toEqual(['Media/b.jpg']);
     });
 
+    it('a folder listing asks for each root\'s people once, however many notes embed from it', async () => {
+      const f = await linkedFixture(true, false, ['b.jpg']);
+      const second = await f.app.vault.create('Notes/Second.md', '![[b.jpg]]\n');
+      f.app.vault.trigger('create', second);
+      f.stale('![[b.jpg]]\n', ['b.jpg'], second);
+      await f.settle();
+      f.people.mockClear();
+      plugin.openShareModalForRoot(folder);
+      await f.ready();
+      const list = (f.modal().contentEl as unknown as FakeEl).find('akashic-share-embeds')!;
+      expect(list.children.filter((row) => row.cls === 'akashic-share-embeds-file').map((row) => row.textContent))
+        .toEqual(['Media/b.jpg']);
+      const asked = f.people.mock.calls.map(([id]) => id);
+      expect(asked.length).toBeGreaterThan(0);
+      // The dialog's own people request is separate; the listing adds at most one per root.
+      expect(asked.filter((id) => id === media)).toHaveLength(1);
+    });
+
     it.each(['Work', 'Home'])('identifies Notes/%s/Status in the linked-file prompt', async (dir) => {
       const f = await linkedFixture(true);
       await f.app.vault.createFolder(`Notes/${dir}`);
