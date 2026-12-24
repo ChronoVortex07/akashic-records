@@ -5,8 +5,11 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
-**2026-12-24 (later): 0.7.0-beta.5 BUILT on local branch `beta5`** (worktree `/srv/dev/worktrees/akashic-records/beta4`,
-from `main` `e5aa6ad`; not merged, pushed, rolled or released). The owner's beta.4 device check (§14) passed apart from
+**2026-12-24 (later): 0.7.0-beta.5 MERGED into local `main` `4c63398`** (fast-forward from `e5aa6ad`, worktree
+`/srv/dev/worktrees/akashic-records/beta4`; NOT pushed — `origin/main` is still `b9defbf` — not rolled, not released).
+Full gate green on the merged tree (backend 2,699, plugin 3,101, live e2e 9/5/9/20/12/15). Final Claude Opus review: no
+Critical; I2 (folder listing repeated people requests) and I1 (ending a raise ended the files shared through it; owner
+ruling D5: those from outside the folder move onto the folder's share) fixed; nine minors deferred in the ledger. The owner's beta.4 device check (§14) passed apart from
 three findings, diagnosed from the production access log and a read-only database copy:
 F1 stale **Shared with N people** badge (the owner's device was never told of others' roster changes), F2 folder shares
 skipped the images their notes embed from outside the folder (single-note-only by design), F3 a raised role on a note
@@ -17,9 +20,9 @@ no Remove while a folder grants access; beta.5 before the receiver slice. Bundle
 `docs/superpowers/specs/2026-12-24-beta5-device-check-fixes-design.md`, plan
 `docs/superpowers/plans/2026-12-24-beta5-device-check-fixes.md`, ledger
 `.superpowers/sdd/2026-12-24-beta5-device-check-fixes/progress.md`, release notes `docs/release-notes/0.7.0-beta.5.md`,
-device rows test-matrix §15. NEXT (each needs the owner): final review fixes → merge `beta5` → main + push; paired
-same-SHA server roll (no schema change); `scripts/release.sh --beta 0.7.0-beta.5`; device check §15; then the
-receiver slice on `managed-media`.
+device rows test-matrix §15. NEXT (each needs the owner): push `main`; paired same-SHA server roll (no schema change)
+and `scripts/release.sh --beta 0.7.0-beta.5` together (beta.4 clients take the full path on the new roster events);
+device check §15; then the receiver slice on `managed-media`.
 
 **2026-12-24: 0.7.0-beta.4 RELEASED** (BRAT pre-release from `main` `b9defbf`; production rolled to schema 10 on
 `353a2afac068`, backup `/srv/dev/archives/akashic-records-pre-no-trace-20261223`, 0 invitations withdrawn; rollback pair
