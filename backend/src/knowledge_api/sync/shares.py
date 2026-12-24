@@ -1025,10 +1025,42 @@ class ShareService:
             conn, before, capture_access(conn, root_ids), now, self._account_events,
         )
 
+    @classmethod
+    def _move_raise_files_to_floor(cls, conn: sqlite3.Connection, vault_id: str, user_id: str) -> None:
+        """Ending a raise under a folder keeps the files it shared on the folder's share (owner ruling 2026-12-24)."""
+        row = cls._member(conn, vault_id, user_id)
+        chain = policy.root_chain(conn, vault_id)
+        if row is None or len(chain) < 2:
+            return
+        rank = policy._ROLE_RANK
+        floor = None
+        # The nearest ancestor share giving the highest role supplies the floor.
+        for ancestor in chain[1:]:
+            share = conn.execute(
+                "SELECT id, role, vault_id FROM vault_shares WHERE vault_id = ? AND user_id = ? AND status = 'active'",
+                (ancestor["id"], user_id),
+            ).fetchone()
+            if share is not None and (floor is None or rank[VaultRole(share["role"])] > rank[VaultRole(floor["role"])]):
+                floor = share
+        if floor is None:
+            return
+        for covered in conn.execute(
+            """SELECT c.companion_share_id, c.role, s.vault_id FROM companion_coverage AS c
+               JOIN vault_shares AS s ON s.id = c.companion_share_id
+               WHERE c.lead_share_id = ? AND c.companion_share_id <> ?""",
+            (row["id"], row["id"]),
+        ).fetchall():
+            # A file inside the folder already follows the folder's own grant.
+            if any(link["id"] == floor["vault_id"] for link in policy.root_chain(conn, covered["vault_id"])):
+                continue
+            role = min(VaultRole(covered["role"]), VaultRole(floor["role"]), key=rank.__getitem__)
+            cls._record_coverage(conn, floor["id"], covered["companion_share_id"], role)
+
     def remove(self, actor_id: str, session_id: str, vault_id: str, user_id: str) -> None:
         with self._db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             policy.require(conn, actor_id, vault_id, Permission.SHARE)
+            self._move_raise_files_to_floor(conn, vault_id, user_id)
             changes = self._require_changes(conn, vault_id, user_id)
             notifications = self._end_membership(conn, actor_id, session_id, changes, "removed")
         self._account_events.publish_many(notifications)

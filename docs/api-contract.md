@@ -198,7 +198,8 @@ Each `Person` in `GET /v2/vaults/{vault_id}/people` also carries the additive `i
 person holds from folders above (`manager`, `editor` or `viewer`), or `null` when they hold none or are the
 owner. It is returned only to owners and managers, like `email`; other readers get `null`. `inherited` stays
 true exactly when `role` equals `inherited_role`. Ending a direct raise above `inherited_role` uses
-`DELETE /v2/vaults/{vault_id}/people/{user_id}`; the person keeps `inherited_role`. Feed `root.updated` events
+`DELETE /v2/vaults/{vault_id}/people/{user_id}`; the person keeps `inherited_role`, and files the raise shared from
+outside the folder above move onto that folder's share (at most its role), so they end with it. Feed `root.updated` events
 also reach every other member of a root whose people changed, and of each root nested below it (beta.5).
 
 Removal and Leave also end the recipient's unsupported direct companion memberships in the same transaction.

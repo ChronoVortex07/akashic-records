@@ -54,6 +54,9 @@ who also holds a direct raise. Both offer every role and **Remove access**.
   Choosing that role removes the raise. **Remove access** is not offered while a folder above grants access, and
   the row shows the folder-above lock.
 - **D4:** these ship as 0.7.0-beta.5 with a paired server roll, before the managed-media receiver slice resumes.
+- **D5 (final review, owner 2026-12-24):** when a raise ends while a folder above still gives access, the files it
+  shared from outside that folder move onto the folder's share, at most at the folder's role. The person keeps them,
+  and removing the person from the folder later removes them too. Files inside the folder already follow its grant.
 
 ## Design
 
@@ -108,7 +111,8 @@ Acceptance already places a lead with loose companions together in `Shared with 
 
 Server. Each `Person` in the people response gains `inherited_role`, the role a non-owner holds from the
 nearest ancestor chain (`_inherited_role`), or `null`. It is `null` for the owner and for top-level roots. The
-field is additive. beta.4's `parsePerson` ignores unknown keys. `set_role` and `remove` semantics are unchanged.
+field is additive. beta.4's `parsePerson` ignores unknown keys. `set_role` is unchanged. `remove` moves the files a
+raise shared onto the folder share above it before ending the raise (D5).
 
 Plugin. A new pure helper `personAccess(person, splitPending)` decides both menus (Share dialog and panel):
 

@@ -9,7 +9,7 @@ from knowledge_api.audit import AuditLog
 from knowledge_api.db import Database
 from knowledge_api.sync.account_feed import AccountFeed, AccountFeedCoordinator
 from knowledge_api.sync.models import TreeOp
-from knowledge_api.sync.policy import NotVisible, VaultRole
+from knowledge_api.sync.policy import NotVisible, VaultRole, vault_role
 from knowledge_api.sync.roots import RootService
 from knowledge_api.sync.shares import ShareService
 from knowledge_api.sync.tree import TreeService
@@ -151,6 +151,29 @@ def test_roster_change_notifies_every_other_member_once(access_case, operation):
     assert case.events(OWNER) == roster
     own = "root.updated" if operation == "set_role" else "root.removed"
     assert case.events() == [(own, root) for root in (ROOT, NESTED, DEEP)]
+
+
+def test_ending_a_raise_under_a_folder_moves_its_files_onto_the_folder_share(access_case):
+    case = access_case
+    image = "13" * 16
+    case.roots.create_root(OWNER, SESSION, root_id=image, name="Image.png", kind="file")
+    make_share(case.db, ROOT, MEMBER, "viewer")
+    case.shares.set_role(OWNER, SESSION, NESTED, MEMBER, "editor")
+    case.shares.grant_companions(OWNER, SESSION, NESTED, [image])
+    with case.db.connect() as conn:
+        assert vault_role(conn, MEMBER, image) is VaultRole.EDITOR
+
+    # Back to the folder's role: the image the raise shared stays, at most at the folder's role.
+    case.shares.remove(OWNER, SESSION, NESTED, MEMBER)
+    with case.db.connect() as conn:
+        assert vault_role(conn, MEMBER, NESTED) is VaultRole.VIEWER
+        assert vault_role(conn, MEMBER, image) is VaultRole.VIEWER
+
+    # It now follows the folder's share: removing the person from the folder ends it too.
+    case.shares.remove(OWNER, SESSION, ROOT, MEMBER)
+    with case.db.connect() as conn:
+        assert vault_role(conn, MEMBER, NESTED) is None
+        assert vault_role(conn, MEMBER, image) is None
 
 
 def test_waiting_invitation_emits_nothing(access_case):
