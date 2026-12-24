@@ -944,10 +944,10 @@ export class AkashicPanel extends ItemView {
   private consumeChange(change: AkashicUiChange): void {
     if (
       change.type !== 'people' || change.generation !== this.host.uiState.generation
-      || change.rootId !== this.peopleRootId
+      || this.peopleRootId === null || (change.rootId !== null && change.rootId !== this.peopleRootId)
     ) return;
     const generation = ++this.peopleGeneration;
-    const refresh = this.loadPeople(change.rootId, generation);
+    const refresh = this.loadPeople(this.peopleRootId, generation);
     if (this.personAccessBusy) this.personAccessRefresh = refresh;
     void refresh;
   }

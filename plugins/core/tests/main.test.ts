@@ -2404,6 +2404,7 @@ describe('plugin account wiring', () => {
     const startRoot = vi.fn(async () => undefined);
     const engine: AccountSyncEngine = {
       rootRecord: () => null,
+      rootInfoApplied: async () => false,
       createRootRecord: (root, path, state = 'active') => ({
         rootId: root.id, name: root.name, kind: root.kind, role: root.role,
         ownerName: root.ownerName, storeName: `test:${root.id}`, path, state,

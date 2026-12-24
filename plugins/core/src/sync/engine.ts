@@ -2540,6 +2540,25 @@ export class SyncEngine {
     return this.queuePlacement(() => this.updateRootFromAccountNow(root));
   }
 
+  /** True when a held, settled record already matches the account root, so an update would change nothing. */
+  async rootInfoApplied(root: RootInfo): Promise<boolean> {
+    const record = this.records.get(root.id);
+    if (
+      record === undefined || record.state !== 'active' || record.adoptionNeeded || record.pendingPlacement
+      || this.lossPending(root.id) || this.mountFlights.has(root.id) || this.adoptingRoots.has(root.id)
+    ) return false;
+    // A nested root is mounted only where its parent is held; elsewhere it stands alone.
+    const mountable = root.parent !== null && this.records.has(root.parent.rootId);
+    const placed = mountable
+      ? record.mount?.parentRootId === root.parent!.rootId && record.mount?.mountNodeId === root.parent!.mountNodeId
+      : record.mount === undefined;
+    if (
+      !placed || record.name !== root.name || record.kind !== root.kind || record.role !== root.role
+      || record.ownerName !== root.ownerName || (record.leadRootId ?? null) !== (root.leadRootId ?? null)
+    ) return false;
+    return !(await this.registry.pendingAdoptions()).some((row) => row.rootId === root.id);
+  }
+
   private async updateRootFromAccountNow(root: RootInfo): Promise<void> {
     const record = this.records.get(root.id);
     if (record === undefined || this.lossPending(root.id)) return;

@@ -33,7 +33,8 @@ export interface StorageView {
 
 export type AkashicUiChange =
   | { type: 'state' }
-  | { type: 'people'; rootId: string; generation: number };
+  /** `rootId` null: any root's people may have changed. */
+  | { type: 'people'; rootId: string | null; generation: number };
 
 export interface RootView {
   rootId: string;
@@ -188,6 +189,11 @@ export class AkashicUiState implements AkashicUiStateReader {
       || !this.roots.some((root) => root.rootId === rootId)
     ) return;
     this.emit({ type: 'people', rootId, generation });
+  }
+
+  allPeopleChanged(generation: number): void {
+    if (this.disposed || generation !== this.generation || this.host.generation() !== generation) return;
+    this.emit({ type: 'people', rootId: null, generation });
   }
 
   rootIdForPath(path: string): string | null {

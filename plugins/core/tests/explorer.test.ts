@@ -590,6 +590,27 @@ describe('Akashic explorer', () => {
     integration.stop();
   });
 
+  it('a people change for every root drops each cached count, so a departed person leaves the badge', async () => {
+    const folder = row('Physics', 'folder');
+    explorer(folder);
+    const state = new TestUiState();
+    const owner: Person = { userId: '1', displayName: 'Alex', role: 'owner', email: null, inherited: false };
+    state.people = [owner, { userId: '2', displayName: 'Ana', role: 'editor', email: null, inherited: false }];
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const integration = new Explorer(document, state, actions());
+    integration.start();
+    await flush();
+    expect(folder.querySelector('.akashic-explorer-badge')?.getAttribute('aria-label')).toBe('Shared with 2 people');
+
+    state.people = [owner];
+    state.emit({ type: 'people', rootId: null, generation: state.generation });
+    await flush();
+
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(folder.querySelector('[aria-label="Shared with 2 people"]')).toBeNull();
+    integration.stop();
+  });
+
   it('unload removes every injected node', () => {
     const folder = row('Physics', 'folder');
     const file = row('Physics/Note.md');

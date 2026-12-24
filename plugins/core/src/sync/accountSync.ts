@@ -16,6 +16,8 @@ export interface AccountSyncEngine {
   placementAvailable(path: string, rootId?: string): Promise<boolean>;
   startRoot(record: RootRecord): Promise<void>;
   updateRootFromAccount(root: RootInfo): Promise<void>;
+  /** True when a held, settled record already matches the account root, so an update would change nothing. */
+  rootInfoApplied(root: RootInfo): Promise<boolean>;
   mountRoot(root: RootInfo): Promise<void>;
   stopRoot(rootId: string, mode: 'stop' | 'removed' | 'left'): Promise<void>;
   pendingPlacements(): ReadonlySet<string>;
@@ -52,6 +54,8 @@ export class AccountSync {
     private readonly feedHub: Pick<FeedHub, 'onAccount'>,
     private readonly coordinator: RootActionCoordinator,
     private readonly clock: Clock = defaultClock(),
+    /** A root whose people may have changed; null after a full reconcile, when any root's may have. */
+    private readonly onRootEvent: (rootId: string | null) => void = () => undefined,
   ) {}
 
   async start(): Promise<void> {
@@ -159,6 +163,13 @@ export class AccountSync {
 
   private async apply(event: AccountFeedEvent, generation: number, publishing: boolean): Promise<void> {
     this.checkpoint(generation);
+    // Another person's access change names roots whose metadata is unchanged
+    // here. Applying it would do nothing, so it never joins a local action.
+    if (event.kind === 'root.updated' && event.root !== null && await this.engine.rootInfoApplied(event.root)) {
+      this.checkpoint(generation);
+      this.onRootEvent(event.rootId);
+      return;
+    }
     const pending = this.coordinator.wait(event.rootId);
     if (pending) {
       await pending;
@@ -169,6 +180,7 @@ export class AccountSync {
     if (!pending && !stale()) await this.applyEvent(event, generation, stale, publishing);
     this.checkpoint(generation);
     if (pending || stale()) await this.reconcileSnapshot(generation, event.rootId);
+    this.onRootEvent(event.rootId);
   }
 
   private async applyEvent(event: AccountFeedEvent, generation: number, stale: () => boolean, publishing: boolean): Promise<void> {
@@ -237,8 +249,9 @@ export class AccountSync {
       const stale = () => this.coordinator.isDisposed || this.coordinator.version !== version;
       await this.applySnapshot(generation, stale, only);
       this.checkpoint(generation);
-      if (!stale()) return;
+      if (!stale()) break;
     }
+    if (only === undefined && !this.coordinator.isDisposed) this.onRootEvent(null);
   }
 
   private async applySnapshot(generation: number, stale: () => boolean, only?: string): Promise<void> {

@@ -965,6 +965,29 @@ describe('SyncEngine multi-root core', () => {
     expect(f.vault.binary(file.path)).toEqual(edit);
   });
 
+  it('rootInfoApplied is true only for a held record that already matches the account root', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const a: RootInfo = { id: ROOT_A, name: 'A', kind: 'folder', role: 'owner', ownerName: 'Owner', parent: null, leadRootId: null };
+    await expect(f.engine.rootInfoApplied(a)).resolves.toBe(true);
+    for (const changed of [
+      { ...a, name: 'Renamed' }, { ...a, role: 'editor' as const }, { ...a, ownerName: 'Someone' },
+      { ...a, leadRootId: ROOT_B }, { ...a, parent: { rootId: ROOT_B, mountNodeId: REMOTE_FOLDER } },
+      { ...a, id: 'f'.repeat(32) },
+    ]) await expect(f.engine.rootInfoApplied(changed)).resolves.toBe(false);
+  });
+
+  it('rootInfoApplied is false while an adoption is pending', async () => {
+    const f = await twoRootFixture();
+    await f.engine.startAll(); await f.engine.rootsSettled();
+    const b: RootInfo = { id: ROOT_B, name: 'B', kind: 'folder', role: 'owner', ownerName: '', parent: null, leadRootId: null };
+    await expect(f.engine.rootInfoApplied(b)).resolves.toBe(true);
+    await f.registry.beginAdoption({ rootId: ROOT_B, fromRootId: ROOT_A, mountNodeId: REMOTE_FOLDER, kind: 'folder', step: 'copying' });
+    await expect(f.engine.rootInfoApplied(b)).resolves.toBe(false);
+    await f.registry.completeAdoption(ROOT_B);
+    await expect(f.engine.rootInfoApplied(b)).resolves.toBe(true);
+  });
+
   it('Leave ignores a separately placed file from another owner even when parked or offline', async () => {
     const f = await twoRootFixture({ roleA: 'editor' });
     const b = (await f.registry.roots()).find((record) => record.rootId === ROOT_B)!;

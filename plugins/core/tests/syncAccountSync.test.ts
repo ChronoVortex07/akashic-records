@@ -11,6 +11,81 @@ const FIRST = '11111111111111111111111111111111';
 const SECOND = '22222222222222222222222222222222';
 
 describe('AccountSync', () => {
+  it('reports the root of every applied event, and null after a reset reconcile', async () => {
+    const first = root('First', FIRST);
+    const second = root('Second', SECOND);
+    const onRootEvent = vi.fn();
+    const f = setup([record(first, 'First'), record(second, 'Second')], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: { ...first, name: 'Renamed' }, placement: null },
+      { seq: 2, kind: 'root.updated', rootId: SECOND, root: second, placement: null },
+    ], [], undefined, undefined, onRootEvent);
+    await f.sync.catchUp();
+    expect(onRootEvent.mock.calls).toEqual([[FIRST], [SECOND]]);
+    f.api.getAccountFeed.mockResolvedValueOnce({ cursor: 2, reset: true, events: [] });
+    await f.sync.catchUp();
+    expect(onRootEvent.mock.calls.slice(2)).toEqual([[null]]);
+  });
+
+  it('an unchanged root.updated skips the engine update', async () => {
+    const first = root('First', FIRST);
+    const onRootEvent = vi.fn();
+    const f = setup([record(first, 'First')], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: first, placement: null },
+    ], [], undefined, undefined, onRootEvent);
+    f.engine.rootInfoApplied.mockResolvedValue(true);
+    await f.sync.catchUp();
+    expect(f.engine.rootInfoApplied).toHaveBeenCalledWith(first);
+    expect(f.engine.updateRootFromAccount).not.toHaveBeenCalled();
+    expect(onRootEvent.mock.calls).toEqual([[FIRST]]);
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it('a root.updated the engine has not applied (for example a pending loss) still reaches the engine', async () => {
+    const first = root('First', FIRST);
+    const f = setup([record(first, 'First')], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: first, placement: null },
+    ]);
+    await f.sync.catchUp();
+    expect(f.engine.updateRootFromAccount).toHaveBeenCalledExactlyOnceWith(first);
+  });
+
+  it('an unchanged roster event during an in-flight split neither waits nor reconciles', async () => {
+    const coordinator = new RootActionCoordinator();
+    const claim = coordinator.claim(FIRST);
+    const first = root('First', FIRST);
+    const onRootEvent = vi.fn();
+    const f = setup([record(first, 'First')], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: first, placement: null },
+    ], [], undefined, coordinator, onRootEvent);
+    f.engine.rootInfoApplied.mockResolvedValue(true);
+    const waiting = vi.spyOn(coordinator, 'wait');
+    try {
+      await f.sync.catchUp();
+    } finally { claim.complete(); }
+    expect(waiting).not.toHaveBeenCalled();
+    expect(f.api.listRoots).not.toHaveBeenCalled();
+    expect(f.engine.mountRoot).not.toHaveBeenCalled();
+    expect(onRootEvent.mock.calls).toEqual([[FIRST]]);
+    expect(await f.registry.accountCursor()).toBe(1);
+  });
+
+  it('a changed root.updated during an in-flight action keeps the wait-then-reconcile path', async () => {
+    const coordinator = new RootActionCoordinator();
+    const claim = coordinator.claim(FIRST);
+    const first = root('First', FIRST);
+    const onRootEvent = vi.fn();
+    const f = setup([record(first, 'First')], [
+      { seq: 1, kind: 'root.updated', rootId: FIRST, root: { ...first, name: 'Renamed' }, placement: null },
+    ], [], undefined, coordinator, onRootEvent);
+    const waiting = vi.spyOn(coordinator, 'wait');
+    const catchingUp = f.sync.catchUp();
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(FIRST));
+    } finally { claim.complete(); await catchingUp; }
+    expect(f.api.listRoots).toHaveBeenCalledTimes(1);
+    expect(onRootEvent.mock.calls).toEqual([[FIRST]]);
+  });
+
   it.each(['root.updated', 'root.added', 'snapshot'] as const)(
     'a stale %s cannot overwrite or re-add a root during Leave', async (kind) => {
       const coordinator = new RootActionCoordinator();
@@ -527,6 +602,7 @@ function setup(
   order: string[] = [],
   clock?: FakeClock,
   coordinator = new RootActionCoordinator(),
+  onRootEvent?: (rootId: string | null) => void,
 ) {
   const records = [...initial];
   let cursor = 0;
@@ -592,6 +668,7 @@ function setup(
     setAutoAdd: vi.fn(async () => undefined),
   };
   const engine: AccountSyncEngine & {
+    rootInfoApplied: ReturnType<typeof vi.fn>;
     placementAvailable: ReturnType<typeof vi.fn>;
     startRoot: ReturnType<typeof vi.fn>;
     stopRoot: ReturnType<typeof vi.fn>;
@@ -604,6 +681,7 @@ function setup(
       await registry.putRoot(next);
     }),
     updateRootFromAccount: vi.fn(async () => undefined),
+    rootInfoApplied: vi.fn(async () => false),
     mountRoot: vi.fn(async () => undefined),
     stopRoot: vi.fn(async () => undefined),
     pendingPlacements: () => new Set(records.filter((r) => r.pendingPlacement).map((r) => r.rootId)),
@@ -626,7 +704,7 @@ function setup(
       return () => { accountListener = null; };
     }),
   } as unknown as FeedHub;
-  const sync = new AccountSync(engine, registry, api, hub, coordinator, clock);
+  const sync = new AccountSync(engine, registry, api, hub, coordinator, clock, onRootEvent);
   return { sync, registry, records, engine, api,
     accountListener: () => accountListener, accountError: () => accountError };
 }

@@ -973,6 +973,27 @@ describe('Akashic panel', () => {
     expect(rootEl.textContent).toContain('Ana');
   });
 
+  it('reloads active-root People when the people of every root may have changed', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [{
+      userId: '1'.repeat(32), displayName: 'Alex', role: 'owner', email: null, inherited: false,
+    }]);
+    const peopleFor = vi.spyOn(state, 'peopleFor');
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    state.people.set(ROOT_A, [{
+      userId: '2'.repeat(32), displayName: 'Ana', role: 'editor', email: null, inherited: false,
+    }]);
+    state.emit({ type: 'people', rootId: null, generation: state.generation });
+    await flush();
+
+    expect(peopleFor).toHaveBeenCalledTimes(2);
+    expect(rootEl.textContent).toContain('Ana');
+  });
+
   it('signed-out panel is the sign-in page', async () => {
     const { host, panel, root: rootEl } = setup();
     await panel.onOpen();

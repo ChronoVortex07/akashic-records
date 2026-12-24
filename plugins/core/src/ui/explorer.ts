@@ -516,6 +516,10 @@ export class Explorer {
 
   private consumeChange(change: AkashicUiChange): void {
     if (!this.started || change.type !== 'people' || change.generation !== this.state.generation) return;
+    if (change.rootId === null) {
+      this.people.clear();
+      return;
+    }
     const root = this.state.roots.find((candidate) => candidate.rootId === change.rootId);
     if (root !== undefined) this.people.delete(this.peopleKey(root));
   }

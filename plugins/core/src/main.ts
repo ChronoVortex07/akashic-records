@@ -1940,7 +1940,10 @@ export default class AkashicRecordsPlugin extends Plugin {
     if (accountSync === null) {
       const api = this.createSyncApi();
       const hub = engine.accountFeedHub();
-      accountSync = new AccountSync(engine, this.syncRegistry, api, hub, coordinator);
+      accountSync = new AccountSync(engine, this.syncRegistry, api, hub, coordinator, undefined, (rootId) => {
+        if (rootId === null) this.uiState.allPeopleChanged(generation);
+        else this.uiState.peopleChanged(rootId, generation);
+      });
       if (
         this.disposed || generation !== this.syncGeneration
         || this.syncEngine !== engine || this.rootActions !== actions
