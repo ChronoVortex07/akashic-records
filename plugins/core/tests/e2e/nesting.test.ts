@@ -18,7 +18,7 @@ import { CLIENT_REVISION_HEADER } from '../../src/client/contract';
 import { NetworkError, type HttpTransport } from '../../src/client/transport';
 import { AccountSync } from '../../src/sync/accountSync';
 import { SyncApi } from '../../src/sync/api';
-import { embeddedCompanions, groupFolderName, noteBasename } from '../../src/sync/companions';
+import { companionLeads, embeddedCompanions, folderCompanions, groupFolderName, noteBasename } from '../../src/sync/companions';
 import type { NodeView, OpResult, TreeOp } from '../../src/sync/contract';
 import { SyncEngine } from '../../src/sync/engine';
 import type { WebSocketLike } from '../../src/sync/feed';
@@ -70,6 +70,10 @@ const RENAME_TEXT = 'AR_NEST_RENAME_TEXT_b5c6';
 const EMBED_NOTE = 'ARNestEmbed-c7d8.md';
 const EMBED_IMAGE = 'ARNestImage-d9ea.png';
 const EMBED_TEXT = `AR_NEST_EMBED_TEXT_ebfc ![[${EMBED_IMAGE}]]`;
+const GALLERY = 'ARNestGallery-7a1b';
+const GALLERY_NOTE = 'ARNestLook-8b2c.md';
+const GALLERY_IMAGE = 'ARNestPic-9c3d.png';
+const GALLERY_TEXT = `AR_NEST_GALLERY_TEXT_ad4e ![[${GALLERY_IMAGE}]]`;
 const DELETED = 'ARNestDeleted-fd0e';
 const DELETED_NOTE = 'ARNestDeletedNote-0f1a.md';
 const DELETED_TEXT = 'AR_NEST_DELETED_TEXT_1b2c';
@@ -84,6 +88,7 @@ const OFFLINE_EDIT = 'AR_OFFLINE_EDIT_a4b5';
 const LEAVE_BYTES = patternedBytes(32 * 1024, 93);
 const SHARED_BYTES = patternedBytes(96 * 1024, 41);
 const IMAGE_BYTES = patternedBytes(12 * 1024, 59);
+const GALLERY_BYTES = patternedBytes(12 * 1024, 61);
 
 interface DocSocketRecord {
   socket: WebSocket;
@@ -167,6 +172,8 @@ beforeAll(async () => {
   await a.vault.writeText(`${OUTER}/${EMBED_NOTE}`, EMBED_TEXT);
   await a.vault.writeBinary(`${OUTER}/${EMBED_IMAGE}`, IMAGE_BYTES);
   await a.vault.writeText(`${OUTER}/${DELETED}/${DELETED_NOTE}`, DELETED_TEXT);
+  await a.vault.writeText(`${OUTER}/${GALLERY}/${GALLERY_NOTE}`, GALLERY_TEXT);
+  await a.vault.writeBinary(`${OUTER}/${GALLERY_IMAGE}`, GALLERY_BYTES);
   const outer = await a.actions.makeAkashic(OUTER, 'folder');
   if (outer === null) throw new Error('Setup was cancelled');
   outerId = outer.rootId;
@@ -176,9 +183,11 @@ beforeAll(async () => {
     [`${OUTER}/${RENAMING}/${OLD_NOTE}`, RENAME_TEXT],
     [`${OUTER}/${EMBED_NOTE}`, EMBED_TEXT],
     [`${OUTER}/${DELETED}/${DELETED_NOTE}`, DELETED_TEXT],
+    [`${OUTER}/${GALLERY}/${GALLERY_NOTE}`, GALLERY_TEXT],
   ] as const) await waitForRootFile(b, outerId, path, text, 60_000);
   await waitForBinary(b.vault, `${OUTER}/${SHARED}/${SHARED_FILE}`, SHARED_BYTES, 60_000);
   await waitForBinary(b.vault, `${OUTER}/${EMBED_IMAGE}`, IMAGE_BYTES, 60_000);
+  await waitForBinary(b.vault, `${OUTER}/${GALLERY_IMAGE}`, GALLERY_BYTES, 60_000);
   await Promise.all([a.engine.rootsSettled(), b.engine.rootsSettled()]);
 }, 180_000);
 
@@ -674,6 +683,38 @@ describe.skipIf(!URL_)('live sharing of part of an Akashic folder on four device
       expect(equalBytes(await vault.readBinary(`${OUTER}/${EMBED_IMAGE}`), IMAGE_BYTES)).toBe(true);
     }
     expect(messages(c.id)).toEqual([`${OWNER_NAME} stopped sharing ${EMBED_NOTE} with you`]);
+  }, TEST_TIMEOUT);
+
+  it('a folder invite carries an outside image and the recipient resolves the embed', async () => {
+    const folderPath = `${OUTER}/${GALLERY}`;
+    const notePath = `${folderPath}/${GALLERY_NOTE}`;
+    const imagePath = `${OUTER}/${GALLERY_IMAGE}`;
+    const cache = await metadataCacheFor(a.vault);
+    const candidates = await folderCompanions(cache as never, [cache.file(notePath) as never], folderPath, a.engine,
+      async (id) => (await deviceA.api.people(id)).people, () => ({ current: () => true }), companionLeads(a.engine, outerId));
+    expect(candidates).toEqual([expect.objectContaining({
+      path: imagePath, rootId: outerId, rel: GALLERY_IMAGE, name: GALLERY_IMAGE, isImage: true })]);
+
+    const galleryId = await a.actions.shareItem(target(GALLERY, 'folder'), {
+      email: FRIEND_EMAIL, role: 'viewer', withRoots: [], companions: candidates,
+    });
+    const invitation = (await deviceC.api.myInvitations()).invitations.find(({ vaultId }) => vaultId === galleryId);
+    expect(invitation).toMatchObject({ vaultName: GALLERY, fromName: OWNER_NAME, role: 'viewer' });
+    expect(invitation!.companions).toEqual([expect.objectContaining({ name: GALLERY_IMAGE, kind: 'file' })]);
+    const imageId = invitation!.companions[0]!.rootId;
+
+    await acceptOnC(invitation!.id);
+    const group = `Shared with me/${groupFolderName(OWNER_NAME, GALLERY)}`;
+    const placedNote = `${group}/${GALLERY}/${GALLERY_NOTE}`;
+    await waitForRootFile(c, galleryId, placedNote, GALLERY_TEXT);
+    await waitFor(() => c.engine.rootRecord(imageId) !== null, 'the folder\'s outside image did not reach C');
+    await waitForBinary(c.vault, `${group}/${GALLERY_IMAGE}`, GALLERY_BYTES, TEST_TIMEOUT);
+    // Obsidian's shortest-path rule resolves the bare-name embed to the image beside the folder.
+    const received = await metadataCacheFor(c.vault);
+    const embeds = received.getFileCache(received.file(placedNote))?.embeds ?? [];
+    expect(embeds.map(({ link }) => received.getFirstLinkpathDest(link, placedNote)?.path))
+      .toEqual([`${group}/${GALLERY_IMAGE}`]);
+    for (const runtime of [a, b]) await waitForMounted(runtime, imageId, outerId, imagePath);
   }, TEST_TIMEOUT);
 
   it('Leave waits for the last upload and stores relay-acknowledged note text before 204', async () => {

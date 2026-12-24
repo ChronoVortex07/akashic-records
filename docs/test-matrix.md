@@ -3091,3 +3091,26 @@ role. Use a clean placement so a prior personal delete cannot be mistaken for pl
 | Leave waits through pending note and nested attachment uploads, then finishes automatically. The owner has the final content. | ⏳ | ⏳ |
 | Leave anyway requires explicit consent for blocked work. Move back retains access and restores the top. Offline offers only Move back. | ⏳ | ⏳ |
 | Stop syncing a shared or owned root offline. Files, folders, mounted contents and empty placeholders stay in place. They remain unsynced after restart and reconnect. Add to this vault starts sync again. | ⏳ | ⏳ |
+
+Owner device check of 0.7.0-beta.4 (2026-12-24): reported working overall ("rest seem to work") apart from three
+findings, F1–F3, fixed in 0.7.0-beta.5 (§15). Rows above were not recorded individually.
+
+## 15. Device-check fixes (plugin beta 0.7.0-beta.5)
+
+Design: [beta.5 device-check fixes](superpowers/specs/2026-12-24-beta5-device-check-fixes-design.md). Paired server
+roll with no migration (schema stays 10, public API revision 7). Use disposable accounts and record ids, versions,
+counts and timings only.
+
+| Deployment check | Expected | Recorded result |
+|---|---|---|
+| Paired roll | Same-SHA backend and sync server, both healthy, schema 10 unchanged, public API revision 7, `GET people` carries `inherited_role` for owners and managers only | ⏳ |
+
+### Device checks
+
+Run on Android and iPad. Record app, OS and plugin versions and which device held each role.
+
+| Check | Android | iPad |
+|---|---|---|
+| F1. With Obsidian open on the owner's device, a recipient deletes (leaves) a shared file. The owner's **Shared with N people** badge drops without a restart. A recipient accepting a folder adds the badge to it, and to notes inside it that are their own shared items. | ⏳ | ⏳ |
+| F2. Share a folder whose note embeds an image stored outside the folder. The dialog shows **Also share 1 image its notes use**, ticked. After acceptance the recipient sees the note with the image rendering. An image inside the folder is not listed. | ⏳ | ⏳ |
+| F3. Share a folder as viewer, then raise the person to editor on a note inside it. Choosing **Viewer** on the note succeeds and leaves them a viewer. **Remove access** is not offered on the note, and the row shows the folder lock. Removing them from the folder ends their access to the note. | ⏳ | ⏳ |

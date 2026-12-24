@@ -5,6 +5,22 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
+**2026-12-24 (later): 0.7.0-beta.5 BUILT on local branch `beta5`** (worktree `/srv/dev/worktrees/akashic-records/beta4`,
+from `main` `e5aa6ad`; not merged, pushed, rolled or released). The owner's beta.4 device check (§14) passed apart from
+three findings, diagnosed from the production access log and a read-only database copy:
+F1 stale **Shared with N people** badge (the owner's device was never told of others' roster changes), F2 folder shares
+skipped the images their notes embed from outside the folder (single-note-only by design), F3 a raised role on a note
+inside a viewer-shared folder could not go back to viewer (409 `role_inherited` shown as "try again"). Owner rulings
+D1–D4: the server sends `root.updated` to every other member of a root whose people changed, and of its nested roots
+(no migration); an interim ticked folder prompt; role menus start at the folder's role, picking it removes the raise,
+no Remove while a folder grants access; beta.5 before the receiver slice. Bundle guard → 1 MB (owner). Spec
+`docs/superpowers/specs/2026-12-24-beta5-device-check-fixes-design.md`, plan
+`docs/superpowers/plans/2026-12-24-beta5-device-check-fixes.md`, ledger
+`.superpowers/sdd/2026-12-24-beta5-device-check-fixes/progress.md`, release notes `docs/release-notes/0.7.0-beta.5.md`,
+device rows test-matrix §15. NEXT (each needs the owner): final review fixes → merge `beta5` → main + push; paired
+same-SHA server roll (no schema change); `scripts/release.sh --beta 0.7.0-beta.5`; device check §15; then the
+receiver slice on `managed-media`.
+
 **2026-12-24: 0.7.0-beta.4 RELEASED** (BRAT pre-release from `main` `b9defbf`; production rolled to schema 10 on
 `353a2afac068`, backup `/srv/dev/archives/akashic-records-pre-no-trace-20261223`, 0 invitations withdrawn; rollback pair
 `241d65094eb8` kept). CI green on `353a2af` after 4 load-regression rounds (2 real races fixed incl. a beta.4 activation-

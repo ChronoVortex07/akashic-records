@@ -309,9 +309,14 @@ describe.skipIf(!URL_)('live whole-vault sharing', () => {
     expect(kickedConnections.some(({ path }) => path.startsWith('document:'))).toBe(true);
     expect(kickedConnections.some(({ path }) => path.startsWith('feed:'))).toBe(true);
 
+    const ownerCursor = await latestFeedCursor(owner.api);
     const requestSentAt = performance.now();
     await owner.api.removePerson(sharedVaultId, friend.capabilities.auth.user.id);
     const responseAt = performance.now();
+    // The owner's device hears that the people changed, so its badge can drop (beta.5 D1).
+    expect((await owner.api.getAccountFeed(ownerCursor)).events.map(({ kind, rootId }) => [kind, rootId]))
+      .toContainEqual(['root.updated', sharedVaultId]);
+    expect((await owner.api.people(sharedVaultId)).people).toHaveLength(1);
     await assertConnectionsClosedWithin(kickedConnections, requestSentAt, responseAt, 'removal');
     await waitFor(() => friendShared.engine.rootRecord(sharedVaultId) === null,
       'removed shared binding did not finish access-loss cleanup');
@@ -576,4 +581,12 @@ async function appendOwn(marker: string): Promise<void> {
   await waitFor(async () => await persistedText(ownNoteId) === ownExpectedText,
     'friend own-vault edit did not reach Python persistence');
   expect(friendOwnSocket.socket.readyState).toBe(WebSocket.OPEN);
+}
+
+async function latestFeedCursor(api: Pick<SyncApi, 'getAccountFeed'>): Promise<number> {
+  for (let cursor = 0; ;) {
+    const page = await api.getAccountFeed(cursor);
+    if (page.events.length === 0 || page.cursor === cursor) return page.cursor;
+    cursor = page.cursor;
+  }
 }
