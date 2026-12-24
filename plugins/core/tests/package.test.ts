@@ -31,9 +31,9 @@ describe('bundle rules', () => {
     ]);
   });
 
-  it('allows a bundle just under the 900 KB guard and rejects one at it (owner ruling 2026-12-13)', () => {
-    expect(checkBundle('a'.repeat(899_999))).toEqual([]);
-    expect(checkBundle('a'.repeat(900_000))).toEqual(['bundle unexpectedly large (>=900 KB)']);
+  it('allows a bundle just under the 1 MB guard and rejects one at it (owner ruling 2026-12-24, beta.5)', () => {
+    expect(checkBundle('a'.repeat(999_999))).toEqual([]);
+    expect(checkBundle('a'.repeat(1_000_000))).toEqual(['bundle unexpectedly large (>=1000 KB)']);
   });
 });
 
