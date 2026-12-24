@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { Menu, Modal, Notice, Vault, type App, type PluginManifest } from 'obsidian';
 import AkashicRecordsPlugin from '../src/main';
-import type { SyncApi } from '../src/sync/api';
+import { SyncApiError, type SyncApi } from '../src/sync/api';
+import { ROLE_INHERITED_MESSAGE } from '../src/ui/personAccess';
 import type { Invitation } from '../src/sync/contract';
 import type { SyncEngine } from '../src/sync/engine';
 import type { Binding } from '../src/sync/store';
@@ -265,6 +266,59 @@ describe('share modal', () => {
     // A direct person keeps the full menu with Remove.
     roleButton('Lee')?.click();
     expect(shownMenu().items.map(({ title }) => title)).toEqual(['Viewer', 'Editor', 'Manager', 'Remove access']);
+  });
+
+  it('a raised person offers roles from the folder floor; the floor removes the raise', async () => {
+    const lee = { userId: '5'.repeat(32), displayName: 'Lee', role: 'editor' as const, email: 'lee@example.com',
+      inherited: false, inheritedRole: 'viewer' as const };
+    const api = {
+      people: vi.fn(async () => ({ people: [lee], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(async () => undefined),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, folderTarget('Labs'));
+    modal.open();
+    await flush();
+    const row = rowWithText(modal, 'Lee');
+    expect(descendants(row).find((element) => hasClass(element, 'akashic-share-lock'))?.attributes['aria-label'])
+      .toBe('Access from a folder above');
+    descendants(row).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    expect(shownMenu().items.map(({ title }) => title)).toEqual(['Viewer', 'Editor', 'Manager']);
+    menuItem('Viewer').callback?.();
+    await flush();
+    expect(api.removePerson).toHaveBeenCalledExactlyOnceWith(VAULT_ID, lee.userId);
+    expect(api.setRole).not.toHaveBeenCalled();
+    expect(noticeMessages()).toEqual(['Lee is now a viewer.']);
+  });
+
+  it('role_inherited shows the folder-above message and reloads', async () => {
+    const sam = { userId: '3'.repeat(32), displayName: 'Sam', role: 'editor' as const, email: 'sam@example.com', inherited: false };
+    const api = {
+      people: vi.fn(async () => ({ people: [sam], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), removePerson: vi.fn(),
+      setRole: vi.fn(async () => { throw new SyncApiError('role_inherited', 'inherited'); }),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, folderTarget('Research'));
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Sam')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    menuItem('Viewer').callback?.();
+    await flush();
+    expect(api.people).toHaveBeenCalledTimes(2);
+    expect(elementWithClass(modal, 'akashic-error').textContent).toBe(ROLE_INHERITED_MESSAGE);
+  });
+
+  it('a folder raised to the note role makes the person inherited', async () => {
+    const ana = { userId: '6'.repeat(32), displayName: 'Ana', role: 'editor' as const, email: 'ana@example.com',
+      inherited: true, inheritedRole: 'editor' as const };
+    const api = {
+      people: vi.fn(async () => ({ people: [ana], invitations: [] })),
+      invite: vi.fn(), withdrawInvitation: vi.fn(), setRole: vi.fn(), removePerson: vi.fn(),
+    } as unknown as ShareApiStub;
+    const modal = new ShareModal({} as App, api, folderTarget('Labs'));
+    modal.open();
+    await flush();
+    descendants(rowWithText(modal, 'Ana')).find((element) => hasClass(element, 'akashic-share-role'))?.click();
+    expect(shownMenu().items.map(({ title }) => title)).toEqual(['Manager']);
   });
 
   it('before the split everyone listed is inherited and the folder above keeps its invitations', async () => {

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Menu, Modal, Notice } from 'obsidian';
 
+import { SyncApiError } from '../src/sync/api';
 import type { Invitation, Person } from '../src/sync/contract';
+import { ROLE_INHERITED_MESSAGE } from '../src/ui/personAccess';
 import { InvitationActions } from '../src/sync/invitationActions';
 import type { EngineStatus, SyncEngine, SyncStatus } from '../src/sync/engine';
 import type { RootRecord } from '../src/sync/registry';
@@ -687,6 +689,59 @@ describe('Akashic panel', () => {
       ROOT_A, USER_SAM, state.generation,
     );
     expect((Notice as unknown as { messages: string[] }).messages).toEqual(['Removed Sam.']);
+  });
+
+  it('a raised person offers roles from the folder floor; the floor removes the raise', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false, inheritedRole: 'viewer' },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    expect(personRow(rootEl, 'Sam').children.some((child) => child.attributes['aria-label'] === 'Access from a folder above')).toBe(true);
+    personRow(rootEl, 'Sam').click();
+    expect((Menu as unknown as StubMenuStatic).shown?.items.map(({ title }) => title)).toEqual(['Viewer', 'Editor', 'Manager']);
+    menuItem('Viewer').click();
+    await flush();
+
+    expect(host.removePerson).toHaveBeenCalledExactlyOnceWith(ROOT_A, USER_SAM, state.generation);
+    expect(host.changePersonRole).not.toHaveBeenCalled();
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual(['Sam is now a viewer.']);
+  });
+
+  it('role_inherited shows the folder-above notice', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: false },
+    ]);
+    const { host, panel, root: rootEl } = setup(state);
+    vi.mocked(host.changePersonRole).mockRejectedValue(new SyncApiError('role_inherited', 'inherited'));
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    menuItem('Viewer').click();
+    await flush();
+
+    expect((Notice as unknown as { messages: string[] }).messages).toEqual([ROLE_INHERITED_MESSAGE]);
+  });
+
+  it('a person inherited at the floor can only be raised and not removed', async () => {
+    const state = new TestUiState();
+    signedIn(state);
+    state.people.set(ROOT_A, [
+      { userId: USER_SAM, displayName: 'Sam', role: 'editor', email: null, inherited: true, inheritedRole: 'editor' },
+    ]);
+    const { panel, root: rootEl } = setup(state);
+    await panel.onOpen();
+    await flush();
+
+    personRow(rootEl, 'Sam').click();
+    expect((Menu as unknown as StubMenuStatic).shown?.items.map(({ title }) => title)).toEqual(['Manager']);
   });
 
   it.each(['editor', 'viewer'] as const)('editors and viewers get plain person rows: %s', async (role) => {

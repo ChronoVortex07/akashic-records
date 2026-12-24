@@ -1,6 +1,7 @@
 import { ItemView, Menu, Notice, setIcon, type App, type WorkspaceLeaf } from 'obsidian';
 
 import type { CoreSettings } from '../settings';
+import { SyncApiError } from '../sync/api';
 import { canShare } from '../sync/companions';
 import type { Invitation, Person, ShareRole } from '../sync/contract';
 import type { InvitationActions } from '../sync/invitationActions';
@@ -8,6 +9,7 @@ import type { ShareTarget } from '../sync/rootActions';
 import type { RootInfo } from '../sync/rootsContract';
 import { AddRootsModal } from './AddRootsModal';
 import { formatBytes, ownersFirst, roleLabel, withArticle } from './format';
+import { personAccess, ROLE_INHERITED_MESSAGE } from './personAccess';
 import {
   MIN_PANE_BODY_PX,
   PANEL_SECTION_ORDER,
@@ -518,16 +520,17 @@ export class AkashicPanel extends ItemView {
   private renderPeople(section: HTMLElement, activeRoot: RootView | undefined): void {
     const account = this.host.uiState.account;
     for (const person of ownersFirst(this.people)) {
+      const access = personAccess(person, false);
       const canManage = activeRoot !== undefined && managesPeople(activeRoot)
         && person.role !== 'owner' && account.kind === 'signed-in'
-        && person.userId !== account.userId && !person.inherited;
+        && person.userId !== account.userId && (access.roles.length > 0 || access.removable);
       const line = canManage
         ? keyed(section.createEl('button', { cls: 'akashic-panel-person' }), `person:${person.userId}`)
         : section.createDiv({ cls: 'akashic-panel-person' });
       if (canManage) (line as HTMLButtonElement).disabled = this.personAccessBusy;
       line.createSpan({ cls: 'akashic-panel-avatar', text: initial(person.displayName) });
       line.createSpan({ text: person.displayName });
-      if (person.inherited) {
+      if (access.floor !== null) {
         const lock = line.createSpan({ cls: 'akashic-panel-lock' });
         lock.setAttribute('aria-label', 'Access from a folder above');
         setIcon(lock, 'lock');
@@ -578,17 +581,29 @@ export class AkashicPanel extends ItemView {
     const generation = this.currentGeneration();
     const menu = new Menu();
     const root = this.activePeopleRoot();
-    if (root !== undefined && canShare(root)) {
-      for (const role of SHARE_ROLES) {
+    const access = personAccess(person, false);
+    const roles = root !== undefined && canShare(root) ? access.roles : [];
+    if (roles.length === 0 && !access.removable) return;
+    if (roles.length > 0) {
+      for (const role of roles) {
         menu.addItem((item) => item
           .setTitle(roleLabel(role))
           .setChecked(person.role === role)
           .setDisabled(this.personAccessBusy)
           .onClick(() => {
-            void this.changePersonRole(rootId, person, role, generation);
+            // Back to the folder's role: end the raise; the folder's access remains.
+            if (access.lowerToFloorRemoves && role === access.floor) {
+              void this.runPersonAccessChange(rootId, generation,
+                () => this.host.removePerson(rootId, person.userId, generation),
+                `${person.displayName} is now ${withArticle(role)}.`);
+            } else void this.changePersonRole(rootId, person, role, generation);
           }));
       }
-      menu.addSeparator();
+      if (access.removable) menu.addSeparator();
+    }
+    if (!access.removable) {
+      menu.showAtMouseEvent(event);
+      return;
     }
     menu
       .addItem((item) => item
@@ -643,10 +658,11 @@ export class AkashicPanel extends ItemView {
     let failed = false;
     try {
       await change();
-    } catch {
+    } catch (error) {
       failed = true;
       if (this.personAccessCurrent(request, rootId, generation)) {
-        new Notice('Could not change access. Try again.');
+        new Notice(error instanceof SyncApiError && error.kind === 'role_inherited'
+          ? ROLE_INHERITED_MESSAGE : 'Could not change access. Try again.');
         await this.reloadPeopleAfterRefusal(rootId, generation);
       }
     }
@@ -980,8 +996,6 @@ export class AkashicPanel extends ItemView {
 function managesPeople(root: RootView): boolean {
   return root.role === 'owner' || root.role === 'manager';
 }
-
-const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];
 
 function sectionTitle(id: PanelSectionId): string {
   if (id === 'transfers') return 'Transfers';

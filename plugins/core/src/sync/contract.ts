@@ -45,6 +45,8 @@ export interface Person {
   role: VaultRole;
   email: string | null;
   inherited: boolean;
+  /** The role held from folders above; told only to owners and managers. Absent from older servers. */
+  inheritedRole?: ShareRole | null;
 }
 
 export interface PendingInvitation {
@@ -359,9 +361,11 @@ export function parseVaultsResponse(value: unknown): Parsed<VaultsResponse> {
 
 export function parsePerson(value: unknown): Parsed<Person> {
   const inherited = isObj(value) && value.inherited === undefined ? false : isObj(value) ? value.inherited : undefined;
+  const inheritedRole = isObj(value) ? value.inherited_role ?? null : undefined;
   if (
     !isObj(value) || !isId(value.user_id) || !isString(value.display_name) || !isVaultRole(value.role) ||
-    (value.email !== null && !isString(value.email)) || typeof inherited !== 'boolean'
+    (value.email !== null && !isString(value.email)) || typeof inherited !== 'boolean' ||
+    (inheritedRole !== null && !isShareRole(inheritedRole))
   ) {
     return fail('person: missing or malformed fields');
   }
@@ -373,6 +377,7 @@ export function parsePerson(value: unknown): Parsed<Person> {
       role: value.role,
       email: value.email,
       inherited,
+      inheritedRole,
     },
   };
 }

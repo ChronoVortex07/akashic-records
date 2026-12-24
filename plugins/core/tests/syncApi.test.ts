@@ -427,7 +427,11 @@ describe('shared sync contract fixtures (also validated by the backend)', () => 
     });
     expect(parsePerson({
       user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: null,
-    })).toMatchObject({ ok: true, value: { inherited: false } });
+    })).toMatchObject({ ok: true, value: { inherited: false, inheritedRole: null } });
+    const sam = { user_id: '2'.repeat(32), display_name: 'Sam', role: 'editor', email: null, inherited: false };
+    expect(parsePerson({ ...sam, inherited_role: 'viewer' })).toMatchObject({ ok: true, value: { inheritedRole: 'viewer' } });
+    expect(parsePerson({ ...sam, inherited_role: null })).toMatchObject({ ok: true, value: { inheritedRole: null } });
+    expect(parsePerson({ ...sam, inherited_role: 'owner' }).ok).toBe(false);
     expect(parseInvitation({
       id: '3'.repeat(32),
       vault_id: '1'.repeat(32),
@@ -685,7 +689,7 @@ describe('SyncApi', () => {
     });
     await expect(api.people(vaultId)).resolves.toEqual({
       people: [{
-        userId: '2'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com', inherited: true,
+        userId: '2'.repeat(32), displayName: 'Sam', role: 'editor', email: 'sam@example.com', inherited: true, inheritedRole: null,
       }],
       invitations: null,
     });

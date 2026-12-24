@@ -1,17 +1,17 @@
 import { Menu, Modal, Notice, setIcon, type App } from 'obsidian';
 
-import type { SyncApi } from '../sync/api';
+import { SyncApiError, type SyncApi } from '../sync/api';
 import type { CompanionCandidate, CompanionSource } from '../sync/companions';
 import { PendingAdoptionError, SplitBusyError, type ShareInvite, type ShareTarget } from '../sync/rootActions';
 import type { PendingInvitation, PeopleView, Person, ShareRole } from '../sync/contract';
 import { ownersFirst, roleLabel, withArticle } from './format';
+import { personAccess, ROLE_INHERITED_MESSAGE, SHARE_ROLES, type PersonAccess } from './personAccess';
 
 type ShareApi = Pick<
   SyncApi,
   'people' | 'invite' | 'withdrawInvitation' | 'setRole' | 'removePerson'
 >;
 
-const SHARE_ROLES: readonly ShareRole[] = ['viewer', 'editor', 'manager'];
 
 export type ShareItem = (target: ShareTarget, invite: ShareInvite) => Promise<string>;
 
@@ -278,20 +278,19 @@ export class ShareModal extends Modal {
       row.createSpan({ cls: 'akashic-share-owner', text: 'Owner' });
       return;
     }
-    // Until the first invite splits the item, everyone listed has access from the folder above.
-    const inherited = person.inherited || this.rel !== '';
-    if (inherited) {
+    const access = personAccess(person, this.rel !== '');
+    if (access.floor !== null) {
       const lock = row.createSpan({ cls: 'akashic-share-lock' });
       lock.setAttribute('aria-label', 'Access from a folder above');
       setIcon(lock, 'lock');
-      if (higherRoles(person.role).length === 0) {
+      if (access.roles.length === 0) {
         row.createSpan({ cls: 'akashic-share-fixed-role', text: roleLabel(person.role) });
         return;
       }
     }
     this.createRoleButton(row, roleLabel(person.role), '', (event) => {
       if (!this.current(generation) || this.busy) return;
-      this.openPersonMenu(event, person, inherited, generation);
+      this.openPersonMenu(event, person, access, generation);
     });
   }
 
@@ -382,9 +381,9 @@ export class ShareModal extends Modal {
     menu.showAtMouseEvent(event);
   }
 
-  private openPersonMenu(event: MouseEvent, person: Person, inherited: boolean, generation: number): void {
+  private openPersonMenu(event: MouseEvent, person: Person, access: PersonAccess, generation: number): void {
     const menu = new Menu();
-    for (const role of inherited ? higherRoles(person.role) : SHARE_ROLES) {
+    for (const role of access.roles) {
       menu.addItem((item) => item
         .setTitle(roleLabel(role))
         .setChecked(person.role === role)
@@ -394,6 +393,11 @@ export class ShareModal extends Modal {
           void this.act(
             generation,
             async () => {
+              // Back to the folder's role: end the raise; the folder's access remains.
+              if (access.lowerToFloorRemoves && role === access.floor) {
+                await this.api.removePerson(this.rootId, person.userId);
+                return;
+              }
               // A sub-item's people are the folder above's: raising one splits first, then grants on the nested root.
               if (this.rel !== '') {
                 this.rootId = await this.splitItem({ ...this.target, rootId: this.rootId, rel: this.rel });
@@ -407,7 +411,7 @@ export class ShareModal extends Modal {
           );
         }));
     }
-    if (inherited) {
+    if (!access.removable) {
       menu.showAtMouseEvent(event);
       return;
     }
@@ -477,7 +481,9 @@ export class ShareModal extends Modal {
           return;
         }
         // A busy split has already shown its own notice.
-        this.error = error instanceof SplitBusyError ? '' : 'The sharing change could not be saved. Try again.';
+        this.error = error instanceof SplitBusyError ? ''
+          : error instanceof SyncApiError && error.kind === 'role_inherited' ? ROLE_INHERITED_MESSAGE
+          : 'The sharing change could not be saved. Try again.';
         // Placement can precede adoption. A retry must keep the exact selection
         // until its original node and every ticked attachment can be verified.
         if (!(error instanceof PendingAdoptionError)) await this.load(generation, change === 'invite');
@@ -509,10 +515,6 @@ function embedsTitle(offered: readonly CompanionCandidate[]): string {
   const count = offered.length;
   const noun = offered.every((candidate) => candidate.isImage) ? 'image' : 'file';
   return `Also share ${count} ${count === 1 ? noun : `${noun}s`} it uses`;
-}
-
-function higherRoles(role: Person['role']): readonly ShareRole[] {
-  return SHARE_ROLES.filter((candidate) => SHARE_ROLES.indexOf(candidate) > SHARE_ROLES.indexOf(role as ShareRole));
 }
 
 function initial(name: string): string {
