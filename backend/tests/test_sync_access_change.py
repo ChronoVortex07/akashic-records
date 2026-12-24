@@ -18,7 +18,7 @@ from tests.test_account_feed import CommitCheckingNotifier
 from tests.test_accounts import insert_user
 from tests.test_api_shares import share_api
 from tests.test_api_sync import FakeSyncClient
-from tests.test_api_v2 import _auth, _error
+from tests.test_api_v2 import _auth, _error, _exchange
 from tests.test_sync_nesting import nest, _stable_error
 
 
@@ -359,7 +359,7 @@ def test_nested_grantee_learns_nothing_of_the_parent(nesting_case):
     people = response.json()["people"]
     inherited, = [p for p in people if p["user_id"] == inherited_user.id]
     assert inherited["role"] == "editor" and inherited["inherited"] is True
-    assert all(set(p) == {"user_id", "display_name", "role", "email", "inherited"} for p in people)
+    assert all(set(p) == {"user_id", "display_name", "role", "email", "inherited", "inherited_role"} for p in people)
     assert ROOT not in response.text and "Projects" not in response.text
     for endpoint in ("people", "tree", "feed"):
         denied = client.get(f"/v2/vaults/{ROOT}/{endpoint}", headers=case.member_headers)
@@ -371,6 +371,27 @@ def test_nested_grantee_learns_nothing_of_the_parent(nesting_case):
     assert {e.root_id for e in events} == {NESTED, DEEP}
     assert all(e.root.parent is None for e in events if e.root_id == NESTED)
     assert ROOT not in str(events) and "Projects" not in str(events)
+
+
+def test_people_reports_the_inherited_floor_of_a_raised_member(nesting_case):
+    case = nesting_case
+    app, client = case.app, case.client
+    make_share(app.database, ROOT, case.member_id, "viewer")
+    make_share(app.database, NESTED, case.member_id, "editor")
+    by_id = lambda response: {p["user_id"]: p for p in response.json()["people"]}
+    nested = by_id(client.get(f"/v2/vaults/{NESTED}/people", headers=case.owner_headers))
+    member = nested[case.member_id]
+    assert (member["role"], member["inherited"], member["inherited_role"]) == ("editor", False, "viewer")
+    assert nested[case.owner_id]["inherited_role"] is None
+    top = by_id(client.get(f"/v2/vaults/{ROOT}/people", headers=case.owner_headers))
+    assert top[case.member_id]["inherited_role"] is None
+    # Like email, the floor is only for people who can change roles.
+    reader = insert_user(app.database, app.clock, "04" * 16, email="reader@example.com", display_name="Reader")
+    make_share(app.database, NESTED, reader.id, "viewer")
+    headers = {**_auth(_exchange(client, app, reader).access_token), "X-Akashic-Client-Revision": "7"}
+    seen = by_id(client.get(f"/v2/vaults/{NESTED}/people", headers=headers))
+    assert seen[case.member_id]["role"] == "editor"
+    assert all(p["inherited_role"] is None for p in seen.values())
 
 
 @pytest.mark.parametrize("action", ["viewer", "editor", "remove", "leave"])

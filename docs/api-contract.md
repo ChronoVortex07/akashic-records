@@ -194,6 +194,13 @@ The schema-10 roll keeps **public API revision 7** and the existing request and 
 while an inherited role remains. With inherited access alone, removal or Leave here returns 409 `role_inherited`.
 The parent grant must be managed at its source.
 
+Each `Person` in `GET /v2/vaults/{vault_id}/people` also carries the additive `inherited_role`: the role that
+person holds from folders above (`manager`, `editor` or `viewer`), or `null` when they hold none or are the
+owner. It is returned only to owners and managers, like `email`; other readers get `null`. `inherited` stays
+true exactly when `role` equals `inherited_role`. Ending a direct raise above `inherited_role` uses
+`DELETE /v2/vaults/{vault_id}/people/{user_id}`; the person keeps `inherited_role`. Feed `root.updated` events
+also reach every other member of a root whose people changed, and of each root nested below it (beta.5).
+
 Removal and Leave also end the recipient's unsupported direct companion memberships in the same transaction.
 Companion grants that existed before the schema-10 upgrade keep their earlier semantics: ending the note's
 membership leaves them in place until they are removed explicitly. Grants made after the upgrade follow the

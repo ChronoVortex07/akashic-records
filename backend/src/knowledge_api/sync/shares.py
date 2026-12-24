@@ -140,8 +140,8 @@ def people_rows(conn: sqlite3.Connection, vault_id: str) -> list[dict]:
         role = policy.vault_role(conn, row["user_id"], vault_id)
         if role is None:
             continue
-        inherited = role is not VaultRole.OWNER and _inherited_role(conn, vault_id, row["user_id"]) == role
-        result.append({**dict(row), "role": role, "inherited": inherited})
+        floor = None if role is VaultRole.OWNER else _inherited_role(conn, vault_id, row["user_id"])
+        result.append({**dict(row), "role": role, "inherited": floor == role, "inherited_role": floor})
     return result
 
 
@@ -1072,7 +1072,11 @@ class ShareService:
             policy.require(conn, user_id, vault_id, Permission.READ)
             privileged = policy.vault_role(conn, user_id, vault_id) in {VaultRole.OWNER, VaultRole.MANAGER}
             rows = people_rows(conn, vault_id)
-            people = [Person(r["user_id"], r["display_name"], VaultRole(r["role"]), r["email"] if privileged else None, r["inherited"]) for r in rows]
+            people = [
+                Person(r["user_id"], r["display_name"], VaultRole(r["role"]), r["email"] if privileged else None,
+                       r["inherited"], r["inherited_role"] if privileged else None)
+                for r in rows
+            ]
             invitations = None
             if privileged:
                 rows = conn.execute(

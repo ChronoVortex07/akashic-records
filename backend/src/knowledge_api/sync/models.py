@@ -63,6 +63,8 @@ class Person:
     role: VaultRole
     email: str | None
     inherited: bool = False
+    # The role held from folders above, shown only to people who can change roles.
+    inherited_role: VaultRole | None = None
 
 
 @dataclass(frozen=True)

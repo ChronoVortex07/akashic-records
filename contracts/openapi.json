@@ -1447,6 +1447,22 @@
             "title": "Inherited",
             "type": "boolean"
           },
+          "inherited_role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "manager",
+                  "editor",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inherited Role"
+          },
           "role": {
             "enum": [
               "owner",
