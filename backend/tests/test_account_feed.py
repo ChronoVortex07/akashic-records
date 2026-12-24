@@ -210,7 +210,7 @@ def test_revision_6_omits_purged_nested_event_and_keeps_top_level_event(
     ]
 
 
-def test_accept_adds_root_added_for_the_accepter_only(
+def test_accept_adds_root_added_for_the_accepter_and_refreshes_the_owner(
     account_case: AccountCase,
 ) -> None:
     account_case.shares.invite(
@@ -228,7 +228,9 @@ def test_accept_adds_root_added_for_the_accepter_only(
 
     account_case.shares.accept(MEMBER_ID, SESSION_ID, invitation_id)
 
-    assert account_case.feed.page(OWNER_ID, after=owner_cursor).events == []
+    assert [(event.kind, event.root_id, event.root.role) for event in account_case.feed.page(
+        OWNER_ID, after=owner_cursor,
+    ).events] == [("root.updated", ROOT_ID, "owner")]
     event, = account_case.feed.page(MEMBER_ID, after=0).events
     assert (event.kind, event.root_id, event.root.role) == (
         "root.added",
@@ -297,16 +299,17 @@ def test_role_change_emits_root_updated_with_the_new_role(
 
     owner = account_case.feed.page(OWNER_ID, after=1)
     member = account_case.feed.page(MEMBER_ID, after=0)
-    # RootInfo contains no member roster/count: another person's role change
-    # leaves the owner's projection unchanged.
-    assert owner.events == []
+    # Another person's change refreshes the owner's people view.
+    assert [(event.kind, event.root_id, event.root.role) for event in owner.events] == [
+        ("root.updated", ROOT_ID, "owner")
+    ]
     assert [(event.kind, event.root.role) for event in member.events] == [
         ("root.updated", "manager")
     ]
 
 
 @pytest.mark.parametrize("operation", ["remove", "leave"])
-def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
+def test_remove_and_leave_remove_the_root_for_the_affected_user_and_refresh_the_owner(
     account_case: AccountCase,
     operation: str,
 ) -> None:
@@ -316,7 +319,9 @@ def test_remove_and_leave_emit_root_removed_only_for_the_affected_user(
     else:
         account_case.shares.leave(MEMBER_ID, SESSION_ID, ROOT_ID)
 
-    assert account_case.feed.page(OWNER_ID, after=1).events == []
+    assert [(event.kind, event.root_id) for event in account_case.feed.page(OWNER_ID, after=1).events] == [
+        ("root.updated", ROOT_ID)
+    ]
     event, = account_case.feed.page(MEMBER_ID, after=0).events
     assert (event.kind, event.root_id, event.root) == (
         "root.removed",

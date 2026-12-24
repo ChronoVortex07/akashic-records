@@ -76,6 +76,7 @@ def apply_access_change(
 
     notifications: list[AccountFeedNotification] = []
     keys = before.keys() | after.keys() | before.leads.keys() | after.leads.keys()
+    notified: set[tuple[str, str]] = set()
     for user_id, root_id in sorted(keys):
         old_role = before.get((user_id, root_id))
         new_role = after.get((user_id, root_id))
@@ -92,7 +93,19 @@ def apply_access_change(
                 (f"{user_id}:{root_id}", now, now),
             )
             kind = "root.removed" if new_role is None else "root.updated"
+        notified.add((user_id, root_id))
         notification = account_events.append(conn, user_id, kind, root_id)
         if notification is not None:
             notifications.append(notification)
+    # Everyone else who still sees a root whose people changed refreshes their
+    # people view of it. The changed person already received their own event.
+    changed = sorted({root_id for user_id, root_id in keys if before.get((user_id, root_id)) != after.get((user_id, root_id))})
+    for root_id in changed:
+        for user_id, member_root in sorted(after):
+            if member_root != root_id or (user_id, root_id) in notified:
+                continue
+            notified.add((user_id, root_id))
+            notification = account_events.append(conn, user_id, "root.updated", root_id)
+            if notification is not None:
+                notifications.append(notification)
     return notifications

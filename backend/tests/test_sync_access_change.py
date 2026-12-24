@@ -98,11 +98,12 @@ def test_role_change_on_the_parent_kicks_nested_roots(access_case, direct_editor
     changed = [ROOT] if direct_editor else [ROOT, NESTED, DEEP]
     assert case.kicks() == [("user_root", f"{MEMBER}:{root}") for root in changed]
     assert case.events() == [("root.updated", root) for root in changed]
-    assert case.events(OWNER) == []
-    assert len(case.notifier.account) == len(changed)
+    # Another person's change refreshes the owner's people view of each changed root.
+    assert case.events(OWNER) == [("root.updated", root) for root in changed]
+    assert [user for user, _ in case.notifier.account] == [MEMBER] * len(changed) + [OWNER] * len(changed)
     with case.db.connect() as conn:
         assert [tuple(r) for r in conn.execute(
-            "SELECT root_id, nested FROM account_feed_events ORDER BY seq"
+            "SELECT root_id, nested FROM account_feed_events WHERE user_id = ? ORDER BY seq", (MEMBER,),
         )] == [(root, int(root != ROOT)) for root in changed]
 
 
@@ -121,7 +122,53 @@ def test_removal_from_the_parent_keeps_a_direct_nested_grant(access_case, operat
     assert case.kicks() == [("user_root", f"{MEMBER}:{root}") for root in (ROOT, NESTED, DEEP)]
     nested = case.feed.page(MEMBER, 0).events[1].root
     assert (nested.role, nested.parent) == (VaultRole.VIEWER, None)
+    assert case.events(OWNER) == [("root.updated", root) for root in (ROOT, NESTED, DEEP)]
+
+
+def test_accept_notifies_the_owner_for_the_root_and_its_nested_roots(access_case):
+    case = access_case
+    case.shares.invite(OWNER, SESSION, ROOT, "member@example.com", "editor")
+    invitation, = case.shares.my_invitations(MEMBER)
+    case.shares.accept(MEMBER, SESSION, invitation.id)
+    assert case.events(OWNER) == [("root.updated", root) for root in (ROOT, NESTED, DEEP)]
+    # The accepter's own events are unchanged: no extra roster event on top.
+    assert case.events() == [("root.added", root) for root in (ROOT, NESTED, DEEP)]
+
+
+@pytest.mark.parametrize("operation", ["remove", "leave", "set_role"])
+def test_roster_change_notifies_every_other_member_once(access_case, operation):
+    case = access_case
+    make_share(case.db, ROOT, MEMBER, "editor")
+    make_share(case.db, ROOT, DIRECT, "viewer")
+    if operation == "remove":
+        case.shares.remove(OWNER, SESSION, ROOT, MEMBER)
+    elif operation == "leave":
+        case.shares.leave(MEMBER, SESSION, ROOT)
+    else:
+        case.shares.set_role(OWNER, SESSION, ROOT, MEMBER, "viewer")
+    roster = [("root.updated", root) for root in (ROOT, NESTED, DEEP)]
+    assert case.events(DIRECT) == roster
+    assert case.events(OWNER) == roster
+    own = "root.updated" if operation == "set_role" else "root.removed"
+    assert case.events() == [(own, root) for root in (ROOT, NESTED, DEEP)]
+
+
+def test_waiting_invitation_emits_nothing(access_case):
+    case = access_case
+    make_share(case.db, ROOT, DIRECT, "viewer")
+    case.shares.invite(OWNER, SESSION, ROOT, "member@example.com", "editor")
     assert case.events(OWNER) == []
+    assert case.events(DIRECT) == []
+
+
+def test_a_nested_only_member_hears_a_parent_roster_change(access_case):
+    case = access_case
+    make_share(case.db, NESTED, DIRECT, "viewer")
+    case.shares.invite(OWNER, SESSION, ROOT, "member@example.com", "editor")
+    invitation, = case.shares.my_invitations(MEMBER)
+    case.shares.accept(MEMBER, SESSION, invitation.id)
+    assert case.events(DIRECT) == [("root.updated", NESTED), ("root.updated", DEEP)]
+    assert case.events(OWNER) == [("root.updated", root) for root in (ROOT, NESTED, DEEP)]
 
 
 @pytest.mark.parametrize("other_grant", [None, ROOT, DEEP], ids=["none", "above", "below"])
@@ -223,7 +270,7 @@ def test_accept_on_parent_adds_every_newly_visible_nested_root(access_case):
     case.shares.accept(MEMBER, SESSION, invitation.id)
     assert case.events() == [("root.added", root) for root in (ROOT, NESTED, DEEP)]
     assert case.kicks() == []
-    assert len(case.notifier.account) == 3
+    assert [user for user, _ in case.notifier.account] == [MEMBER] * 3 + [OWNER] * 3
 
 
 def test_capture_access_includes_ancestors_and_deduplicates_overlapping_roots(access_case):

@@ -269,11 +269,15 @@ def test_active_lead_grantee_receives_direct_companion_grants(
     ) == [(IMAGE, LEAD), (ATTACHMENT, LEAD)]
     assert case.rows(
         """SELECT user_id, root_id, kind FROM account_feed_events
-           ORDER BY root_id"""
+           WHERE user_id <> ? ORDER BY root_id""", (OWNER,),
     ) == [
         (ANA, IMAGE, "root.added"),
         (ANA, ATTACHMENT, "root.added"),
     ]
+    # The owner's people view of each file refreshes; the lead's people are unchanged.
+    assert case.rows(
+        "SELECT root_id, kind FROM account_feed_events WHERE user_id = ? ORDER BY root_id", (OWNER,),
+    ) == [(IMAGE, "root.updated"), (ATTACHMENT, "root.updated")]
 
 
 def test_invite_skips_a_companion_already_held_at_the_lead_role(
@@ -538,6 +542,9 @@ def test_ending_a_note_ends_its_group_companions_atomically(invitation_group_cas
     (audit_seq,), = case.rows("SELECT max(seq) FROM audit_events")
     (kick_id,), = case.rows("SELECT coalesce(max(id), 0) FROM kick_outbox")
     published = len(case.notifier.account)
+    (owner_seq,), = case.rows(
+        "SELECT coalesce(max(seq), 0) FROM account_feed_events WHERE user_id = ?", (OWNER,),
+    )
 
     if status == "removed":
         case.shares.remove(OWNER, SESSION, LEAD, ANA)
@@ -561,7 +568,14 @@ def test_ending_a_note_ends_its_group_companions_atomically(invitation_group_cas
     assert sorted(kicked_targets) == sorted(f"{ANA}:{root}" for root in (LEAD, IMAGE, ATTACHMENT))
     assert sorted(removed_root_ids) == sorted([LEAD, IMAGE, ATTACHMENT])
     assert case.roots.list_roots(ANA, 7) == []
-    assert case.notifier.account[published:] == [(ANA, event.seq) for event in events]
+    assert [item for item in case.notifier.account[published:] if item[0] == ANA] == [
+        (ANA, event.seq) for event in events
+    ]
+    # The owner's people view of the note and each file refreshes once.
+    assert case.rows(
+        "SELECT root_id, kind FROM account_feed_events WHERE user_id = ? AND seq > ? ORDER BY root_id",
+        (OWNER, owner_seq),
+    ) == [(root, "root.updated") for root in (LEAD, IMAGE, ATTACHMENT)]
 
 
 def test_removing_an_image_does_not_remove_its_lead_or_siblings(invitation_group_case):
@@ -1187,9 +1201,13 @@ def test_accept_trashed_companion_preserves_a_higher_active_grant(invitation_gro
     assert case.rows("SELECT id FROM vault_shares WHERE group_id = ? AND status = 'waiting'", (invitation.id,)) == []
     assert case.rows("SELECT * FROM account_feed_events WHERE root_id = ?", (IMAGE,)) == events
     assert case.rows("SELECT * FROM kick_outbox") == kicks
-    # Only the visible lead's new access is notified; the companion waits for restore.
+    # Only the visible lead's new access is notified, to the accepter and to the
+    # owner's people view of the lead; the companion waits for restore.
     added = case.notifier.account[len(notifications):]
-    assert len(added) == 1
+    assert [user for user, _ in added] == [ANA, OWNER]
+    assert case.rows(
+        "SELECT root_id FROM account_feed_events WHERE user_id = ? AND seq = ?", (OWNER, added[1][1]),
+    ) == [(LEAD,)]
     assert case.rows("SELECT id, role FROM vault_shares WHERE vault_id = ? AND status = 'active'", (IMAGE,)) == [(active_id, "manager")]
     case.roots.restore_root(OWNER, SESSION, IMAGE)
     assert {root.id: root.role for root in case.roots.list_roots(ANA, 7)}[IMAGE] == VaultRole.MANAGER
@@ -2313,14 +2331,17 @@ def test_grant_companions_gives_current_direct_grantees_the_files(
     ) == [(0,)]
     assert case.rows(
         """SELECT user_id, root_id, kind FROM account_feed_events
-           ORDER BY user_id, root_id"""
+           WHERE user_id <> ? ORDER BY user_id, root_id""", (OWNER,),
     ) == [
         (EDITOR, IMAGE, "root.added"),
         (EDITOR, ATTACHMENT, "root.added"),
         (VIEWER, IMAGE, "root.added"),
         (VIEWER, ATTACHMENT, "root.added"),
     ]
-    assert len(case.notifier.account) == 4
+    assert case.rows(
+        "SELECT root_id, kind FROM account_feed_events WHERE user_id = ? ORDER BY root_id", (OWNER,),
+    ) == [(IMAGE, "root.updated"), (ATTACHMENT, "root.updated")]
+    assert sorted(user for user, _ in case.notifier.account) == sorted([EDITOR] * 2 + [VIEWER] * 2 + [OWNER] * 2)
     with case.database.connect() as conn:
         assert vault_role(conn, EDITOR, IMAGE) is VaultRole.EDITOR
         assert vault_role(conn, VIEWER, ATTACHMENT) is VaultRole.VIEWER
@@ -2361,12 +2382,17 @@ def test_grant_companions_raises_lower_roles_and_preserves_higher_roles(
     ]
     assert case.rows(
         """SELECT user_id, root_id, kind FROM account_feed_events
-           ORDER BY user_id, root_id"""
+           WHERE user_id <> ? ORDER BY user_id, root_id""", (OWNER,),
     ) == [
         (EDITOR, IMAGE, "root.updated"),
         (EDITOR, ATTACHMENT, "root.added"),
+        # The viewer keeps manager on the image; its people view refreshes for the editor's raise.
+        (VIEWER, IMAGE, "root.updated"),
         (VIEWER, ATTACHMENT, "root.added"),
     ]
+    assert case.rows(
+        "SELECT root_id, kind FROM account_feed_events WHERE user_id = ? ORDER BY root_id", (OWNER,),
+    ) == [(IMAGE, "root.updated"), (ATTACHMENT, "root.updated")]
 
 
 def test_an_unticked_companion_stays_invisible(invitation_group_case):
