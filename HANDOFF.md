@@ -5,8 +5,15 @@ project brief is gated into phases. **Phase 0 is complete** (owner approved the 
 platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 is the latest), and evidence is in
 `docs/test-matrix.md`.
 
+**2026-12-25: 0.7.0-beta.5 RELEASED** (owner approved push + release). `main` pushed (CI green on `1ac95a6`);
+production rolled to the `1ac95a6b6571` pair (no migration, schema 10, revision 7; stopped 04:00:00Z → healthy
+04:00:15Z; backup `/srv/dev/archives/akashic-records-pre-beta5-20261225`; rollback pair `353a2afac068` kept);
+§15 deployment row recorded (`6deee37`); BRAT pre-release `0.7.0-beta.5` built by Actions from `6deee37` (published
+manifest/main.js checksums verified, main.js 902,204 B). NEXT: owner device check §15 (F1–F3, Android + iPad); then
+the receiver slice on `managed-media` (rebase onto main). Deferred minors: the beta.5 ledger below.
+
 **2026-12-24 (later): 0.7.0-beta.5 MERGED into local `main` `4c63398`** (fast-forward from `e5aa6ad`, worktree
-`/srv/dev/worktrees/akashic-records/beta4`; NOT pushed — `origin/main` is still `b9defbf` — not rolled, not released).
+`/srv/dev/worktrees/akashic-records/beta4`).
 Full gate green on the merged tree (backend 2,699, plugin 3,101, live e2e 9/5/9/20/12/15). Final Claude Opus review: no
 Critical; I2 (folder listing repeated people requests) and I1 (ending a raise ended the files shared through it; owner
 ruling D5: those from outside the folder move onto the folder's share) fixed; nine minors deferred in the ledger. The owner's beta.4 device check (§14) passed apart from
