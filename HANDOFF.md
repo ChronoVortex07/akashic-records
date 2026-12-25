@@ -9,8 +9,8 @@ platform is in progress**. Design decisions are in `docs/decisions.md` (ADR-019 
 production rolled to the `1ac95a6b6571` pair (no migration, schema 10, revision 7; stopped 04:00:00Z → healthy
 04:00:15Z; backup `/srv/dev/archives/akashic-records-pre-beta5-20261225`; rollback pair `353a2afac068` kept);
 §15 deployment row recorded (`6deee37`); BRAT pre-release `0.7.0-beta.5` built by Actions from `6deee37` (published
-manifest/main.js checksums verified, main.js 902,204 B). NEXT: owner device check §15 (F1–F3, Android + iPad); then
-the receiver slice on `managed-media` (rebase onto main). Deferred minors: the beta.5 ledger below.
+manifest/main.js checksums verified, main.js 902,204 B). **Owner device check §15 PASSED 2026-12-25 (F1–F3).**
+NEXT: the receiver slice on `managed-media` (rebase onto main). Deferred minors: the beta.5 ledger below.
 
 **2026-12-24 (later): 0.7.0-beta.5 MERGED into local `main` `4c63398`** (fast-forward from `e5aa6ad`, worktree
 `/srv/dev/worktrees/akashic-records/beta4`).
