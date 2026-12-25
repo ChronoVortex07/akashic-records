@@ -3103,7 +3103,7 @@ counts and timings only.
 
 | Deployment check | Expected | Recorded result |
 |---|---|---|
-| Paired roll | Same-SHA backend and sync server, both healthy, schema 10 unchanged, public API revision 7, `GET people` carries `inherited_role` for owners and managers only | ⏳ |
+| Paired roll | Same-SHA backend and sync server, both healthy, schema 10 unchanged, public API revision 7, `GET people` carries `inherited_role` for owners and managers only | ✅ 2026-12-25: `1ac95a6b6571` pair (CI green), stopped 04:00:00Z → both healthy 04:00:15Z; backup integrity ok, schema 10, archive `/srv/dev/archives/akashic-records-pre-beta5-20261225`; startup log schema 10, `API_REVISION` 7; uid/gid 1000:1000, `/run/akashic` 0770, both sockets 0660; public healthz 200, people/leave/companions/roots routes 401 `auth_missing` + `Bearer` (same as pre-roll); served image carries `inherited_role` and the raise-file move (owner/manager-only exposure is covered by `test_people_reports_the_inherited_floor_of_a_raised_member`); rollback pair `353a2afac068` kept |
 
 ### Device checks
 
